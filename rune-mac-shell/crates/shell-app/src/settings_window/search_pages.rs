@@ -4,8 +4,20 @@
 use shell_search::ipc::{ServiceStatus, query_service_status};
 use shell_search::service::IndexBackendTier;
 use shell_ui::UiLocale;
-use shell_ui::search::format_thousands;
 use shell_ui::settings_window::{Control, Label, PAGE_SEARCH_GENERAL, PAGE_SEARCH_INDEX};
+
+fn format_thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        let rem = s.len() - i;
+        if i > 0 && rem.is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
 use shell_win32::{NanoSearchPreferences, ShellSettings};
 
 use crate::state::ShellRuntime;

@@ -241,3 +241,7 @@ pub fn empty_target_working_set(pid: u32) -> ControlResult<()> {
         Err(ControlError::Win32("K32EmptyWorkingSet failed".into()))
     }
 }
+
+#[cfg(test)]
+#[path = "tests/control.rs"]
+mod tests;

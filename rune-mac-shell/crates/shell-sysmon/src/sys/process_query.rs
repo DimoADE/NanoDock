@@ -329,24 +329,5 @@ fn query_command_line(handle: &OwnedHandle) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn system_process_info_layout_matches_windows_abi() {
-        #[cfg(target_pointer_width = "64")]
-        assert_eq!(size_of::<SystemProcessInformation>(), 256);
-
-        let mut buf = Vec::new();
-        let rows = query_raw_processes(&mut buf).expect("NtQuerySystemInformation(5) succeeds");
-        assert!(rows.len() > 5, "expected multiple live processes");
-        let self_pid = std::process::id();
-        let me = rows
-            .iter()
-            .find(|r| r.pid == self_pid)
-            .expect("current test process present");
-        assert!(me.thread_count >= 1);
-        assert!(me.working_set_bytes > 0);
-        assert!(me.creation_time_100ns > 0);
-    }
-}
+#[path = "tests/process_query.rs"]
+mod tests;

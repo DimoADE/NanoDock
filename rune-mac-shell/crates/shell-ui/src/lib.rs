@@ -18,15 +18,12 @@ pub mod home_indicator;
 pub mod i18n;
 pub mod island;
 pub mod settings_window;
-pub mod shot;
 pub mod menubar;
-pub mod monitor;
 pub mod motion;
 pub mod motion_config;
 pub mod optical_lab;
 pub mod popover;
 pub mod radial_menu;
-pub mod search;
 pub mod spotlight;
 pub mod stage_manager;
 pub mod state;
@@ -210,7 +207,6 @@ pub use popover::{
     popover_corner_radius_dip, popover_poll, popover_view, pose_on_arc, stack_editor_size_dip,
     wifi_signal_icon_for_bars,
 };
-pub use search::*;
 pub use spotlight::{
     SPOTLIGHT_CALC_ROW_HEIGHT_DIP, SPOTLIGHT_CORNER_RADIUS_DIP, SPOTLIGHT_LIST_PADDING_DIP,
     SPOTLIGHT_MAX_VISIBLE_RESULTS, SPOTLIGHT_RESULT_ROW_HEIGHT_DIP,
@@ -322,18 +318,6 @@ pub use island::{
     format_media_time, format_network_rate, island_copy, nano_island_poll, nano_island_view,
     nano_island_window_view, rect_edge_gap_dip_f32, render_bridge_layer, render_compact_capsule,
     render_expanded_card, render_hidden_edge_strip, render_vertical_capsule,
-};
-pub use shot::{
-    SHOT_LOUPE_CURSOR_OFFSET_DIP, SHOT_PRIMARY_TOOLBAR_H_DIP, SHOT_PRIMARY_TOOLBAR_W_DIP,
-    SHOT_SECONDARY_TOOLBAR_H_DIP, SHOT_STROKE_WIDTHS_DIP, SHOT_TOOLBAR_GAP_DIP,
-    SHOT_TOOLBAR_TIER_GAP_DIP, SHOT_VIEWPORT_MARGIN_DIP, ShotBoolCallback, ShotCallbacks, ShotCopy,
-    ShotFloatCallback, ShotHistoryCallbacks, ShotHistoryItemView, ShotHistoryState,
-    ShotIndexCallback, ShotKeyCallback, ShotLoupeState, ShotOcrLineView, ShotOcrState,
-    ShotOverlayState, ShotPhase, ShotPinCallbacks, ShotPinState, ShotPointerCallback, ShotRectDip,
-    ShotSimpleCallback, ShotStringCallback, ShotToolCallback, ShotToolKind, ToolbarPlacement,
-    build_ocr_overlay, build_shot_toolbar, compute_loupe_placement, compute_toolbar_placement,
-    format_annotation_count_badge, format_history_count_badge, format_tool_tooltip, shot_copy,
-    shot_history_view, shot_overlay_view, shot_pin_view, shot_tool_label,
 };
 pub use home_indicator::{
     HomeIndicatorPhase, HomeIndicatorState, HomeIndicatorTickResult, home_indicator_poll,

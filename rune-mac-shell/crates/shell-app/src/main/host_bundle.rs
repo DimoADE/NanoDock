@@ -11,7 +11,7 @@ use crate::app::safety::{LiveServices, PostFrame0Gate};
 use crate::apps_launcher::AppsLauncherController;
 use crate::island_window::NanoIslandController;
 use crate::popovers::PopoverController;
-use crate::shot_window::NanoShotController;
+use crate::features::capture_bridge::NanoShotController;
 use crate::spotlight::SpotlightController;
 use crate::widgets::SecondaryDesktopWidgetsHost;
 

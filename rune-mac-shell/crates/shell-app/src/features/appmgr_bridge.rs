@@ -17,7 +17,6 @@ mod imp {
     use nano_i18n::UiLocale;
     use nano_shell_api::{FeatureRegistry, SettingsContributor, ShellFeature};
     use rune::{AnyWindowSpec, WindowSpec};
-    use shell_ui::monitor::MonitorTab;
     use shell_ui::settings_window::{Change, Label, PAGE_APPMGR_GENERAL};
 
     use crate::app::standalone;
@@ -80,7 +79,7 @@ mod imp {
         }
 
         fn open_monitor_processes(&self) {
-            self.0.open_monitor_window(Some(MonitorTab::Processes));
+            self.0.open_monitor_window(Some(1));
         }
 
         fn open_appmgr_settings_page(&self) {

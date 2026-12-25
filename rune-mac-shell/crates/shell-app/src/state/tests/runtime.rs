@@ -142,11 +142,6 @@ fn quit_shell_is_idempotent_wakes_both_primary_surfaces_and_guards_confirm_reent
         dw.fetch_add(1, Ordering::AcqRel);
     }));
 
-    let monitor_shutdowns = Arc::new(AtomicUsize::new(0));
-    let ms = Arc::clone(&monitor_shutdowns);
-    let _ = runtime.hooks.monitor_shutdown_cb.set(Arc::new(move || {
-        ms.fetch_add(1, Ordering::AcqRel);
-    }));
     let archive_shutdowns = Arc::new(AtomicUsize::new(0));
     let as_cnt = Arc::clone(&archive_shutdowns);
     let _ = runtime.hooks.archive_shutdown_cb.set(Arc::new(move || {
@@ -167,7 +162,6 @@ fn quit_shell_is_idempotent_wakes_both_primary_surfaces_and_guards_confirm_reent
     rt.request_user_quit();
     assert!(rt.shell_quitting.load(Ordering::Acquire));
     assert!(!rt.workarea_state.enforce_menubar_workarea.load(Ordering::Acquire));
-    assert_eq!(monitor_shutdowns.load(Ordering::Acquire), 1);
     assert_eq!(archive_shutdowns.load(Ordering::Acquire), 1);
     assert_eq!(appmgr_shutdowns.load(Ordering::Acquire), 1);
     assert_eq!(primary_wakes.load(Ordering::Acquire), 1);
@@ -176,7 +170,6 @@ fn quit_shell_is_idempotent_wakes_both_primary_surfaces_and_guards_confirm_reent
     // Calling quit_shell a second time must not re-run teardown callbacks, while still nudging
     // the Rune event loop exit path.
     rt.quit_shell();
-    assert_eq!(monitor_shutdowns.load(Ordering::Acquire), 1);
     assert_eq!(archive_shutdowns.load(Ordering::Acquire), 1);
     assert_eq!(appmgr_shutdowns.load(Ordering::Acquire), 1);
     assert_eq!(primary_wakes.load(Ordering::Acquire), 2);

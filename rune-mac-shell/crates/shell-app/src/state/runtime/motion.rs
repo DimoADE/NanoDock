@@ -429,9 +429,7 @@ impl ShellRuntime {
         self.update_toast_banner(move |state| {
             state.set_reduce_transparency(reduce_transparency);
         });
-        self.update_monitor_window(move |state| {
-            state.reduce_transparency = reduce_transparency;
-        });
+        self.sync_monitor_appearance();
         if let Some(cb) = self
             .core_callbacks
             .overlay_backdrop_sync_cb
@@ -660,9 +658,7 @@ impl ShellRuntime {
             state.set_motion_config(cfg_toast);
             state.set_reduce_motion(effective_rm);
         });
-        self.update_monitor_window(move |state| {
-            state.reduce_motion = effective_rm;
-        });
+        self.sync_monitor_appearance();
         self.sync_appmgr_appearance();
         self.windows.popover_handle.update(move |state, _| {
             state.set_motion_config(cfg);

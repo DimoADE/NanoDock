@@ -270,21 +270,7 @@ mod tests {
         settings_rt.frame(0.0);
         assert_top_right_controls(&settings_rt, "settings", settings_size.0, "settings-window");
 
-        // 2. NanoMonitor window (verify toolbar search stays left of caption buttons)
-        let mon_size = crate::monitor::SIZE;
-        let mut mon_state = crate::monitor::demo_state(crate::UiLocale::ZhCn, true, false);
-        mon_state.active_tab = crate::monitor::MonitorTab::Processes;
-        let mut mon_rt = Runtime::new(mon_state, crate::monitor::view, mon_size, Env::new(true, 1.0));
-        mon_rt.frame(0.0);
-        assert_top_right_controls(&mon_rt, "monitor", mon_size.0, "monitor-window");
-        let controls_rect = mon_rt.presented("monitor-win-controls").unwrap().0;
-        let search_rect = mon_rt.presented("monitor-toolbar-search").unwrap().0;
-        assert!(
-            search_rect[0] + search_rect[2] <= controls_rect[0] - 4.0,
-            "NanoMonitor toolbar search must not overlap top-right caption buttons: search={search_rect:?}, controls={controls_rect:?}"
-        );
-
-        // 3. Widget Library window
+        // 2. Widget Library window
         let gal_size = crate::popover::gallery_window::SIZE;
         let mut gal_rt = Runtime::new(
             crate::popover::gallery_window::Gallery::default(),
@@ -346,22 +332,5 @@ mod tests {
         files_rt.frame(1.0);
         let files_tiled = files_rt.presented("nanofiles-sidebar-panel").unwrap().0;
         assert!(files_tiled[0] <= 1.0, "tiled NanoFiles sidebar should sit flush to left edge: {files_tiled:?}");
-
-        // 4. NanoMonitor window
-        let mut mon_state = crate::monitor::demo_state(crate::UiLocale::ZhCn, true, false);
-        mon_state.tiled_sidebar = false;
-        let mut mon_rt = Runtime::new(
-            mon_state,
-            crate::monitor::view,
-            crate::monitor::SIZE,
-            Env::new(true, 1.0),
-        );
-        mon_rt.frame(0.0);
-        let mon_float = mon_rt.presented("monitor-sidebar-panel").unwrap().0;
-        assert!(mon_float[0] >= 7.0, "floating NanoMonitor sidebar should have 8pt inset: {mon_float:?}");
-        mon_rt.update(|s, _| s.tiled_sidebar = true);
-        mon_rt.frame(1.0);
-        let mon_tiled = mon_rt.presented("monitor-sidebar-panel").unwrap().0;
-        assert!(mon_tiled[0] <= 1.0, "tiled NanoMonitor sidebar should sit flush to left edge: {mon_tiled:?}");
     }
 }

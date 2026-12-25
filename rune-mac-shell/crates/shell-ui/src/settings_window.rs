@@ -362,11 +362,19 @@ impl SettingsState {
         let mut row = MacFormRow::new(name);
         if label == Label::MonitorAdminAuthorization {
             let caption = if matches!(control, Control::LockedSwitch(_)) {
-                crate::monitor::MonitorLabel::AdminAuthorizationPending
+                match locale {
+                    UiLocale::ZhCn => "正在等待管理员授权确认…",
+                    UiLocale::ZhTw | UiLocale::ZhHk => "正在等待系統管理員授權確認…",
+                    UiLocale::EnUs => "Waiting for administrator authorization…",
+                }
             } else {
-                crate::monitor::MonitorLabel::AdminAuthorizationDesc
+                match locale {
+                    UiLocale::ZhCn => "授予一次后可深度检查高权限进程且无需重复 UAC 弹窗",
+                    UiLocale::ZhTw | UiLocale::ZhHk => "授予一次後可深度檢查高權限處理程序且無需重複 UAC 彈窗",
+                    UiLocale::EnUs => "Grant once to inspect elevated processes without repeated UAC prompts",
+                }
             };
-            row = row.subtitle(caption.text(locale));
+            row = row.subtitle(caption);
         }
         match control {
             Control::Switch(on) => {
@@ -922,7 +930,7 @@ pub fn window_frame(chrome: El, layer: Vec<El>, theme: &MacTheme) -> El {
         .child(window_outline(theme))
 }
 
-pub(crate) fn window_frame_with_controls(
+pub fn window_frame_with_controls(
     chrome: El,
     controls: El,
     layer: Vec<El>,

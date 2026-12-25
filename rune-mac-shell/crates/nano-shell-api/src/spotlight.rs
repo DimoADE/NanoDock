@@ -81,3 +81,57 @@ pub trait SpotlightProvider: Send + Sync {
     /// Executes the primary activation action for a hit previously returned by this provider.
     fn activate(&self, hit: &SpotlightHit, ctx: &FeatureRuntimeCtx) -> Result<(), FeatureError>;
 }
+
+/// Scoped in-directory search request routed through Layer 2 (e.g. from NanoFiles to `feat-search`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectorySearchRequest {
+    /// Root directory path to constrain search hits within.
+    pub root_dir: String,
+    /// Free-text or DSL query string entered by the user.
+    pub query: String,
+    /// Maximum number of hits to return.
+    pub max_results: usize,
+    /// Whether subdirectories under `root_dir` should be searched recursively.
+    pub recursive: bool,
+}
+
+impl DirectorySearchRequest {
+    /// Creates a new scoped [`DirectorySearchRequest`].
+    #[must_use]
+    pub fn new(root_dir: impl Into<String>, query: impl Into<String>, max_results: usize) -> Self {
+        Self {
+            root_dir: root_dir.into(),
+            query: query.into(),
+            max_results,
+            recursive: true,
+        }
+    }
+}
+
+/// Single file/folder hit returned by a [`DirectorySearchService`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectorySearchHit {
+    /// Absolute path of the matched entry.
+    pub path: String,
+    /// Display file or folder name.
+    pub name: String,
+    /// `true` when the entry is a directory.
+    pub is_dir: bool,
+    /// File size in bytes (`0` for directories).
+    pub size_bytes: u64,
+    /// Last modification timestamp in Unix seconds when available.
+    pub modified_unix_secs: Option<u64>,
+}
+
+/// Layer 2 contract for instant scoped directory search consumed by file managers without
+/// directly depending on a Layer 3 search feature crate.
+pub trait DirectorySearchService: Send + Sync {
+    /// Returns `true` when the underlying index is ready to answer instant queries.
+    fn is_index_ready(&self) -> bool;
+
+    /// Executes a scoped directory search, returning `Ok(hits)` or `Err(FeatureError)`.
+    fn search_directory(
+        &self,
+        req: &DirectorySearchRequest,
+    ) -> Result<Vec<DirectorySearchHit>, FeatureError>;
+}

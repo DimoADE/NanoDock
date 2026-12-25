@@ -25,6 +25,9 @@ nano-i18n = { path = "crates/nano-i18n" }
 nano-shell-api = { path = "crates/nano-shell-api" }
 feat-archive = { path = "crates/feat-archive" }
 feat-appmgr = { path = "crates/feat-appmgr" }
+feat-capture = { path = "crates/feat-capture" }
+feat-sysmon = { path = "crates/feat-sysmon" }
+feat-search = { path = "crates/feat-search" }
 shell-gpu-preview = { path = "crates/shell-gpu-preview" }
 macos-optical = { path = "crates/macos-optical" }
 shell-win32 = { path = "crates/shell-win32" }

@@ -661,24 +661,5 @@ fn query_storage_temperature(handle: &OwnedHandle) -> Option<i32> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn utf16_gpu_engine_parsers_match_ascii_case_insensitively() {
-        let s: Vec<u16> = "PID_12345_luid_0x00000000_0x0001_phys_0_eng_0_engtype_3D"
-            .encode_utf16()
-            .collect();
-        assert_eq!(parse_pdh_gpu_pid_utf16(&s), Some(12345));
-        assert!(utf16_contains_ascii_icase(&s, b"engtype_3d"));
-        assert!(!utf16_contains_ascii_icase(&s, b"engtype_video"));
-
-        let v: Vec<u16> = "pid_42_engtype_VideoDecode".encode_utf16().collect();
-        assert_eq!(parse_pdh_gpu_pid_utf16(&v), Some(42));
-        assert!(utf16_contains_ascii_icase(&v, b"engtype_video"));
-
-        let bad: Vec<u16> = "other_99_engtype_copy".encode_utf16().collect();
-        assert_eq!(parse_pdh_gpu_pid_utf16(&bad), None);
-        assert!(utf16_contains_ascii_icase(&bad, b"engtype_copy"));
-    }
-}
+#[path = "tests/gpu_disk.rs"]
+mod tests;

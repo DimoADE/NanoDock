@@ -453,3 +453,7 @@ fn append_udp6_ports(pid_names: &HashMap<u32, String>, out: &mut Vec<PortBinding
         });
     }
 }
+
+#[cfg(test)]
+#[path = "tests/network.rs"]
+mod tests;

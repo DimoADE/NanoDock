@@ -8,7 +8,7 @@ use macos_kit::{ControlSize, MacTheme};
 use rune::{Align, El, col, el, icon, row, text};
 use shell_ui::UiLocale;
 use shell_ui::colors::MonitorPalette;
-use shell_ui::monitor::{MonitorGovernorViewData, MonitorLabel, NanoMonitorState};
+use feat_sysmon::ui::{MonitorGovernorViewData, MonitorLabel, NanoMonitorState};
 
 use crate::state::StudioState;
 

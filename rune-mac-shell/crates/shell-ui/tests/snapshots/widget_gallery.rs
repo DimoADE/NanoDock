@@ -419,62 +419,6 @@ fn snapshot_settings_shot_record_border_modes() {
 }
 
 #[test]
-fn snapshot_stitch_toolbar_modes() {
-    use shell_ui::shot::{
-        STITCH_TOOLBAR_WIN_H_DIP, STITCH_TOOLBAR_WIN_W_DIP, ShotStitchToolbarState,
-        shot_stitch_toolbar_view,
-    };
-
-    let Some(gpu) = Gpu::test_headless() else {
-        eprintln!("skipping stitch toolbar snapshots: no headless GPU adapter");
-        return;
-    };
-    let dir = snapshot_output_dir("shell-ui-snapshots");
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-
-    for (tag, dark, reduced) in [
-        ("light", false, false),
-        ("dark", true, false),
-        ("rt", true, true),
-    ] {
-        let (sw, sh) = (
-            STITCH_TOOLBAR_WIN_W_DIP as u32,
-            STITCH_TOOLBAR_WIN_H_DIP as u32,
-        );
-        let st = ShotStitchToolbarState {
-            theme_dark: dark,
-            reduce_transparency: reduced,
-            locale: UiLocale::ZhCn,
-            tooltip_below: true,
-            hovered_button: Some(3),
-            ..ShotStitchToolbarState::default()
-        };
-        let mut rt = Runtime::new(
-            st,
-            |s, _| shot_stitch_toolbar_view(s),
-            (STITCH_TOOLBAR_WIN_W_DIP, STITCH_TOOLBAR_WIN_H_DIP),
-            Env::new(dark, 1.0),
-        );
-        rt.set_transparent(true);
-        rt.frame(0.0);
-        let target = Offscreen::new(&gpu.device, sw, sh);
-        macos_optical::render_runtime_to_offscreen(
-            &mut renderer,
-            &gpu.device,
-            &gpu.queue,
-            &target,
-            &mut rt,
-        );
-        write_png(
-            &dir.join(format!("stitch_toolbar_{tag}.png")),
-            sw,
-            sh,
-            &target.read(&gpu.device),
-        );
-    }
-}
-
-#[test]
 fn snapshot_gallery_island_ai_quota_modes() {
     use shell_ui::popover::gallery_island::AiProviderConnectMode;
     use shell_ui::popover::gallery_island_catalog::IslandCatalogCategory;

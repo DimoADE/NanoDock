@@ -205,12 +205,11 @@ impl FilesWindowController {
             });
             match FilesEngine::new(Some(wake_cb)) {
                 Ok(mut engine) => {
-                if let Some(rt) = self.runtime.upgrade() {
-                    let adapter = crate::search_window::NanoFilesSearchAdapter::new(
-                        rt.search_engine_slot(),
-                        rt.search_accelerate_files_flag(),
-                    );
-                    engine.set_index_search_provider(Some(Arc::new(adapter)));
+                if let Some(rt) = self.runtime.upgrade()
+                    && let Some(provider) =
+                        crate::features::search_bridge::files_index_search_provider(&rt)
+                {
+                    engine.set_index_search_provider(Some(provider));
                 }
                     engine.refresh_volumes();
                     self.sta_shell = Some(engine.sta_worker());

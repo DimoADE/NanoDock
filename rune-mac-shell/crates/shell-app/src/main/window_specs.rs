@@ -116,15 +116,17 @@ fn push_secondary_app_window_specs(
         &hosts.spotlight_controller,
         launch_cfg.targeted_window.as_deref() == Some("settings"),
     ));
-    windows.push(crate::monitor_window::window_spec(
+    windows.extend(crate::features::sysmon_bridge::build_monitor_windows(
         runtime,
         launch_cfg.targeted_window.as_deref() == Some("monitor"),
         launch_cfg.open_monitor_on_start,
     ));
-    windows.push(crate::search_window::window_spec(
+    if let Some(spec) = crate::features::search_bridge::build_search_window(
         runtime,
         launch_cfg.targeted_window.as_deref() == Some("search"),
-    ));
+    ) {
+        windows.push(spec);
+    }
     windows.push(crate::settings_window::gallery_spec(
         runtime,
         launch_cfg.targeted_window.as_deref() == Some("widget_library"),

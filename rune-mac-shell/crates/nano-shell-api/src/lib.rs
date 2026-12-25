@@ -15,6 +15,7 @@ pub mod minimize;
 pub mod registry;
 pub mod settings;
 pub mod spotlight;
+pub mod telemetry;
 
 #[cfg(test)]
 mod tests;
@@ -33,4 +34,8 @@ pub use menubar::{MenuBarClusterProvider, MenuBarClusterSide, MenuBarPillEntry, 
 pub use minimize::{MinimizeArbitrator, MinimizeDecision, MinimizeSource};
 pub use registry::FeatureRegistry;
 pub use settings::{SettingsContributor, SettingsGroup, SettingsNavItem, SettingsRenderCtx};
-pub use spotlight::{SpotlightHit, SpotlightHitKind, SpotlightProvider, SpotlightQuery};
+pub use spotlight::{
+    DirectorySearchHit, DirectorySearchRequest, DirectorySearchService, SpotlightHit,
+    SpotlightHitKind, SpotlightProvider, SpotlightQuery,
+};
+pub use telemetry::TelemetrySnapshot;

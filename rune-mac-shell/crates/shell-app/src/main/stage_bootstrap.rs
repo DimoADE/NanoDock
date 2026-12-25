@@ -24,7 +24,7 @@ pub(super) fn start_stage_manager_and_hotkey(
     if stop_boot.load(Ordering::Acquire) {
         return;
     }
-    crate::monitor_window::start_live_takeover_and_auto_open(rt_boot);
+    crate::features::sysmon_bridge::start_live_takeover_and_auto_open(rt_boot);
     let pop_for_sm = Arc::downgrade(pop_boot);
     let rt_for_pop_dismiss = Arc::downgrade(rt_boot);
     let dismiss_popovers: DismissPopoversFn = Arc::new(move || {

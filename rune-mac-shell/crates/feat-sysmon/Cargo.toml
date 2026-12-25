@@ -1,0 +1,42 @@
+[package]
+name = "feat-sysmon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Layer 3 vertical feature crate for NanoMonitor (telemetry UI, host service, MenuBarClusterProvider telemetry pill, TelemetrySnapshot publisher, and settings contributor)."
+
+[features]
+default = []
+dev-tooling = []
+
+[dependencies]
+macos-kit = { workspace = true }
+nano-config = { workspace = true }
+nano-core = { workspace = true }
+nano-i18n = { workspace = true }
+nano-shell-api = { workspace = true }
+rune = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+shell-sysmon = { workspace = true }
+shell-ui = { workspace = true }
+shell-win32 = { workspace = true }
+windows-core = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Memory",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_TaskScheduler",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

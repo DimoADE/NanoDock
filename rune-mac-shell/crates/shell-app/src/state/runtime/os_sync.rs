@@ -196,29 +196,6 @@ impl ShellRuntime {
             .map(|w| (0, w.clone()))
     }
 
-    /// Picks the most recently focused live NanoMonitor window, if any.
-    pub(crate) fn pick_existing_monitor_window(
-        &self,
-    ) -> Option<(isize, AppHandle<shell_ui::monitor::NanoMonitorState>)> {
-        let preferred = crate::state::window_focus::last_focused_hwnd("monitor");
-        let windows = self
-            .windows.monitor_windows
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if preferred != 0
-            && let Some(handle) = windows.get(&preferred)
-        {
-            return Some((preferred, handle.clone()));
-        }
-        if let Some((&hwnd, handle)) = windows.iter().next() {
-            return Some((hwnd, handle.clone()));
-        }
-        drop(windows);
-        std::sync::OnceLock::get(&self.windows.monitor_window)
-            .filter(|w| w.is_visible())
-            .map(|w| (0, w.clone()))
-    }
-
     /// Opens or focuses NanoFiles at `initial_path`, falling back to Windows File Explorer.
     pub fn open_files(&self, initial_path: Option<std::path::PathBuf>) {
         if let Some(cb) = std::sync::OnceLock::get(&self.hooks.open_files_cb) {
@@ -707,138 +684,19 @@ impl ShellRuntime {
         }
     }
 
-    /// Dispatches a state mutation closure onto the standalone NanoMonitor window if registered.
-    pub fn update_monitor_window(
-        &self,
-        f: impl FnOnce(&mut shell_ui::monitor::NanoMonitorState) + Clone + Send + 'static,
-    ) {
-        for handle in self.windows.monitor_windows.lock().unwrap_or_else(|e| e.into_inner()).values() {
-            let f = f.clone();
-            handle.update(move |state, _| f(state));
-        }
-    }
-
     /// Opens or focuses the standalone NanoMonitor window using the configured default open behavior.
-    pub fn open_monitor_window(&self, tab: Option<shell_ui::monitor::MonitorTab>) {
-        self.open_monitor_window_with_mode(tab, false);
+    pub fn open_monitor_window(&self, tab_index: Option<u32>) {
+        crate::features::sysmon_bridge::open_monitor_window_by_index(tab_index, false);
     }
 
     /// Explicitly opens a new standalone NanoMonitor window.
-    pub fn open_new_monitor_window(&self, tab: Option<shell_ui::monitor::MonitorTab>) {
-        self.open_monitor_window_with_mode(tab, true);
-    }
-
-    fn open_monitor_window_with_mode(
-        &self,
-        tab: Option<shell_ui::monitor::MonitorTab>,
-        force_new: bool,
-    ) {
-        let Some(window) = std::sync::OnceLock::get(&self.windows.monitor_window) else {
-            return;
-        };
-        let prefer_existing = !force_new
-            && self.nano_window_open_behavior()
-                == shell_win32::NanoWindowOpenBehavior::PreferExisting;
-        let existing = self.pick_existing_monitor_window();
-        if let Some((hwnd, target)) = existing {
-            if prefer_existing {
-                if let Some(t) = tab {
-                    target.update(move |state, _| {
-                        state.active_tab = t;
-                        if t.is_process_like_tab() {
-                            state.sort_col = t.default_sort_column();
-                        }
-                    });
-                    if let Some(cb) = std::sync::OnceLock::get(&self.hooks.monitor_open_sync_cb) {
-                        cb(true, Some(t));
-                    }
-                }
-                crate::state::window_focus::present_window_handle(&target, hwnd);
-                return;
-            }
-            if let Some(open) = std::sync::OnceLock::get(&self.hooks.new_monitor_cb) {
-                open(tab);
-                return;
-            }
-        }
-        let was_visible = window.is_visible();
-        let prefs = self
-            .stores.settings_store
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .settings()
-            .preferences
-            .clone();
-        let mon = prefs.nano_monitor;
-        let locale = self.locale();
-        let dark = self.effective_dark_theme();
-        let rt = self.effective_reduce_transparency();
-        let rm = self.effective_reduce_motion();
-        let tiled = prefs.tiled_sidebar;
-        let target_tab = tab.or_else(|| {
-            (!was_visible).then(|| {
-                shell_ui::monitor::MonitorTab::from_index(mon.default_tab as usize)
-                    .unwrap_or(shell_ui::monitor::MonitorTab::Overview)
-            })
-        });
-        let (ifeo_active, takeover_badge) = if self.is_headless {
-            (mon.replace_system_taskmgr_ifeo, Default::default())
-        } else {
-            query_live_monitor_takeover_state(mon.intercept_ctrl_shift_esc)
-        };
-        if self.windows.monitor_windows.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-            && let Some(cb) = std::sync::OnceLock::get(&self.hooks.monitor_prefs_sync_cb)
-        {
-            cb(&mon);
-        }
-        window.update(move |state, _| {
-            state.locale = locale;
-            state.dark = dark;
-            state.reduce_transparency = rt;
-            state.reduce_motion = rm;
-            state.tiled_sidebar = tiled;
-            state.sample_interval_ms = mon.sample_interval_ms;
-            state.highlight_single_core_spike = mon.highlight_single_core_spike;
-            state.confirm_before_kill = mon.confirm_before_kill;
-            state.show_system_processes = mon.show_system_processes;
-            state.show_bottom_charts = mon.show_bottom_charts;
-            state.heat_shading = mon.show_heat_shading;
-            state.device_drawer_open = mon.show_device_drawer;
-            state.ifeo_enabled = ifeo_active;
-            state.ctrl_shift_esc_hook_enabled = mon.intercept_ctrl_shift_esc;
-            state.takeover_status = takeover_badge;
-            if let Some(t) = target_tab {
-                state.active_tab = t;
-                if t.is_process_like_tab() {
-                    state.sort_col = t.default_sort_column();
-                }
-            }
-            if !was_visible {
-                let mode = if mon.default_tree_view {
-                    shell_ui::monitor::ProcessViewMode::Tree
-                } else if mon.default_group_by_app {
-                    shell_ui::monitor::ProcessViewMode::Grouped
-                } else {
-                    shell_ui::monitor::ProcessViewMode::Flat
-                };
-                state.set_proc_view_mode(mode);
-                state.paused = false;
-                state.status_banner = None;
-            }
-        });
-        window.open();
-        window.show();
-        window.focus();
-        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.monitor_open_sync_cb) {
-            cb(true, target_tab);
-        }
+    pub fn open_new_monitor_window(&self, tab_index: Option<u32>) {
+        crate::features::sysmon_bridge::open_monitor_window_by_index(tab_index, true);
     }
 
     /// Gracefully shuts down the background NanoMonitor telemetry/Governor service if attached.
     pub fn shutdown_monitor_service(&self) {
-        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.monitor_shutdown_cb) {
-            cb();
-        }
+        crate::features::sysmon_bridge::shutdown_monitor_service();
     }
 
     /// Synchronizes theme, transparency, motion, locale, and sidebar style into NanoMonitor.
@@ -848,19 +706,14 @@ impl ShellRuntime {
         let rt = self.effective_reduce_transparency();
         let rm = self.effective_reduce_motion();
         let tiled = self
-            .stores.settings_store
+            .stores
+            .settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
             .preferences
             .tiled_sidebar;
-        self.update_monitor_window(move |state| {
-            state.locale = locale;
-            state.dark = dark;
-            state.reduce_transparency = rt;
-            state.reduce_motion = rm;
-            state.tiled_sidebar = tiled;
-        });
+        crate::features::sysmon_bridge::sync_monitor_appearance(dark, rt, rm, locale, tiled);
     }
 
     /// Synchronizes theme, Reduce Transparency, locale, and sidebar presentation into the
@@ -890,79 +743,14 @@ impl ShellRuntime {
     /// Synchronizes persisted `NanoMonitorPreferences` into both `MonitorService` and the UI window.
     pub fn sync_monitor_preferences(&self) {
         let mon = self
-            .stores.settings_store
+            .stores
+            .settings_store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .settings()
             .preferences
             .nano_monitor
             .clone();
-        if let Some(cb) = std::sync::OnceLock::get(&self.hooks.monitor_prefs_sync_cb) {
-            cb(&mon);
-        }
-        let rules: Vec<shell_ui::monitor::MonitorGovernorRule> = mon
-            .app_rules
-            .iter()
-            .map(|r| shell_ui::monitor::MonitorGovernorRule {
-                process_name: r.process_name.clone(),
-                action: match r.action {
-                    shell_win32::ProcessRuleAction::EcoQos => "eco_qos",
-                    shell_win32::ProcessRuleAction::BelowNormal => "below_normal",
-                    shell_win32::ProcessRuleAction::Idle => "idle",
-                    shell_win32::ProcessRuleAction::Normal => "normal",
-                    shell_win32::ProcessRuleAction::High => "high",
-                    shell_win32::ProcessRuleAction::AffinityOnly => "affinity_only",
-                    shell_win32::ProcessRuleAction::Exempt => "exempt",
-                }
-                .to_owned(),
-                affinity_mask: r.affinity_mask,
-                enabled: r.enabled,
-            })
-            .collect();
-        let (ifeo_active, takeover_badge) = if self.is_headless {
-            (mon.replace_system_taskmgr_ifeo, Default::default())
-        } else {
-            query_live_monitor_takeover_state(mon.intercept_ctrl_shift_esc)
-        };
-        self.update_monitor_window(move |state| {
-            state.sample_interval_ms = mon.sample_interval_ms;
-            state.highlight_single_core_spike = mon.highlight_single_core_spike;
-            state.confirm_before_kill = mon.confirm_before_kill;
-            state.show_system_processes = mon.show_system_processes;
-            state.show_bottom_charts = mon.show_bottom_charts;
-            state.heat_shading = mon.show_heat_shading;
-            state.device_drawer_open = mon.show_device_drawer;
-            state.ifeo_enabled = ifeo_active;
-            state.ctrl_shift_esc_hook_enabled = mon.intercept_ctrl_shift_esc;
-            state.takeover_status = takeover_badge;
-            state.governor.enabled = mon.governor_enabled;
-            state.governor.dry_run = mon.governor_dry_run;
-            state.governor.cpu_threshold = mon.governor_cpu_threshold;
-            state.governor.protect_foreground = mon.governor_protect_foreground;
-            state.governor.use_eco_qos = mon.governor_use_eco_qos;
-            state.governor.rules = rules;
-        });
+        crate::features::sysmon_bridge::sync_monitor_preferences(&mon);
     }
-}
-
-fn query_live_monitor_takeover_state(
-    hook_enabled: bool,
-) -> (bool, shell_ui::monitor::TakeoverBadgeStatus) {
-    let ifeo = shell_win32::query_taskmgr_ifeo_status();
-    let active = matches!(ifeo, shell_win32::TaskMgrTakeoverStatus::ActiveOurs);
-    let badge = match ifeo {
-        shell_win32::TaskMgrTakeoverStatus::ActiveOurs => {
-            shell_ui::monitor::TakeoverBadgeStatus::FullIfeo
-        }
-        shell_win32::TaskMgrTakeoverStatus::TakenByOther(other) => {
-            shell_ui::monitor::TakeoverBadgeStatus::TakenByOther(other)
-        }
-        shell_win32::TaskMgrTakeoverStatus::Inactive if hook_enabled => {
-            shell_ui::monitor::TakeoverBadgeStatus::HotkeyOnly
-        }
-        shell_win32::TaskMgrTakeoverStatus::Inactive => {
-            shell_ui::monitor::TakeoverBadgeStatus::Inactive
-        }
-    };
-    (active, badge)
 }

@@ -274,3 +274,7 @@ fn format_scm_error(action: &str, service_name: &str, err: &windows::core::Error
         format!("{action} \"{service_name}\" 失败: {err}")
     }
 }
+
+#[cfg(test)]
+#[path = "tests/services.rs"]
+mod tests;

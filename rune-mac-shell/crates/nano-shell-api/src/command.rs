@@ -158,6 +158,12 @@ pub enum AppCommand {
     },
     /// Dismiss any active floating popover surface.
     DismissPopover,
+    /// Broadcast screenshot/capture yield state so always-on-top shell surfaces
+    /// (Dock, Island, Desktop Widgets) can temporarily yield without hardcoded HWNDs.
+    ScreenshotYield {
+        active: bool,
+        target_hwnd: Option<isize>,
+    },
     /// Switch the active display locale.
     SetLocale(UiLocale),
     /// Toggle global light/dark theme.

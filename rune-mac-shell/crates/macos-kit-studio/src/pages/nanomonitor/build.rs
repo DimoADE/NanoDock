@@ -8,7 +8,7 @@ use macos_kit::{ControlSize, MacLanguage, MacTheme};
 use rune::{Color, El, Icon, Spring, Transition, col, el, icon, row, text};
 use shell_ui::UiLocale;
 use shell_ui::colors::{MonitorPalette, monitor_palette};
-use shell_ui::monitor::{NanoMonitorState, demo_state};
+use feat_sysmon::ui::{NanoMonitorState, demo_state};
 
 use crate::stage::{
     header_badge_theme, page_header, stage_card, stage_card_with_header_actions,

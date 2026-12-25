@@ -12,7 +12,7 @@ use shell_ui::charts::{
     render_segmented_pressure_bar,
 };
 use shell_ui::colors::MonitorPalette;
-use shell_ui::monitor::{NanoMonitorState, format_bytes, format_percent};
+use feat_sysmon::ui::{NanoMonitorState, format_bytes, format_percent};
 
 use crate::stage::{inner_bento_panel, inner_bento_panel_with_header, stage_card};
 use crate::state::StudioState;

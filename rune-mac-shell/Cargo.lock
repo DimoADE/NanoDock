@@ -1247,6 +1247,69 @@ dependencies = [
 ]
 
 [[package]]
+name = "feat-capture"
+version = "0.3.0"
+dependencies = [
+ "image",
+ "macos-kit",
+ "macos-optical",
+ "nano-config",
+ "nano-core",
+ "nano-i18n",
+ "nano-shell-api",
+ "png",
+ "rune 0.0.1",
+ "serde",
+ "serde_json",
+ "shell-capture",
+ "shell-compositor",
+ "shell-ui",
+ "shell-win32",
+ "windows",
+ "windows-core 0.62.2",
+]
+
+[[package]]
+name = "feat-search"
+version = "0.3.0"
+dependencies = [
+ "macos-kit",
+ "macos-optical",
+ "nano-config",
+ "nano-core",
+ "nano-i18n",
+ "nano-shell-api",
+ "rune 0.0.1",
+ "serde",
+ "serde_json",
+ "shell-compositor",
+ "shell-files",
+ "shell-search",
+ "shell-ui",
+ "shell-win32",
+ "windows",
+]
+
+[[package]]
+name = "feat-sysmon"
+version = "0.3.0"
+dependencies = [
+ "macos-kit",
+ "nano-config",
+ "nano-core",
+ "nano-i18n",
+ "nano-shell-api",
+ "rune 0.0.1",
+ "serde",
+ "serde_json",
+ "shell-sysmon",
+ "shell-ui",
+ "shell-win32",
+ "windows",
+ "windows-core 0.62.2",
+]
+
+[[package]]
 name = "filetime"
 version = "0.2.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2164,6 +2227,8 @@ dependencies = [
 name = "macos-kit-studio"
 version = "0.3.0"
 dependencies = [
+ "feat-capture",
+ "feat-sysmon",
  "macos-kit",
  "macos-optical",
  "mimalloc",
@@ -4224,6 +4289,9 @@ dependencies = [
  "crossbeam-channel",
  "feat-appmgr",
  "feat-archive",
+ "feat-capture",
+ "feat-search",
+ "feat-sysmon",
  "image",
  "libmimalloc-sys",
  "macos-optical",
@@ -4482,6 +4550,7 @@ dependencies = [
  "rune-modules",
  "serde",
  "serde_json",
+ "sha2",
  "shell-widget-ir",
  "ureq",
 ]

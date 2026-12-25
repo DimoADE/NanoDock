@@ -614,9 +614,7 @@ impl ShellRuntime {
         self.update_toast_banner(move |state| {
             state.set_locale(locale);
         });
-        self.update_monitor_window(move |state| {
-            state.locale = locale;
-        });
+        self.sync_monitor_appearance();
         self.sync_files_appearance();
         self.sync_archive_appearance();
         self.sync_appmgr_appearance();

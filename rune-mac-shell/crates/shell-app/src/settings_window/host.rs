@@ -96,17 +96,17 @@ fn handle_change(
             rt.open_monitor_window(None);
         }
         Change::Set(Label::MonitorReplaceTaskMgrIfeo, value) => {
-            crate::monitor_window::actions::spawn_set_ifeo_takeover(rt, value != 0);
+            crate::features::sysmon_bridge::spawn_set_ifeo_takeover(value != 0);
         }
         Change::Set(Label::MonitorAdminAuthorization, value) => {
-            crate::monitor_window::authorization::change(rt, value != 0);
+            crate::features::sysmon_bridge::authorization_change(value != 0);
             return Ok(());
         }
         Change::Command(Label::MonitorRestoreNativeTaskMgr) => {
-            crate::monitor_window::actions::spawn_restore_native_taskmgr(rt);
+            crate::features::sysmon_bridge::spawn_restore_native_taskmgr();
         }
         Change::Command(Label::MonitorLaunchNativeTaskMgr) => {
-            crate::monitor_window::actions::spawn_launch_native_taskmgr_bypass(rt);
+            crate::features::sysmon_bridge::spawn_launch_native_taskmgr_bypass();
         }
         Change::Command(Label::ArchiveOpenDefaultApps) => {
             shell_archive::win_assoc::open_windows_default_apps_page()
@@ -825,10 +825,10 @@ fn wire_tray_launchers(
                 };
                 if use_monitor {
                     let tab = match id {
-                        "monitor:cpu" => Some(shell_ui::monitor::MonitorTab::Cpu),
-                        "monitor:memory" => Some(shell_ui::monitor::MonitorTab::Memory),
-                        "monitor:network" => Some(shell_ui::monitor::MonitorTab::Network),
-                        "monitor:disk" => Some(shell_ui::monitor::MonitorTab::Disk),
+                        "monitor:cpu" => Some(2),
+                        "monitor:memory" => Some(3),
+                        "monitor:disk" => Some(5),
+                        "monitor:network" => Some(6),
                         _ => None,
                     };
                     runtime.open_monitor_window(tab);

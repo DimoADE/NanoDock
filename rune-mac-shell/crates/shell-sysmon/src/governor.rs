@@ -507,3 +507,7 @@ fn apply_single_decision(decision: &GovernorDecision) -> bool {
     }
     ok
 }
+
+#[cfg(test)]
+#[path = "tests/governor.rs"]
+mod tests;

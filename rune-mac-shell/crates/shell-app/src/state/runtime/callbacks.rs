@@ -496,19 +496,8 @@ impl ShellRuntime {
         std::sync::Arc::clone(self.search_session.engine.get_or_init(init))
     }
 
-    pub(crate) fn register_search_window(
-        &self,
-        handle: rune::AppHandle<shell_ui::search::NanoSearchState>,
-    ) {
-        let _ = self.search_session.window.set(handle);
-    }
-
     pub(crate) fn register_search_ready_cb(&self, cb: super::types::SurfaceWakeFn) {
         let _ = self.search_session.ready_cb.set(cb);
-    }
-
-    pub(crate) fn search_ready_cb(&self) -> Option<super::types::SurfaceWakeFn> {
-        std::sync::OnceLock::get(&self.search_session.ready_cb).cloned()
     }
 
     pub(crate) fn notify_search_ready(&self) {

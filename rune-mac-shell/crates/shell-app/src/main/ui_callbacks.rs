@@ -23,9 +23,9 @@ use crate::popovers::{
     open_dock_app_context_menu, open_dock_settings_menu, open_downloads_stack_context_menu,
     open_downloads_stack_popover, open_recycle_bin_context_menu,
 };
-use crate::shot_window::NanoShotController;
+use crate::features::capture_bridge::wire_capture_controller;
 use crate::spotlight::{SpotlightController, build_spotlight_callbacks};
-use crate::state::{ShellRuntime, ShotTriggerAction};
+use crate::state::ShellRuntime;
 use crate::watchdog::monotonic_now_ms;
 
 use super::host_bundle::ShellHostBundle;
@@ -613,55 +613,12 @@ fn wire_nanoshot_controller(
     surface: &ShellSurfaceApps,
     hosts: &ShellHostBundle,
 ) {
-    if is_headless {
-        return;
-    }
-    let runtime = Arc::clone(&surface.runtime);
-    let rt_dispatch = Arc::downgrade(&runtime);
-    let ui_dispatcher: crate::shot_window::UiDispatcher = Arc::new(move |task| {
-        let Some(rt_live) = rt_dispatch.upgrade() else {
-            return;
-        };
-        let task_slot = Arc::new(Mutex::new(Some(task)));
-        let task_ui = Arc::clone(&task_slot);
-        rt_live.windows.menubar_handle.update_if(move |_, _| {
-            if let Ok(mut guard) = task_ui.lock()
-                && let Some(job) = guard.take()
-            {
-                job();
-            }
-            false
-        });
-    });
-    let shot_ctrl = NanoShotController::new(Arc::clone(&runtime), ui_dispatcher);
-    if let Some(tb_ctrl) = surface.toast_banner_controller.as_ref() {
-        shot_ctrl.attach_toast_controller(Arc::clone(tb_ctrl));
-    }
-    let trigger_ctrl = Arc::clone(&shot_ctrl);
-    runtime.set_shot_trigger_callback(Arc::new(move |action| match action {
-        ShotTriggerAction::Capture => trigger_ctrl.start_region_capture(),
-        ShotTriggerAction::PinClipboard => trigger_ctrl.pin_from_clipboard(),
-        ShotTriggerAction::TogglePinsVisibility => trigger_ctrl.toggle_all_pins_visibility(),
-        ShotTriggerAction::RestoreClosedPin => trigger_ctrl.restore_last_closed_pin(),
-        ShotTriggerAction::OpenHistory => trigger_ctrl.open_history_panel(),
-        ShotTriggerAction::ToggleHistory => trigger_ctrl.toggle_history_panel(),
-        ShotTriggerAction::ClearHistory => trigger_ctrl.clear_history(),
-    }));
-    let prefs_ctrl = Arc::clone(&shot_ctrl);
-    runtime.set_shot_prefs_changed_callback(Arc::new(move |prefs| {
-        prefs_ctrl.sync_preferences(prefs);
-    }));
-    let appearance_ctrl = Arc::clone(&shot_ctrl);
-    runtime.set_shot_appearance_sync_callback(Arc::new(move || {
-        appearance_ctrl.sync_appearance();
-    }));
-    let toast_ctrl = Arc::clone(&shot_ctrl);
-    runtime.set_shot_toast_click_callback(Arc::new(move |id| {
-        crate::shot_window::handle_nanoshot_toast_click(id, &|| {
-            toast_ctrl.open_history_panel();
-        })
-    }));
-    if let Ok(mut slot) = hosts.shot_controller.lock() {
+    if let Some(shot_ctrl) = wire_capture_controller(
+        is_headless,
+        &surface.runtime,
+        surface.toast_banner_controller.clone(),
+    ) && let Ok(mut slot) = hosts.shot_controller.lock()
+    {
         *slot = Some(shot_ctrl);
     }
 }

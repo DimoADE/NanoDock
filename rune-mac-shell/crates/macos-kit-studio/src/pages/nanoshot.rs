@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use macos_kit::controls::{BadgeStyle, MacBadge};
 use macos_kit::{ControlSize, MacLanguage};
 use rune::{El, Pixels, Spring, SurfaceFit, TextEdit, col, el, row};
-use shell_ui::shot::{
+use feat_capture::ui::{
     ShotHistoryItemView, ShotHistoryState, ShotHudRipple, ShotOcrLineView, ShotOverlayState,
     ShotPhase, ShotPinState, ShotRecordHudState, ShotRecordState, ShotRectDip, ShotStitchState,
     ShotToolKind, ShotToolbarTooltip, shot_history_view, shot_overlay_view, shot_pin_view,

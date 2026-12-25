@@ -301,35 +301,5 @@ fn infer_publisher(name: &str, exe_path: Option<&str>) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn startup_approved_binary_encoding_and_decoding_match_windows_spec() {
-        assert_eq!(parse_startup_approved_enabled(&[]), None);
-        assert_eq!(parse_startup_approved_enabled(&[0x02, 0, 0, 0]), Some(true));
-        assert_eq!(parse_startup_approved_enabled(&[0x06, 0, 0, 0]), Some(true));
-        assert_eq!(parse_startup_approved_enabled(&[0x03, 0, 0, 0]), Some(false));
-        assert_eq!(parse_startup_approved_enabled(&[0x07, 0, 0, 0]), Some(false));
-
-        let on = build_startup_approved_bytes(true);
-        let off = build_startup_approved_bytes(false);
-        assert_eq!(on[0], 0x02);
-        assert_eq!(off[0], 0x03);
-        assert_eq!(parse_startup_approved_enabled(&on), Some(true));
-        assert_eq!(parse_startup_approved_enabled(&off), Some(false));
-    }
-
-    #[test]
-    fn extract_exe_path_handles_quoted_and_unquoted_commands() {
-        assert_eq!(
-            extract_exe_path_from_command(r#""C:\Program Files\My App\app.exe" --minimized"#),
-            Some(r"C:\Program Files\My App\app.exe".to_string())
-        );
-        assert_eq!(
-            extract_exe_path_from_command(r"C:\Tools\helper.exe /background"),
-            Some(r"C:\Tools\helper.exe".to_string())
-        );
-        assert_eq!(extract_exe_path_from_command("   "), None);
-    }
-}
+#[path = "tests/startup.rs"]
+mod tests;

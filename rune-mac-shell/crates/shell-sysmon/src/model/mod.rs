@@ -26,3 +26,7 @@ pub use metrics::{
 pub use process::{
     ProcessAccessLevel, ProcessPriority, ProcessRow, ProcessTreeNode, derive_app_group_name,
 };
+
+#[cfg(test)]
+#[path = "tests/model.rs"]
+mod tests;

@@ -11,7 +11,7 @@ use macos_kit::tokens::typography::{MacTextRole, MacTypography};
 use rune::{Align, Color, El, col, el, row, text};
 use shell_ui::UiLocale;
 use shell_ui::colors::MonitorPalette;
-use shell_ui::monitor::{
+use feat_sysmon::ui::{
     MonitorAccessLevel, MonitorLabel, MonitorMemoryPressure, MonitorProcessItem, NanoMonitorState,
     format_bytes, format_percent, format_uptime,
 };

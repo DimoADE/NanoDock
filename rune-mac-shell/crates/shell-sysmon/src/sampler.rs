@@ -748,3 +748,7 @@ fn flatten_subtree(
     out[out_pos].descendant_pids = descendants.clone();
     descendants
 }
+
+#[cfg(test)]
+#[path = "tests/sampler.rs"]
+mod tests;

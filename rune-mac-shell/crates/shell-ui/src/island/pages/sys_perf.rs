@@ -17,7 +17,21 @@ use crate::colors::{IslandPalette, MonitorPalette, monitor_palette};
 use crate::i18n::UiLocale;
 use crate::island::copy::loc4;
 use crate::island::state::NanoIslandState;
-use crate::monitor::{format_bytes, format_percent, format_rate_bps};
+use nano_core::{format_bytes, format_rate_bps};
+
+#[inline]
+fn format_percent(pct: f32) -> String {
+    let clamped = if pct.is_finite() {
+        pct.clamp(0.0, 999.9)
+    } else {
+        0.0
+    };
+    if clamped >= 99.5 {
+        format!("{clamped:.0}%")
+    } else {
+        format!("{clamped:.1}%")
+    }
+}
 
 use super::{press_hub_action, wheel_scroll_list};
 

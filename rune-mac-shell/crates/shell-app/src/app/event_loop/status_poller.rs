@@ -294,7 +294,7 @@ fn has_any_overlay_open(runtime: &ShellRuntime) -> bool {
         || runtime.is_apps_launcher_open()
         || runtime.spotlight_hwnd() != 0
         || !runtime.windows.settings_windows.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-        || !runtime.windows.monitor_windows.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        || crate::features::sysmon_bridge::has_open_monitor_windows()
         || std::sync::OnceLock::get(&runtime.windows.widget_gallery).is_some_and(|w| w.is_visible())
         || std::sync::OnceLock::get(&runtime.windows.add_apps_dialog).is_some_and(|w| w.is_visible())
         || std::sync::OnceLock::get(&runtime.windows.onboarding_window).is_some_and(|w| w.is_visible())

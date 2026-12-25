@@ -7,20 +7,33 @@ repository.workspace = true
 description = "rune-mac-shell desktop shell binary combining MenuBar, Liquid Glass Dock, DirectComposition HostBackdrop, and Win32 ExplorerGuard"
 
 [features]
-default = ["dev-tooling", "feat-archive", "feat-appmgr"]
+default = ["dev-tooling", "feat-archive", "feat-appmgr", "feat-capture", "feat-sysmon", "feat-search"]
 # Enables Rune's release-mode headless agent tooling (`--snap`, `--tree`, `--desktop`, `--script`,
-# etc.). End-user release packaging builds with `--no-default-features --features feat-archive,feat-appmgr`
+# etc.). End-user release packaging builds with `--no-default-features --features feat-archive,feat-appmgr,feat-capture,feat-sysmon,feat-search`
 # to trim ~3.5 MB from NanoDock.exe; `--no-default-features` also builds a lean shell without
-# Archive/AppManager vertical feature crates.
-dev-tooling = ["rune/tooling", "feat-archive?/dev-tooling", "feat-appmgr?/dev-tooling"]
+# vertical feature crates.
+dev-tooling = [
+    "rune/tooling",
+    "feat-archive?/dev-tooling",
+    "feat-appmgr?/dev-tooling",
+    "feat-capture?/dev-tooling",
+    "feat-sysmon?/dev-tooling",
+    "feat-search?/dev-tooling",
+]
 feat-archive = ["dep:feat-archive"]
 feat-appmgr = ["dep:feat-appmgr"]
+feat-capture = ["dep:feat-capture"]
+feat-sysmon = ["dep:feat-sysmon"]
+feat-search = ["dep:feat-search"]
 
 [dependencies]
 arc-swap = "1"
 crossbeam-channel = "0.5"
 feat-appmgr = { workspace = true, optional = true }
 feat-archive = { workspace = true, optional = true }
+feat-capture = { workspace = true, optional = true }
+feat-search = { workspace = true, optional = true }
+feat-sysmon = { workspace = true, optional = true }
 image = { workspace = true }
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
 macos-optical = { workspace = true }

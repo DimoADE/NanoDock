@@ -542,47 +542,5 @@ impl SystemThermalProbe {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_kelvin_and_tenth_kelvin_and_filters_invalid_values() {
-        let c = parse_kelvin_celsius(318.15).expect("45C");
-        assert!((c - 45.0).abs() < 0.05);
-        let c10 = parse_kelvin_celsius(3231.5).expect("50C in 0.1K");
-        assert!((c10 - 50.0).abs() < 0.05);
-        assert_eq!(parse_kelvin_celsius(0.0), None);
-        assert_eq!(parse_kelvin_celsius(273.15), None);
-        assert_eq!(parse_kelvin_celsius(500.0), None);
-    }
-
-    #[test]
-    fn prefers_live_gpu_or_storage_over_static_low_acpi_stub() {
-        // Desktop boards often expose static 290K (16.85C) ACPI stub while GPU is 50C.
-        let r = select_primary_temperature(Some(16.85), Some(50.0), Some(38.0)).unwrap();
-        assert_eq!(r.source, ThermalSource::Gpu);
-        assert_eq!(r.celsius, 50.0);
-
-        // When ACPI is real (>= 20C), prefer ACPI.
-        let r2 = select_primary_temperature(Some(54.0), Some(48.0), None).unwrap();
-        assert_eq!(r2.source, ThermalSource::Acpi);
-        assert_eq!(r2.celsius, 54.0);
-
-        // Fallback to storage when neither ACPI nor GPU is available.
-        let r3 = select_primary_temperature(None, None, Some(39.0)).unwrap();
-        assert_eq!(r3.source, ThermalSource::Storage);
-        assert_eq!(r3.celsius, 39.0);
-
-        // Fallback to low-range ACPI when no other sensor exists.
-        let r4 = select_primary_temperature(Some(16.85), None, None).unwrap();
-        assert_eq!(r4.source, ThermalSource::Acpi);
-    }
-
-    #[test]
-    fn live_system_thermal_probe_never_panics() {
-        let mut probe = SystemThermalProbe::new();
-        if let Some(reading) = probe.sample() {
-            assert!((MIN_VALID_TEMP_C..=MAX_VALID_TEMP_C).contains(&reading.celsius));
-        }
-    }
-}
+#[path = "tests/thermal.rs"]
+mod tests;

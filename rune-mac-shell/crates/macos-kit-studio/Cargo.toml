@@ -5,6 +5,8 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+feat-capture = { workspace = true, features = ["dev-tooling"] }
+feat-sysmon = { workspace = true, features = ["dev-tooling"] }
 macos-kit = { workspace = true }
 macos-optical = { workspace = true }
 shell-gpu-preview = { workspace = true }

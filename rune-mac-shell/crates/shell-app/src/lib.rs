@@ -33,17 +33,14 @@ mod teardown;
 mod ui_callbacks;
 #[path = "main/window_specs.rs"]
 mod window_specs;
-mod monitor_window;
 pub mod multi_monitor;
 mod onboarding_window;
 pub mod os_services;
 pub mod popovers;
 mod radial_menu;
-mod search_window;
 pub mod spotlight;
 mod settings_window;
 mod shortcuts;
-mod shot_window;
 pub mod startup_metrics;
 pub mod state;
 mod tray_diag;
@@ -67,7 +64,7 @@ fn hide_native_taskbars_on_frame0(guard: &ExplorerGuard) -> bool {
 
 /// Dispatches the elevated NanoMonitor inspection helper subcommand if requested on CLI.
 pub fn dispatch_monitor_inspection_helper() -> Option<i32> {
-    monitor_window::dispatch_inspection_helper()
+    features::sysmon_bridge::dispatch_inspection_helper()
 }
 
 /// Parses CLI arguments or exits cleanly for `--help` / `--version` / parse errors.

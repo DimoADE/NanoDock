@@ -18,7 +18,9 @@ use windows::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE}
 use windows::Win32::System::Diagnostics::Debug::{
     CloseThreadWaitChainSession, GetThreadWaitChain, OPEN_THREAD_WAIT_CHAIN_SESSION_FLAGS,
     OpenThreadWaitChainSession, WAIT_CHAIN_THREAD_OPTIONS, WAITCHAIN_NODE_INFO, WCT_MAX_NODE_COUNT,
-    WCT_OBJNAME_LENGTH,
+    WCT_OBJECT_TYPE, WCT_OBJNAME_LENGTH, WctAlpcType, WctComActivationType, WctComType,
+    WctCriticalSectionType, WctMutexType, WctProcessWaitType, WctSendMessageType, WctSmbIoType,
+    WctSocketIoType, WctThreadType, WctThreadWaitType,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
@@ -811,10 +813,38 @@ fn query_wait_chain(
     (InspectorField::Ok(nodes_out), deadlocked)
 }
 
+fn wct_object_type_label(ty: WCT_OBJECT_TYPE) -> String {
+    if ty == WctThreadType {
+        "Thread".to_string()
+    } else if ty == WctCriticalSectionType {
+        "CriticalSection".to_string()
+    } else if ty == WctSendMessageType {
+        "SendMessage".to_string()
+    } else if ty == WctMutexType {
+        "Mutex".to_string()
+    } else if ty == WctAlpcType {
+        "Alpc".to_string()
+    } else if ty == WctComType {
+        "Com".to_string()
+    } else if ty == WctThreadWaitType {
+        "ThreadWait".to_string()
+    } else if ty == WctProcessWaitType {
+        "ProcessWait".to_string()
+    } else if ty == WctComActivationType {
+        "ComActivation".to_string()
+    } else if ty == WctSocketIoType {
+        "SocketIo".to_string()
+    } else if ty == WctSmbIoType {
+        "SmbIo".to_string()
+    } else {
+        format!("WctObject({})", ty.0)
+    }
+}
+
 fn decode_wct_node(node: &WAITCHAIN_NODE_INFO) -> WaitChainNode {
-    let obj_type = format!("{:?}", node.ObjectType);
+    let is_thread = node.ObjectType == WctThreadType;
+    let obj_type = wct_object_type_label(node.ObjectType);
     let obj_status = format!("{:?}", node.ObjectStatus);
-    let is_thread = obj_type.contains("Thread");
     if is_thread {
         let th = unsafe { node.Anonymous.ThreadObject };
         WaitChainNode {
@@ -840,3 +870,7 @@ fn decode_wct_node(node: &WAITCHAIN_NODE_INFO) -> WaitChainNode {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/inspect.rs"]
+mod tests;

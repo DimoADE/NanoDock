@@ -974,7 +974,7 @@ fn finish_deferred_spotlight_and_benchmark(ctx: &BootstrapContext) {
     if ctx.gate_boot.sleep_or_stop(&ctx.stop_boot, Duration::from_millis(250))
         && ctx.rt_boot.search_preferences().enabled
     {
-        crate::search_window::start_indexing(&ctx.rt_boot);
+        crate::features::search_bridge::start_indexing(&ctx.rt_boot);
     }
 
     // 8. Optional `--benchmark-startup[=MS]`: let background services settle,

@@ -36,10 +36,12 @@ pub type DockAutoHideSyncFn = Arc<dyn Fn(bool) + Send + Sync>;
 /// Callback invoked when live Dock preference changes (`dock_icon_size_dip`, `dock_magnify_percent`,
 /// `downloads_stack`, `show_recents`) require reconfiguring the Dock Win32 HWND / `HostBackdrop`.
 pub type DockLayoutReconfigureFn = Arc<dyn Fn(ShellWindowLayout) + Send + Sync>;
-/// Callback pushing updated `NanoMonitorPreferences` into the background `MonitorService`.
-pub type MonitorPrefsSyncFn = Arc<dyn Fn(&shell_win32::NanoMonitorPreferences) + Send + Sync>;
-/// Callback toggling the background `MonitorService` window-open flag and optional active tab.
-pub type MonitorOpenSyncFn = Arc<dyn Fn(bool, Option<shell_ui::monitor::MonitorTab>) + Send + Sync>;
+/// Persistent admin authorization toggle state surfaced to Settings without depending on `feat-sysmon`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MonitorAdminAuthorization {
+    pub enabled: bool,
+    pub pending: bool,
+}
 /// Callback invoked whenever persisted NanoFiles preferences change so open NanoFiles windows refresh.
 pub type FilesPrefsSyncFn = Arc<dyn Fn(&shell_win32::NanoFilesPreferences) + Send + Sync>;
 /// Callback invoked to open or focus a NanoFiles window at an optional initial directory path.
@@ -415,9 +417,8 @@ impl MonitorTrackingState {
     }
 }
 
-/// Encapsulated NanoSearch lifecycle, engine slot, window handle, and callbacks.
+/// Encapsulated NanoSearch lifecycle, engine slot, and callbacks.
 pub(in crate::state) struct SearchSessionState {
-    pub(in crate::state) window: OnceLock<AppHandle<shell_ui::search::NanoSearchState>>,
     pub(in crate::state) engine: Arc<OnceLock<Arc<shell_search::service::SearchEngine>>>,
     pub(in crate::state) ready_cb: OnceLock<SurfaceWakeFn>,
     pub(in crate::state) open_cb: OnceLock<OpenSearchFn>,
@@ -429,7 +430,6 @@ pub(in crate::state) struct SearchSessionState {
 impl SearchSessionState {
     pub(super) fn new(accelerate_files: bool) -> Self {
         Self {
-            window: OnceLock::new(),
             engine: Arc::new(OnceLock::new()),
             ready_cb: OnceLock::new(),
             open_cb: OnceLock::new(),
@@ -468,7 +468,7 @@ pub struct ShellRuntime {
     pub tray_entries: RwLock<Vec<TrayIconEntry>>,
     pub tray_screen_rects: RwLock<TrayScreenRectMap>,
     pub(in crate::state) tray_tracker_rects: Mutex<Option<Arc<RwLock<TrayScreenRectMap>>>>,
-    pub monitor_authorization: Mutex<shell_ui::monitor::AdminAuthorization>,
+    pub monitor_authorization: Mutex<MonitorAdminAuthorization>,
     pub(in crate::state) search_session: SearchSessionState,
     pub spotlight_hotkey_chord: RwLock<String>,
     pub spotlight_indexer: Option<SpotlightIndexer>,

@@ -78,6 +78,9 @@ jobs:
           cargo test -p shell-ui --lib
           cargo test -p feat-archive
           cargo test -p feat-appmgr
+          cargo test -p feat-capture
+          cargo test -p feat-sysmon
+          cargo test -p feat-search
           cargo test -p shell-app --lib updater::
           cargo test -p shell-app --lib state::tests::runtime::
 

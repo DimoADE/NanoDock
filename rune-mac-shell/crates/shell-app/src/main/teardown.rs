@@ -55,6 +55,7 @@ pub(super) fn stop_bootstrap_and_teardown_hosts(
     if let Some(ctrl) = shot_ctrl {
         ctrl.shutdown();
     }
+    crate::features::capture_bridge::shutdown_capture();
     if let Some(slot) = MENUBAR_COMPOSITOR_SLOT.get() {
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }

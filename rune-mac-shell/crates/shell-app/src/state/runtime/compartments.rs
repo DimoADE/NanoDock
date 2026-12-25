@@ -24,7 +24,7 @@ use super::types::{
     AppMgrAppearanceSyncFn, AppMgrOpenFn, AppMgrPrefsSyncFn, ArchiveAppearanceSyncFn,
     ArchiveCompressWizardFn, ArchiveExtractFn, ArchiveOpenFn, ArchivePrefsSyncFn,
     ArchiveQuickCompressFn, ArchiveTestFn, FilesAppearanceSyncFn, FilesPrefsSyncFn,
-    MonitorOpenSyncFn, MonitorPrefsSyncFn, OpenFilesFn, OpenShellFolderFn, RevealFilesFn,
+    OpenFilesFn, OpenShellFolderFn, RevealFilesFn,
     SecondaryDesktopWidgetsSurfaceEntry, SecondaryMenuBarHandleEntry, ShotTriggerAction,
     SurfaceWakeFn,
 };
@@ -154,9 +154,6 @@ pub struct WindowRegistry {
     pub onboarding_window: OnceLock<AppHandle<shell_ui::onboarding::OnboardingState>>,
     pub update_prompt_window: OnceLock<AppHandle<shell_ui::update_prompt::UpdatePromptState>>,
     pub settings_window: OnceLock<AppHandle<shell_ui::settings_window::SettingsState>>,
-    pub monitor_window: OnceLock<AppHandle<shell_ui::monitor::NanoMonitorState>>,
-    pub monitor_windows:
-        Arc<Mutex<HashMap<isize, AppHandle<shell_ui::monitor::NanoMonitorState>>>>,
     pub settings_windows:
         Mutex<HashMap<isize, AppHandle<shell_ui::settings_window::SettingsState>>>,
     pub(in crate::state) apps_launcher_handle: Mutex<Option<AppHandle<AppsLauncherState>>>,
@@ -196,8 +193,6 @@ impl WindowRegistry {
             onboarding_window: OnceLock::new(),
             update_prompt_window: OnceLock::new(),
             settings_window: OnceLock::new(),
-            monitor_window: OnceLock::new(),
-            monitor_windows: Arc::new(Mutex::new(HashMap::new())),
             settings_windows: Mutex::new(HashMap::new()),
             apps_launcher_handle: Mutex::new(None),
             secondary_menubar_handles: RwLock::new(HashMap::new()),
@@ -221,10 +216,6 @@ impl WindowRegistry {
 /// adding slots here.
 #[derive(Default)]
 pub struct LegacyLateHooks {
-    pub monitor_service_ctrl: OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
-    pub monitor_prefs_sync_cb: OnceLock<MonitorPrefsSyncFn>,
-    pub monitor_open_sync_cb: OnceLock<MonitorOpenSyncFn>,
-    pub monitor_shutdown_cb: OnceLock<SurfaceWakeFn>,
     pub shortcut_reload_cb: OnceLock<SurfaceWakeFn>,
     pub shortcut_statuses_cb: OnceLock<
         Arc<
@@ -236,8 +227,6 @@ pub struct LegacyLateHooks {
     >,
     pub shortcut_recording_cb: OnceLock<Arc<dyn Fn(Option<usize>) + Send + Sync>>,
     pub new_settings_cb: OnceLock<Arc<dyn Fn(Option<usize>) + Send + Sync>>,
-    pub new_monitor_cb:
-        OnceLock<Arc<dyn Fn(Option<shell_ui::monitor::MonitorTab>) + Send + Sync>>,
     pub files_prefs_sync_cb: OnceLock<FilesPrefsSyncFn>,
     pub files_archive_enabled_sync_cb: OnceLock<Arc<dyn Fn(bool) + Send + Sync>>,
     pub files_appearance_sync_cb: OnceLock<FilesAppearanceSyncFn>,

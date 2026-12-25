@@ -515,49 +515,5 @@ pub fn query_uptime_secs() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hybrid_topology_classifies_p_and_e_cores() {
-        let topo = build_topology_from_efficiency_classes(
-            "Test Hybrid CPU".into(),
-            8,
-            6,
-            &[1, 1, 1, 1, 0, 0, 0, 0],
-        );
-        assert!(topo.is_hybrid);
-        assert_eq!(topo.p_core_mask, 0b0000_1111);
-        assert_eq!(topo.e_core_mask, 0b1111_0000);
-        assert_eq!(topo.core_kinds[0], CoreTopologyKind::Performance);
-        assert_eq!(topo.core_kinds[4], CoreTopologyKind::Efficiency);
-    }
-
-    #[test]
-    fn kelvin_conversion_filters_out_of_range_values() {
-        let c = kelvin_to_valid_celsius(318.15).expect("45C valid");
-        assert!((c - 45.0).abs() < 0.05);
-        let c_tenth = kelvin_to_valid_celsius(3231.5).expect("50C in 0.1K valid");
-        assert!((c_tenth - 50.0).abs() < 0.05);
-        assert_eq!(kelvin_to_valid_celsius(0.0), None);
-        assert_eq!(kelvin_to_valid_celsius(273.15), None);
-        assert_eq!(kelvin_to_valid_celsius(500.0), None);
-    }
-
-    #[test]
-    fn live_hardware_queries_succeed() {
-        let topo = query_cpu_topology();
-        assert!(topo.logical_cores >= 1);
-        let mut buf = Vec::new();
-        let cores = query_per_core_times(&mut buf);
-        assert_eq!(cores.len(), topo.logical_cores as usize);
-        let mem = query_memory_metrics();
-        assert!(mem.total_bytes > 0);
-        assert!(mem.paged_pool_bytes > 0);
-        assert!(mem.non_paged_pool_bytes > 0);
-        assert!(query_uptime_secs() > 0);
-        assert!(query_cpu_base_frequency_ghz().is_some_and(|f| f > 0.5 && f < 10.0));
-        assert!(query_cpu_current_frequency_ghz(topo.logical_cores).is_some_and(|f| f > 0.1));
-        assert!(query_system_context_switches().is_some());
-    }
-}
+#[path = "tests/hardware.rs"]
+mod tests;
