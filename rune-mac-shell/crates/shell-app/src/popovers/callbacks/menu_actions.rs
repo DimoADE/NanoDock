@@ -408,6 +408,14 @@ fn dispatch_window_action(action_id: &str, runtime: &Arc<ShellRuntime>) -> bool 
         "win:minimize" => {
             if let Some(hwnd) = runtime.active_foreground_target_hwnd() {
                 let _ = runtime.advance_focus_intent_gen();
+                if crate::features::stage_manager_bridge::arbitrate_minimize(
+                    runtime,
+                    hwnd,
+                    nano_shell_api::MinimizeSource::Programmatic,
+                ) != nano_shell_api::MinimizeDecision::PassThrough
+                {
+                    return true;
+                }
                 if let Some(sm) = runtime
                     .stage_manager_handle()
                     .filter(|sm| sm.is_enabled_and_should_handle_minimize(hwnd))
@@ -600,9 +608,9 @@ pub(super) fn dispatch_menu_action(
         runtime.invoke_application_menu(command);
         return;
     }
+    #[cfg(feature = "feat-widgets")]
     if (action_id.starts_with("widgets:") || action_id.starts_with("wcard:"))
-        && let Some(ctrl_arc) = crate::widgets::resolve_widgets_controller(runtime)
-        && let Ok(mut ctrl) = ctrl_arc.lock()
+        && let Some(host) = crate::features::widgets_bridge::active_widgets_handle()
     {
         let eff_mon_id = trigger_monitor_id.or_else(|| {
             trigger_monitor.and_then(|m| {
@@ -615,9 +623,9 @@ pub(super) fn dispatch_menu_action(
             })
         });
         let handled = if action_id.starts_with("widgets:") {
-            ctrl.handle_widgets_menu_action_on_monitor(action_id, eff_mon_id, runtime, popovers)
+            host.handle_widgets_menu_action_on_monitor(action_id, eff_mon_id)
         } else {
-            ctrl.handle_card_menu_action_on_monitor(action_id, eff_mon_id, runtime, popovers)
+            host.handle_card_menu_action_on_monitor(action_id, eff_mon_id)
         };
         if handled {
             return;

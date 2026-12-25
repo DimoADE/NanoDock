@@ -19,17 +19,18 @@ pub mod workshop_templates;
 pub use builtins::{BuiltinWidgetSpec, builtin_widgets, find_builtin_source};
 pub use compiler::{CompiledWidget, compile_widget_source};
 pub use host::{
-    BatteryDeviceTelemetry, HostAction, HostLogBuffer, HostTelemetrySnapshot, SwrNetService,
-    WeatherCityCandidate, WidgetKvStore, WidgetLocale, detect_current_location_blocking,
-    detect_current_location_for_locale, format_date_label, format_weekday_label,
-    is_allowed_deep_link, is_ssrf_blocked_ip, localize_builtin_widget_meta, localize_city_name,
+    BUILTIN_KV_NAMESPACE, BatteryDeviceTelemetry, HostAction, HostLogBuffer,
+    HostTelemetrySnapshot, SwrNetService, WeatherCityCandidate, WidgetKvStore, WidgetLocale,
+    decode_kv_filename_stem, detect_current_location_blocking, detect_current_location_for_locale,
+    encode_kv_filename_stem, format_date_label, format_weekday_label, is_allowed_deep_link,
+    is_ssrf_blocked_ip, localize_builtin_widget_meta, localize_city_name, namespace_key,
     sanitize_clipboard_summary, search_weather_cities, search_weather_cities_for_locale,
     timezone_city_coords,
 };
 pub use manifest::is_clipboard_preview_permitted;
 pub use sandbox::{
     SandboxEvalRequest, SandboxEvalResult, WIDGET_HEAP_LIMIT_BYTES, WIDGET_OP_BUDGET,
-    eval_widget_sandboxed,
+    eval_widget_sandboxed, eval_widget_sandboxed_with_source,
 };
 pub use shell_widget_ir as ir;
 pub use worker::{WidgetCommand, WidgetInstanceUpdate, WidgetMountSpec, WidgetRuntimeHandle};

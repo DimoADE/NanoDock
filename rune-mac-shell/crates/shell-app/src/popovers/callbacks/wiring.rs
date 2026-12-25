@@ -125,6 +125,15 @@ fn wire_widget_popover_callbacks(
     wire_widget_stack_and_settings_callbacks(callbacks, runtime, popovers);
 }
 
+#[cfg(not(feature = "feat-widgets"))]
+fn wire_widget_gallery_callbacks(
+    _callbacks: &mut PopoverCallbacks,
+    _runtime: &Arc<ShellRuntime>,
+    _popovers: &Arc<Mutex<PopoverController>>,
+) {
+}
+
+#[cfg(feature = "feat-widgets")]
 fn wire_widget_gallery_callbacks(
     callbacks: &mut PopoverCallbacks,
     runtime: &Arc<ShellRuntime>,
@@ -133,10 +142,9 @@ fn wire_widget_gallery_callbacks(
     let rt_add = Arc::clone(runtime);
     let pop_add = Arc::clone(popovers);
     callbacks.on_widget_gallery_add = Some(Arc::new(move |widget_id, size| {
-        if let Some(ctrl_arc) = crate::widgets::resolve_widgets_controller(&rt_add)
-            && let Ok(mut ctrl) = ctrl_arc.lock()
-        {
-            ctrl.mount_new_widget(widget_id, size, &rt_add);
+        if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+            host.lock()
+                .mount_new_widget(widget_id, size, host.bridge().as_ref());
         }
         if !size.is_accessory()
             && let Ok(mut p) = pop_add.try_lock()
@@ -148,9 +156,8 @@ fn wire_widget_gallery_callbacks(
     let rt_cat = Arc::clone(runtime);
     callbacks.on_widget_gallery_select_category = Some(Arc::new(move |cat| {
         let loc = rt_cat.locale();
-        if let Some(ctrl_arc) = crate::widgets::resolve_widgets_controller(&rt_cat)
-            && let Ok(ctrl) = ctrl_arc.lock()
-        {
+        if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+            let ctrl = host.lock();
             let first = ctrl
                 .collect_templates(loc)
                 .into_iter()
@@ -169,7 +176,7 @@ fn wire_widget_gallery_callbacks(
 
     let rt_sz = Arc::clone(runtime);
     callbacks.on_widget_gallery_select_size = Some(Arc::new(move |widget_id, size| {
-        let preview = crate::widgets::DesktopWidgetsController::evaluate_preview_tree_standalone(
+        let preview = crate::features::widgets_bridge::DesktopWidgetsController::evaluate_preview_tree_standalone(
             widget_id,
             size,
             rt_sz.locale(),
@@ -199,7 +206,7 @@ fn wire_widget_gallery_callbacks(
                 let mut built = Vec::with_capacity(reqs.len().min(12));
                 for (wid, sz) in reqs.into_iter().take(12) {
                     if let Some(tree) =
-                        crate::widgets::DesktopWidgetsController::evaluate_preview_tree_standalone(
+                        crate::features::widgets_bridge::DesktopWidgetsController::evaluate_preview_tree_standalone(
                             &wid, sz, loc,
                         )
                     {
@@ -220,13 +227,26 @@ fn wire_widget_gallery_callbacks(
             });
     }));
 
-    let rt_drag = Arc::clone(runtime);
-    let pop_drag = Arc::clone(popovers);
     callbacks.on_widget_drag_event = Some(Arc::new(move |ev| {
-        crate::widgets::drag_handoff::handle_popover_widget_drag_event(ev, &rt_drag, &pop_drag);
+        if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+            crate::features::widgets_bridge::handle_popover_widget_drag_event(
+                ev,
+                host.controller(),
+                host.bridge().as_ref(),
+            );
+        }
     }));
 }
 
+#[cfg(not(feature = "feat-widgets"))]
+fn wire_widget_stack_and_settings_callbacks(
+    _callbacks: &mut PopoverCallbacks,
+    _runtime: &Arc<ShellRuntime>,
+    _popovers: &Arc<Mutex<PopoverController>>,
+) {
+}
+
+#[cfg(feature = "feat-widgets")]
 fn wire_widget_stack_and_settings_callbacks(
     callbacks: &mut PopoverCallbacks,
     runtime: &Arc<ShellRuntime>,
@@ -249,10 +269,9 @@ fn wire_widget_stack_and_settings_callbacks(
             | shell_ui::StackEditorAction::MoveEntry { card_id: id, .. }
             | shell_ui::StackEditorAction::AddWidget { card_id: id, .. } => *id,
         };
-        let next_ed = if let Some(ctrl_arc) = crate::widgets::resolve_widgets_controller(&rt_stack)
-            && let Ok(mut ctrl) = ctrl_arc.lock()
-        {
-            ctrl.apply_stack_editor_action(action, &rt_stack);
+        let next_ed = if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+            let mut ctrl = host.lock();
+            ctrl.apply_stack_editor_action(action, host.bridge().as_ref());
             ctrl.build_stack_editor_state(card_id, rt_stack.locale())
         } else {
             None
@@ -277,9 +296,8 @@ fn wire_widget_stack_and_settings_callbacks(
 
     let rt_dev = Arc::clone(runtime);
     callbacks.on_widget_dev_action = Some(Arc::new(move |action| {
-        if let Some(ctrl_arc) = crate::widgets::resolve_widgets_controller(&rt_dev)
-            && let Ok(mut ctrl) = ctrl_arc.lock()
-        {
+        if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+            let mut ctrl = host.lock();
             let target_id = match &action {
                 shell_widget_ir::WidgetDevAction::ReloadScript(id)
                 | shell_widget_ir::WidgetDevAction::SingleStepTick(id)
@@ -291,8 +309,8 @@ fn wire_widget_stack_and_settings_callbacks(
                 shell_widget_ir::WidgetDevAction::ClearKv(_)
                 | shell_widget_ir::WidgetDevAction::ToggleWireframe => None,
             };
-            ctrl.apply_dev_action(action, &rt_dev);
-            let wireframe_on = ctrl.wireframe_on;
+            ctrl.apply_dev_action(action, host.bridge().as_ref());
+            let wireframe_on = ctrl.is_wireframe_on();
             let snap = target_id.and_then(|id| ctrl.dev_snapshot_for(id));
             drop(ctrl);
             rt_dev.windows.popover_handle.update(move |st, _| {
@@ -306,22 +324,16 @@ fn wire_widget_stack_and_settings_callbacks(
         }
     }));
 
-    let rt_node = Arc::clone(runtime);
     callbacks.on_widget_node_action = Some(Arc::new(move |token| {
-        if let Some(ctrl_arc) = crate::widgets::resolve_widgets_controller(&rt_node)
-            && let Ok(ctrl) = ctrl_arc.lock()
-        {
-            ctrl.invoke_callback(token);
+        if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+            host.invoke_callback(token);
         }
     }));
 
-    let rt_wset = Arc::clone(runtime);
-    let pop_wset = Arc::clone(popovers);
     callbacks.on_widget_settings_action = Some(Arc::new(move |action| {
-        if let Some(ctrl_arc) = crate::widgets::resolve_widgets_controller(&rt_wset)
-            && let Ok(mut ctrl) = ctrl_arc.lock()
-        {
-            ctrl.apply_widget_settings_action(&ctrl_arc, action, &rt_wset, &pop_wset);
+        if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+            host.lock()
+                .apply_widget_settings_action(host.controller(), action, host.bridge());
         }
     }));
 

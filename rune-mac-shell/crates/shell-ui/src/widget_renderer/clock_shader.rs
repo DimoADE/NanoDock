@@ -120,7 +120,7 @@ pub(super) fn clock_hand_radians(hr_f: f32, min_f: f32, sec_f: f32) -> (f32, f32
 
 /// Converts seconds-of-day into `(hr_rad, min_rad, sec_rad)` for sweep or discrete-second clocks.
 #[inline]
-pub(super) fn clock_hand_radians_from_sod(sod: f64, sweep_seconds: bool) -> (f32, f32, f32) {
+pub fn clock_hand_radians_from_sod(sod: f64, sweep_seconds: bool) -> (f32, f32, f32) {
     let raw_sec = sod.rem_euclid(60.0) as f32;
     let sec_f = if sweep_seconds {
         raw_sec
@@ -135,10 +135,10 @@ pub(super) fn clock_hand_radians_from_sod(sod: f64, sweep_seconds: bool) -> (f32
 /// Live atomic hand-angle handles shared by all live desktop analog clocks so 60/120fps sweeping
 /// never rebuilds the desktop widget view tree or re-triangulates the static dial.
 #[derive(Clone, Debug)]
-pub(crate) struct LiveClockHands {
-    pub(crate) hour_rad: Live<f32>,
-    pub(crate) minute_rad: Live<f32>,
-    pub(crate) second_rad: Live<f32>,
+pub struct LiveClockHands {
+    pub hour_rad: Live<f32>,
+    pub minute_rad: Live<f32>,
+    pub second_rad: Live<f32>,
 }
 
 impl Default for LiveClockHands {
@@ -152,7 +152,7 @@ impl Default for LiveClockHands {
 }
 
 impl LiveClockHands {
-    pub(crate) fn update_from_sod(&self, sod: f64, sweep_seconds: bool) {
+    pub fn update_from_sod(&self, sod: f64, sweep_seconds: bool) {
         if !sod.is_finite() {
             return;
         }
@@ -162,7 +162,7 @@ impl LiveClockHands {
         self.second_rad.snap(sec);
     }
 
-    pub(crate) fn snap_angles(&self, hr_rad: f32, min_rad: f32, sec_rad: f32) {
+    pub fn snap_angles(&self, hr_rad: f32, min_rad: f32, sec_rad: f32) {
         self.hour_rad.snap(hr_rad);
         self.minute_rad.snap(min_rad);
         self.second_rad.snap(sec_rad);
@@ -171,8 +171,8 @@ impl LiveClockHands {
 
 /// Four-phase `Live<f32>` opacity wave driving desktop widget skeleton shimmer with zero rebuilds.
 #[derive(Clone, Debug)]
-pub(crate) struct LiveSkeletonShimmer {
-    pub(crate) phases: [Live<f32>; 4],
+pub struct LiveSkeletonShimmer {
+    pub phases: [Live<f32>; 4],
 }
 
 impl Default for LiveSkeletonShimmer {
@@ -189,7 +189,7 @@ impl Default for LiveSkeletonShimmer {
 }
 
 impl LiveSkeletonShimmer {
-    pub(crate) fn update(&self, now_s: f64, reduce_motion: bool) {
+    pub fn update(&self, now_s: f64, reduce_motion: bool) {
         const PHASE_OFFSETS: [f32; 4] = [0.0, 0.35, 0.70, 1.05];
         for (live, phase) in self.phases.iter().zip(PHASE_OFFSETS) {
             live.snap(skeleton_shimmer_alpha(now_s, phase, reduce_motion));

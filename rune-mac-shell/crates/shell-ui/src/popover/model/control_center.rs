@@ -42,8 +42,8 @@ pub enum ControlCenterSheetKind {
     Screenshot,
 }
 
-/// Control Center view model for Stage Manager settings (`crate::stage_manager::StageManagerConfig`).
-pub type StageManagerCcState = crate::stage_manager::StageManagerConfig;
+/// Control Center view model for Stage Manager settings (`nano_config::StageManagerConfig`).
+pub type StageManagerCcState = nano_config::StageManagerConfig;
 
 /// Interactive hotzone inside an iOS-style Control Center connectivity/audio row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

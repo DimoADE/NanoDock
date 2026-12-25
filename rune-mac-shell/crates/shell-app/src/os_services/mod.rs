@@ -35,7 +35,6 @@ pub mod power_meter;
 pub mod power_mode;
 pub mod raii_handles;
 pub mod registry;
-pub mod stage_manager;
 pub mod system_status;
 pub mod thread_pool;
 pub mod types;

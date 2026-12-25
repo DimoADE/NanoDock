@@ -30,10 +30,16 @@ use crate::popovers::{
     ToastBannerController, VolumeHudController, popover_scene_ime_dark, popover_scene_ime_light,
     popover_scene_ime_rt,
 };
-use crate::widgets::{
+#[cfg(feature = "feat-widgets")]
+use crate::features::widgets_bridge::{
     popover_scene_nc_widgets_dark, popover_scene_nc_widgets_light, popover_scene_nc_widgets_rt,
-    popover_scene_widget_settings_dark, popover_scene_widget_settings_light,
-    popover_scene_widget_settings_rt,
+    popover_scene_stack_editor_dark, popover_scene_stack_editor_light,
+    popover_scene_stack_editor_rt, popover_scene_widget_gallery_dark,
+    popover_scene_widget_gallery_drag_dark, popover_scene_widget_gallery_drag_light,
+    popover_scene_widget_gallery_drag_rt, popover_scene_widget_gallery_en,
+    popover_scene_widget_gallery_light, popover_scene_widget_gallery_rt,
+    popover_scene_widget_settings_dark, popover_scene_widget_settings_en,
+    popover_scene_widget_settings_light, popover_scene_widget_settings_rt,
 };
 
 use super::host_bundle::ShellHostBundle;
@@ -147,23 +153,40 @@ const POPOVER_SCENES: &[PopoverSceneEntry] = &[
     ("ime-dark", popover_scene_ime_dark),
     ("ime-light", popover_scene_ime_light),
     ("ime-rt", popover_scene_ime_rt),
+    #[cfg(feature = "feat-widgets")]
     ("nc-widgets-dark", popover_scene_nc_widgets_dark),
+    #[cfg(feature = "feat-widgets")]
     ("nc-widgets-light", popover_scene_nc_widgets_light),
+    #[cfg(feature = "feat-widgets")]
     ("nc-widgets-rt", popover_scene_nc_widgets_rt),
+    #[cfg(feature = "feat-widgets")]
     ("widget-settings-dark", popover_scene_widget_settings_dark),
+    #[cfg(feature = "feat-widgets")]
     ("widget-settings-light", popover_scene_widget_settings_light),
+    #[cfg(feature = "feat-widgets")]
     ("widget-settings-rt", popover_scene_widget_settings_rt),
-    ("widget-settings-en", crate::widgets::popover_scene_widget_settings_en),
-    ("stack-editor-dark", crate::widgets::popover_scene_stack_editor_dark),
-    ("stack-editor-light", crate::widgets::popover_scene_stack_editor_light),
-    ("stack-editor-rt", crate::widgets::popover_scene_stack_editor_rt),
-    ("widget-gallery-dark", crate::widgets::popover_scene_widget_gallery_dark),
-    ("widget-gallery-light", crate::widgets::popover_scene_widget_gallery_light),
-    ("widget-gallery-rt", crate::widgets::popover_scene_widget_gallery_rt),
-    ("widget-gallery-en", crate::widgets::popover_scene_widget_gallery_en),
-    ("widget-gallery-drag-dark", crate::widgets::popover_scene_widget_gallery_drag_dark),
-    ("widget-gallery-drag-light", crate::widgets::popover_scene_widget_gallery_drag_light),
-    ("widget-gallery-drag-rt", crate::widgets::popover_scene_widget_gallery_drag_rt),
+    #[cfg(feature = "feat-widgets")]
+    ("widget-settings-en", popover_scene_widget_settings_en),
+    #[cfg(feature = "feat-widgets")]
+    ("stack-editor-dark", popover_scene_stack_editor_dark),
+    #[cfg(feature = "feat-widgets")]
+    ("stack-editor-light", popover_scene_stack_editor_light),
+    #[cfg(feature = "feat-widgets")]
+    ("stack-editor-rt", popover_scene_stack_editor_rt),
+    #[cfg(feature = "feat-widgets")]
+    ("widget-gallery-dark", popover_scene_widget_gallery_dark),
+    #[cfg(feature = "feat-widgets")]
+    ("widget-gallery-light", popover_scene_widget_gallery_light),
+    #[cfg(feature = "feat-widgets")]
+    ("widget-gallery-rt", popover_scene_widget_gallery_rt),
+    #[cfg(feature = "feat-widgets")]
+    ("widget-gallery-en", popover_scene_widget_gallery_en),
+    #[cfg(feature = "feat-widgets")]
+    ("widget-gallery-drag-dark", popover_scene_widget_gallery_drag_dark),
+    #[cfg(feature = "feat-widgets")]
+    ("widget-gallery-drag-light", popover_scene_widget_gallery_drag_light),
+    #[cfg(feature = "feat-widgets")]
+    ("widget-gallery-drag-rt", popover_scene_widget_gallery_drag_rt),
 ];
 
 pub(super) fn resolve_headless_popover_size_dip(

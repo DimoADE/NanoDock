@@ -94,16 +94,24 @@ pub(super) fn stop_bootstrap_and_teardown_hosts(
         rt.shutdown_nano_island();
         rt.shutdown_monitor_service();
         rt.shutdown_search_engine();
+        crate::features::files_bridge::shutdown_files();
+        crate::features::stage_manager_bridge::shutdown_stage_manager();
         rt.stop_and_join_workarea_setup();
-        let widgets_ctrl = crate::widgets::resolve_widgets_controller(rt);
-        if let Ok(mut host) = hosts.secondary_desktop_widgets_host.lock() {
-            host.detach_all(rt, widgets_ctrl.as_ref());
-        }
-        if let Some(ref ctrl_arc) = widgets_ctrl
-            && let Ok(mut ctrl) = ctrl_arc.lock()
+        #[cfg(feature = "feat-widgets")]
         {
-            ctrl.shutdown();
+            if let Some(widgets_host) = crate::features::widgets_bridge::active_widgets_handle() {
+                if let Ok(mut host) = hosts.secondary_desktop_widgets_host.lock() {
+                    host.detach_all(
+                        widgets_host.bridge().as_ref(),
+                        Some(widgets_host.controller()),
+                    );
+                }
+                if let Ok(mut ctrl) = widgets_host.controller().lock() {
+                    ctrl.shutdown();
+                }
+            }
         }
+        crate::features::widgets_bridge::shutdown_widgets();
         if let Ok(mut docks) = hosts.secondary_docks.lock() {
             docks.clear(rt);
         }

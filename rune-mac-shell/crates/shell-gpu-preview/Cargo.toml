@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Offscreen wgpu preview renderers (Optical Lab 2-Pass pipeline & Stage Manager 3D preview) decoupled from pure shell-ui."
+description = "Offscreen wgpu preview renderer for Optical Lab 2-Pass pipeline decoupled from pure shell-ui."
 
 [dependencies]
 bytemuck = { version = "1.25", features = ["derive"] }

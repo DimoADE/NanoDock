@@ -125,13 +125,17 @@ impl ShellRuntime {
         if primary != 0 {
             out.push(primary);
         }
-        let guard = self
-            .windows.secondary_desktop_widgets_surfaces
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        for (_, _, hwnd) in guard.values() {
-            if *hwnd != 0 && !out.contains(hwnd) {
-                out.push(*hwnd);
+        #[cfg(feature = "feat-widgets")]
+        {
+            let guard = self
+                .windows
+                .secondary_desktop_widgets_surfaces
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            for (_, _, hwnd) in guard.values() {
+                if *hwnd != 0 && !out.contains(hwnd) {
+                    out.push(*hwnd);
+                }
             }
         }
         out

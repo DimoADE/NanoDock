@@ -11,8 +11,8 @@ use shell_win32::{
     GenieMinimizeHook, GlobalHotkeyListener, InstanceReplaceListener, TrayTracker, WindowTracker,
 };
 
+use crate::features::stage_manager_bridge::StageManagerService;
 use crate::genie_actor::GenieActorGuard;
-use crate::os_services::stage_manager::service::StageManagerService;
 use crate::os_services::wpn::WpnServiceHandle;
 use crate::startup_metrics;
 use crate::state::ShellRuntime;

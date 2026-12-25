@@ -12,8 +12,8 @@ use crate::apps_launcher::AppsLauncherController;
 use crate::island_window::NanoIslandController;
 use crate::popovers::PopoverController;
 use crate::features::capture_bridge::NanoShotController;
+use crate::features::widgets_bridge::SecondaryDesktopWidgetsHost;
 use crate::spotlight::SpotlightController;
-use crate::widgets::SecondaryDesktopWidgetsHost;
 
 /// Shared synchronization primitives and controller/compositor handles spanning
 /// startup, the Rune event loop closure, and deterministic post-exit teardown.

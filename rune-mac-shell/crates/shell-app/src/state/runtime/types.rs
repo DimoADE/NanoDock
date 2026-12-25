@@ -8,9 +8,7 @@ use std::time::SystemTime;
 
 use rune::AppHandle;
 use shell_compositor::{DockDragCaptureHandle, InteractiveHitRegions};
-use shell_ui::widget_renderer::DesktopWidgetItemView;
 use shell_ui::{DockItemState, MenuBarState, MotionConfig, PopoverState, ToastBannerState, UiLocale};
-use shell_widget_ir::{WidgetAppearancePolicy, WidgetCardStyle};
 use shell_win32::dock_store::HotCornerAction;
 use shell_win32::{
     AboutPcInfo, DirChangeWatcher, DockAppEntry, DockEdge, MenuSessionFsm, MonitorMetrics,
@@ -99,23 +97,15 @@ pub(in crate::state) type AppsLauncherToggleFn = Arc<dyn Fn(Option<MonitorMetric
 pub(in crate::state) type OverlayBackdropSyncFn = Arc<dyn Fn(bool) + Send + Sync>;
 pub(in crate::state) type SecondaryMenuBarHandleEntry =
     (AppHandle<MenuBarState>, SurfaceWakeFn, isize);
+#[cfg(feature = "feat-widgets")]
 pub(crate) type SecondaryDesktopWidgetsSurfaceEntry = (
     shell_compositor::DesktopWidgetsSurfaceWakeHandle,
-    AppHandle<shell_ui::widget_renderer::DesktopWidgetsState>,
+    AppHandle<crate::features::widgets_bridge::DesktopWidgetsState>,
     isize,
 );
 
 /// Read-only snapshot of live desktop widget settings and Notification Center Accessory items.
-#[derive(Clone, Debug, Default)]
-pub struct WidgetRuntimeSummary {
-    pub appearance_policy: WidgetAppearancePolicy,
-    pub nc_card_style: WidgetCardStyle,
-    pub show_desktop_widgets: bool,
-    pub has_visible_desktop_widgets: bool,
-    pub dev_mode: bool,
-    pub aod_mode: bool,
-    pub accessory_items: Vec<DesktopWidgetItemView>,
-}
+pub use crate::features::widgets_bridge::WidgetRuntimeSummary;
 
 /// Actions dispatched from global hotkeys, Control Center, or Settings to `NanoShotController`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,7 +210,7 @@ pub(in crate::state) struct RuntimeCoreFlags {
     pub(in crate::state) is_low_cost_igpu: AtomicBool,
     pub(in crate::state) genie_client_slot: Mutex<Option<crate::genie_actor::GenieActorClient>>,
     pub(in crate::state) stage_manager_slot:
-        Mutex<Option<crate::os_services::stage_manager::service::StageManagerHandle>>,
+        Mutex<Option<crate::features::stage_manager_bridge::StageManagerHandle>>,
 }
 
 impl RuntimeCoreFlags {

@@ -55,7 +55,7 @@ pub fn render_widget_skeleton_card(
 
 /// Renders a geometry-matched skeleton screen driven by 4 phase-shifted `Live<f32>` opacity
 /// handles so VSync shimmer breathes smoothly with zero view rebuilds.
-pub(super) fn render_widget_skeleton_card_live(
+pub fn render_widget_skeleton_card_live(
     instance_id: u64,
     size: WidgetSize,
     widget_id: &str,

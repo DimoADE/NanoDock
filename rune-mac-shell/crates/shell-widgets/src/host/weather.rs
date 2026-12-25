@@ -2,9 +2,9 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rune_script::runtime::{Object, Vec as RuneVec, VmError, VmResult};
-use rune_script::{ContextError, Module, ToValue};
+use rune_script::{ContextError, Module};
 
-use crate::host::context::{HostExecSlot, current_exec_ctx};
+use crate::host::context::{HostExecSlot, current_exec_ctx, obj_insert, vec_push};
 use crate::host::i18n::WidgetLocale;
 use crate::host::weather_cities::{
     localize_city_name, lookup_builtin_city_for_locale, normalize_region_label,
@@ -175,12 +175,12 @@ fn resolve_auto_location_object(host: &crate::host::context::HostExecContext) ->
     };
     let is_loading = final_status == "loading" && host.net_service.is_live();
     let mut obj = Object::new();
-    let _ = obj.insert("status".try_into().unwrap(), final_status.as_str().to_value().unwrap());
-    let _ = obj.insert("is_loading".try_into().unwrap(), is_loading.to_value().unwrap());
-    let _ = obj.insert("city".try_into().unwrap(), chosen.name.as_str().to_value().unwrap());
-    let _ = obj.insert("region".try_into().unwrap(), chosen.admin.as_str().to_value().unwrap());
-    let _ = obj.insert("lat".try_into().unwrap(), chosen.lat.to_value().unwrap());
-    let _ = obj.insert("lon".try_into().unwrap(), chosen.lon.to_value().unwrap());
+    obj_insert(&mut obj, "status", final_status.as_str());
+    obj_insert(&mut obj, "is_loading", is_loading);
+    obj_insert(&mut obj, "city", chosen.name.as_str());
+    obj_insert(&mut obj, "region", chosen.admin.as_str());
+    obj_insert(&mut obj, "lat", chosen.lat);
+    obj_insert(&mut obj, "lon", chosen.lon);
     obj
 }
 
@@ -267,65 +267,65 @@ fn parse_open_meteo_forecast_cached(
 
 fn forecast_to_rune_object(status: &str, is_loading: bool, d: &ParsedWeatherForecast) -> Object {
     let mut obj = Object::new();
-    let _ = obj.insert("status".try_into().unwrap(), status.to_value().unwrap());
-    let _ = obj.insert("is_loading".try_into().unwrap(), is_loading.to_value().unwrap());
-    let _ = obj.insert("temp_c".try_into().unwrap(), d.temp_c.to_value().unwrap());
-    let _ = obj.insert("feels_like_c".try_into().unwrap(), d.feels_like_c.to_value().unwrap());
-    let _ = obj.insert("humidity".try_into().unwrap(), d.humidity.to_value().unwrap());
-    let _ = obj.insert("wind_kph".try_into().unwrap(), d.wind_kph.to_value().unwrap());
-    let _ = obj.insert("wind_dir".try_into().unwrap(), d.wind_dir.as_str().to_value().unwrap());
-    let _ = obj.insert("wind_ms".try_into().unwrap(), d.wind_ms.as_str().to_value().unwrap());
-    let _ = obj.insert("gust_ms".try_into().unwrap(), d.gust_ms.as_str().to_value().unwrap());
-    let _ = obj.insert("uv_text".try_into().unwrap(), d.uv_text.as_str().to_value().unwrap());
-    let _ = obj.insert("visibility_text".try_into().unwrap(), d.visibility_text.as_str().to_value().unwrap());
-    let _ = obj.insert("sunrise".try_into().unwrap(), d.sunrise.as_str().to_value().unwrap());
-    let _ = obj.insert("sunset".try_into().unwrap(), d.sunset.as_str().to_value().unwrap());
-    let _ = obj.insert("updated_at".try_into().unwrap(), d.updated_at.as_str().to_value().unwrap());
-    let _ = obj.insert("wmo_code".try_into().unwrap(), d.wmo_code.to_value().unwrap());
-    let _ = obj.insert("is_day".try_into().unwrap(), d.is_day.to_value().unwrap());
-    let _ = obj.insert("cond_label".try_into().unwrap(), d.cond_label.as_str().to_value().unwrap());
-    let _ = obj.insert("icon_symbol".try_into().unwrap(), d.icon_symbol.as_str().to_value().unwrap());
-    let _ = obj.insert("sky_from".try_into().unwrap(), vec_i64_val(&d.sky_from));
-    let _ = obj.insert("sky_to".try_into().unwrap(), vec_i64_val(&d.sky_to));
-    let _ = obj.insert("high_c".try_into().unwrap(), d.high_c.to_value().unwrap());
-    let _ = obj.insert("low_c".try_into().unwrap(), d.low_c.to_value().unwrap());
-    let _ = obj.insert("week_min_c".try_into().unwrap(), d.week_min_c.to_value().unwrap());
-    let _ = obj.insert("week_max_c".try_into().unwrap(), d.week_max_c.to_value().unwrap());
-    let _ = obj.insert("rain_hint".try_into().unwrap(), d.rain_hint.as_str().to_value().unwrap());
-    let _ = obj.insert("hourly_labels".try_into().unwrap(), vec_str_val(&d.hourly_labels));
-    let _ = obj.insert("hourly_temps_c".try_into().unwrap(), vec_i64_val(&d.hourly_temps_c));
-    let _ = obj.insert("hourly_icons".try_into().unwrap(), vec_str_val(&d.hourly_icons));
-    let _ = obj.insert("next_hourly_labels".try_into().unwrap(), vec_str_val(&d.next_hourly_labels));
-    let _ = obj.insert("next_hourly_icons".try_into().unwrap(), vec_str_val(&d.next_hourly_icons));
-    let _ = obj.insert("next_hourly_temps_c".try_into().unwrap(), vec_i64_val(&d.next_hourly_temps_c));
-    let _ = obj.insert("next_hourly_pop".try_into().unwrap(), vec_i64_val(&d.next_hourly_pop));
-    let _ = obj.insert("next_hourly_rain_mm".try_into().unwrap(), vec_str_val(&d.next_hourly_rain_mm));
-    let _ = obj.insert("daily_days".try_into().unwrap(), vec_str_val(&d.daily_days));
-    let _ = obj.insert("daily_icons".try_into().unwrap(), vec_str_val(&d.daily_icons));
-    let _ = obj.insert("daily_highs_c".try_into().unwrap(), vec_i64_val(&d.daily_highs_c));
-    let _ = obj.insert("daily_lows_c".try_into().unwrap(), vec_i64_val(&d.daily_lows_c));
-    let _ = obj.insert("next_daily_dates".try_into().unwrap(), vec_str_val(&d.next_daily_dates));
-    let _ = obj.insert("next_daily_icons".try_into().unwrap(), vec_str_val(&d.next_daily_icons));
-    let _ = obj.insert("next_daily_lows_c".try_into().unwrap(), vec_i64_val(&d.next_daily_lows_c));
-    let _ = obj.insert("next_daily_highs_c".try_into().unwrap(), vec_i64_val(&d.next_daily_highs_c));
-    let _ = obj.insert("next_daily_pop".try_into().unwrap(), vec_i64_val(&d.next_daily_pop));
+    obj_insert(&mut obj, "status", status);
+    obj_insert(&mut obj, "is_loading", is_loading);
+    obj_insert(&mut obj, "temp_c", d.temp_c);
+    obj_insert(&mut obj, "feels_like_c", d.feels_like_c);
+    obj_insert(&mut obj, "humidity", d.humidity);
+    obj_insert(&mut obj, "wind_kph", d.wind_kph);
+    obj_insert(&mut obj, "wind_dir", d.wind_dir.as_str());
+    obj_insert(&mut obj, "wind_ms", d.wind_ms.as_str());
+    obj_insert(&mut obj, "gust_ms", d.gust_ms.as_str());
+    obj_insert(&mut obj, "uv_text", d.uv_text.as_str());
+    obj_insert(&mut obj, "visibility_text", d.visibility_text.as_str());
+    obj_insert(&mut obj, "sunrise", d.sunrise.as_str());
+    obj_insert(&mut obj, "sunset", d.sunset.as_str());
+    obj_insert(&mut obj, "updated_at", d.updated_at.as_str());
+    obj_insert(&mut obj, "wmo_code", d.wmo_code);
+    obj_insert(&mut obj, "is_day", d.is_day);
+    obj_insert(&mut obj, "cond_label", d.cond_label.as_str());
+    obj_insert(&mut obj, "icon_symbol", d.icon_symbol.as_str());
+    obj_insert(&mut obj, "sky_from", vec_i64_rune(&d.sky_from));
+    obj_insert(&mut obj, "sky_to", vec_i64_rune(&d.sky_to));
+    obj_insert(&mut obj, "high_c", d.high_c);
+    obj_insert(&mut obj, "low_c", d.low_c);
+    obj_insert(&mut obj, "week_min_c", d.week_min_c);
+    obj_insert(&mut obj, "week_max_c", d.week_max_c);
+    obj_insert(&mut obj, "rain_hint", d.rain_hint.as_str());
+    obj_insert(&mut obj, "hourly_labels", vec_str_rune(&d.hourly_labels));
+    obj_insert(&mut obj, "hourly_temps_c", vec_i64_rune(&d.hourly_temps_c));
+    obj_insert(&mut obj, "hourly_icons", vec_str_rune(&d.hourly_icons));
+    obj_insert(&mut obj, "next_hourly_labels", vec_str_rune(&d.next_hourly_labels));
+    obj_insert(&mut obj, "next_hourly_icons", vec_str_rune(&d.next_hourly_icons));
+    obj_insert(&mut obj, "next_hourly_temps_c", vec_i64_rune(&d.next_hourly_temps_c));
+    obj_insert(&mut obj, "next_hourly_pop", vec_i64_rune(&d.next_hourly_pop));
+    obj_insert(&mut obj, "next_hourly_rain_mm", vec_str_rune(&d.next_hourly_rain_mm));
+    obj_insert(&mut obj, "daily_days", vec_str_rune(&d.daily_days));
+    obj_insert(&mut obj, "daily_icons", vec_str_rune(&d.daily_icons));
+    obj_insert(&mut obj, "daily_highs_c", vec_i64_rune(&d.daily_highs_c));
+    obj_insert(&mut obj, "daily_lows_c", vec_i64_rune(&d.daily_lows_c));
+    obj_insert(&mut obj, "next_daily_dates", vec_str_rune(&d.next_daily_dates));
+    obj_insert(&mut obj, "next_daily_icons", vec_str_rune(&d.next_daily_icons));
+    obj_insert(&mut obj, "next_daily_lows_c", vec_i64_rune(&d.next_daily_lows_c));
+    obj_insert(&mut obj, "next_daily_highs_c", vec_i64_rune(&d.next_daily_highs_c));
+    obj_insert(&mut obj, "next_daily_pop", vec_i64_rune(&d.next_daily_pop));
     obj
 }
 
-fn vec_i64_val(items: &[i64]) -> rune_script::Value {
+fn vec_i64_rune(items: &[i64]) -> RuneVec {
     let mut v = RuneVec::new();
     for &item in items {
-        let _ = v.push(item.to_value().unwrap());
+        vec_push(&mut v, item);
     }
-    v.to_value().unwrap()
+    v
 }
 
-fn vec_str_val(items: &[String]) -> rune_script::Value {
+fn vec_str_rune(items: &[String]) -> RuneVec {
     let mut v = RuneVec::new();
     for item in items {
-        let _ = v.push(item.as_str().to_value().unwrap());
+        vec_push(&mut v, item.as_str());
     }
-    v.to_value().unwrap()
+    v
 }
 
 #[cfg(test)]

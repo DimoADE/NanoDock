@@ -29,8 +29,10 @@ pub(crate) use super::detached_full_card::{
 };
 use super::detached_full_card::{
     build_initial_detached_state, detached_card_hit_rect_px, is_media_detached_key,
-    is_network_detached_key, resolve_detached_tree_from_ctrl, try_resolve_detached_tree,
+    is_network_detached_key, try_resolve_detached_tree,
 };
+#[cfg(feature = "feat-widgets")]
+use super::detached_full_card::resolve_detached_tree_from_ctrl;
 use super::ecosystem_bridge::format_builtin_page_summary;
 use super::module_hub::IslandModuleHub;
 
@@ -479,27 +481,32 @@ impl DetachedIslandPool {
     /// Refreshes live `.rn` plugin `WidgetTree`s across all detached windows (preferring
     /// `WidgetSize::IslandExpanded` with fallback to `WidgetSize::IslandDetached`, no-op on lock
     /// contention so live trees are never clobbered with `None`).
-    pub(crate) fn refresh_widget_trees(&self, runtime: &ShellRuntime, locale: UiLocale) {
+    pub(crate) fn refresh_widget_trees(&self, _runtime: &ShellRuntime, locale: UiLocale) {
         if self.entries.is_empty() {
             return;
         }
-        let Some(ctrl_arc) = crate::widgets::resolve_widgets_controller(runtime) else {
-            return;
-        };
-        let Ok(ctrl) = ctrl_arc.try_lock() else {
-            return;
-        };
-        for entry in self.entries.values() {
-            let Some(handle) = &entry.app_handle else {
-                continue;
+        #[cfg(feature = "feat-widgets")]
+        {
+            let Some(ctrl_arc) = crate::features::widgets_bridge::resolve_widgets_controller() else {
+                return;
             };
-            let (tree, inst_id) =
-                resolve_detached_tree_from_ctrl(&ctrl, &entry.slot.widget_id, locale);
-            handle.update(move |st, _| {
-                st.instance_id = Some(inst_id);
-                st.tree = tree;
-            });
+            let Ok(ctrl) = ctrl_arc.try_lock() else {
+                return;
+            };
+            for entry in self.entries.values() {
+                let Some(handle) = &entry.app_handle else {
+                    continue;
+                };
+                let (tree, inst_id) =
+                    resolve_detached_tree_from_ctrl(&ctrl, &entry.slot.widget_id, locale);
+                handle.update(move |st, _| {
+                    st.instance_id = Some(inst_id);
+                    st.tree = tree;
+                });
+            }
         }
+        #[cfg(not(feature = "feat-widgets"))]
+        let _ = locale;
     }
 
     fn spawn_detached_entry(

@@ -493,10 +493,10 @@ impl ShellRuntime {
             .and_then(|guard| guard.clone())
     }
 
-    /// Registers or clears the shared live [`crate::os_services::stage_manager::service::StageManagerHandle`].
+    /// Registers or clears the shared live [`crate::features::stage_manager_bridge::StageManagerHandle`].
     pub fn set_stage_manager_handle(
         &self,
-        handle: Option<crate::os_services::stage_manager::service::StageManagerHandle>,
+        handle: Option<crate::features::stage_manager_bridge::StageManagerHandle>,
     ) {
         if let Ok(mut guard) = self.core_flags.stage_manager_slot.lock() {
             *guard = handle;
@@ -506,7 +506,7 @@ impl ShellRuntime {
     /// Returns a cloned handle to the live Stage Manager service, if active.
     pub fn stage_manager_handle(
         &self,
-    ) -> Option<crate::os_services::stage_manager::service::StageManagerHandle> {
+    ) -> Option<crate::features::stage_manager_bridge::StageManagerHandle> {
         self.core_flags
             .stage_manager_slot
             .lock()

@@ -287,9 +287,10 @@ impl ShellRuntime {
         }
         let stage_manager = self.stage_manager_handle();
         append_minimized_windows_with_bg(entries, group, &bg_previews, |hwnd| {
-            stage_manager
-                .as_ref()
-                .is_some_and(|sm| sm.is_enabled_and_hides_from_dock_minimized(hwnd))
+            crate::features::stage_manager_bridge::should_suppress_dock_minimized_tile(self, hwnd)
+                || stage_manager
+                    .as_ref()
+                    .is_some_and(|sm| sm.is_enabled_and_hides_from_dock_minimized(hwnd))
         });
     }
 

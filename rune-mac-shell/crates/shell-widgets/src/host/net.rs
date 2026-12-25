@@ -7,13 +7,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rune_script::runtime::{Object, VmError, VmResult};
-use rune_script::{ContextError, Module, ToValue};
+use rune_script::{ContextError, Module};
 use ureq::config::Config;
 use ureq::http::Uri;
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::DefaultConnector;
 
-use crate::host::context::{HostExecSlot, current_exec_ctx};
+use crate::host::context::{HostExecSlot, current_exec_ctx, obj_insert};
 
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_CACHE_ENTRIES: usize = 64;
@@ -685,11 +685,11 @@ pub fn install_net_module(
             &host.manifest.allow_domains,
         );
         let mut obj = Object::new();
-        let _ = obj.insert("status".try_into().unwrap(), status.to_value().unwrap());
+        obj_insert(&mut obj, "status", status);
         let data_str = body.as_ref().map_or("", |(_, b)| b.as_ref());
-        let _ = obj.insert("data_json".try_into().unwrap(), data_str.to_value().unwrap());
+        obj_insert(&mut obj, "data_json", data_str);
         let err_str = err.as_deref().unwrap_or("");
-        let _ = obj.insert("error".try_into().unwrap(), err_str.to_value().unwrap());
+        obj_insert(&mut obj, "error", err_str);
         VmResult::Ok(obj)
     })
     .build()?;

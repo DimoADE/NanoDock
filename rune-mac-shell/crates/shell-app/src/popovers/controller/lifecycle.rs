@@ -493,12 +493,15 @@ impl PopoverController {
         if was_window_fan {
             runtime.window_fan_closed();
         }
+        #[cfg(feature = "feat-widgets")]
         if was_widget_drag_source
-            && let Some(ctrl_arc) = crate::widgets::resolve_widgets_controller(runtime)
+            && let Some(ctrl_arc) = crate::features::widgets_bridge::resolve_widgets_controller()
             && let Ok(mut ctrl) = ctrl_arc.lock()
         {
             ctrl.set_active_external_preview(None, None);
         }
+        #[cfg(not(feature = "feat-widgets"))]
+        let _ = was_widget_drag_source;
         if !was_tooltip_only && runtime.menu_session_state() != MenuSessionState::ClosingPress {
             runtime.force_close_menu_session();
         }
@@ -668,12 +671,15 @@ impl PopoverController {
         if was_window_fan {
             runtime.window_fan_closed();
         }
+        #[cfg(feature = "feat-widgets")]
         if was_widget_drag_source
-            && let Some(ctrl_arc) = crate::widgets::resolve_widgets_controller(runtime)
+            && let Some(ctrl_arc) = crate::features::widgets_bridge::resolve_widgets_controller()
             && let Ok(mut ctrl) = ctrl_arc.lock()
         {
             ctrl.set_active_external_preview(None, None);
         }
+        #[cfg(not(feature = "feat-widgets"))]
+        let _ = was_widget_drag_source;
         if runtime.menu_session_state() != MenuSessionState::ClosingPress {
             runtime.force_close_menu_session();
         }

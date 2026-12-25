@@ -183,7 +183,7 @@ pub(crate) fn options(
 }
 
 pub(crate) use crate::state::window_focus::{
-    present_own_app_window, present_window_handle, record_focus_window, register_focus_window,
+    present_own_app_window, record_focus_window, register_focus_window,
     unregister_focus_window,
 };
 

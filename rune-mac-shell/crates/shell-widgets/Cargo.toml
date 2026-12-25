@@ -12,6 +12,7 @@ rune-script = { workspace = true }
 rune-script-modules = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 shell-widget-ir = { workspace = true }
 ureq = { workspace = true }
 

@@ -1,7 +1,7 @@
 use rune_script::runtime::{Object, VmError, VmResult};
-use rune_script::{ContextError, Module, ToValue};
+use rune_script::{ContextError, Module};
 
-use crate::host::context::{HostExecSlot, current_exec_ctx};
+use crate::host::context::{HostExecSlot, current_exec_ctx, obj_insert};
 
 /// Native Rust `FloatSeries` statistical helpers keeping heavy loop compute out of Rune VM.
 pub fn compute_ema(values: &[f64], period: usize) -> Vec<f64> {
@@ -61,7 +61,9 @@ pub fn compute_lttb(values: &[f64], target_points: usize) -> Vec<f64> {
         a_idx = best_idx;
     }
 
-    out.push(*values.last().unwrap());
+    if let Some(&last) = values.last() {
+        out.push(last);
+    }
     out
 }
 
@@ -105,8 +107,8 @@ pub fn install_compute_module(
         let min = values.iter().copied().fold(f64::INFINITY, f64::min);
         let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let (min_v, max_v) = if values.is_empty() { (0.0, 0.0) } else { (min, max) };
-        let _ = obj.insert("min".try_into().unwrap(), min_v.to_value().unwrap());
-        let _ = obj.insert("max".try_into().unwrap(), max_v.to_value().unwrap());
+        obj_insert(&mut obj, "min", min_v);
+        obj_insert(&mut obj, "max", max_v);
         VmResult::Ok(obj)
     })
     .build()?;
@@ -120,7 +122,9 @@ pub fn install_compute_module(
         if values.len() < 2 || values[0].abs() <= f64::EPSILON {
             return VmResult::Ok(0.0);
         }
-        let last = *values.last().unwrap();
+        let Some(&last) = values.last() else {
+            return VmResult::Ok(0.0);
+        };
         VmResult::Ok(((last - values[0]) / values[0]) * 100.0)
     })
     .build()?;

@@ -11,6 +11,7 @@ fn unverified_callback_probes_v4_once_after_silent_legacy_and_never_probes_verif
 
     const WM_TEST_SET_MODE: u32 = WM_APP + 0x78;
     const WM_TEST_QUIT_HELPER: u32 = WM_APP + 0x79;
+    const WM_TEST_HIDE_POPUP: u32 = WM_APP + 0x7A;
     // Modes: 0 = ignore all (dead callback), 1 = v4 WM_CONTEXTMENU opens popup,
     //        2 = legacy WM_LBUTTONDBLCLK opens window, 3 = v4 NIN_POPUPOPEN opens hover
     //        flyout, 4 = v4 WM_LBUTTONUP only, 5 = legacy WM_RBUTTONUP (wParam == uID).
@@ -25,6 +26,15 @@ fn unverified_callback_probes_v4_once_after_silent_legacy_and_never_probes_verif
     ) -> LRESULT {
         if msg == WM_TEST_SET_MODE {
             HELPER_MODE.store(wparam.0 as u32, Ordering::Release);
+            return LRESULT(0);
+        }
+        if msg == WM_TEST_HIDE_POPUP {
+            let pop_raw = POPUP_HWND_SLOT.load(Ordering::Acquire);
+            if pop_raw != 0 {
+                unsafe {
+                    let _ = ShowWindow(HWND(pop_raw as *mut c_void), SW_HIDE);
+                }
+            }
             return LRESULT(0);
         }
         if msg == WM_TEST_QUIT_HELPER {
@@ -49,6 +59,8 @@ fn unverified_callback_probes_v4_once_after_silent_legacy_and_never_probes_verif
                     unsafe {
                         let _ = ShowWindow(pop, SW_SHOWNOACTIVATE);
                     }
+                    println!("POPUP_SHOWN");
+                    let _ = std::io::stdout().flush();
                 }
             }
             return LRESULT(0);
@@ -200,6 +212,17 @@ fn unverified_callback_probes_v4_once_after_silent_legacy_and_never_probes_verif
     assert_ne!(owner_raw, 0, "external tray helper must report owner HWND");
     assert_ne!(popup_raw, 0, "external tray helper must report popup HWND");
 
+    let (shown_tx, shown_rx) = mpsc::channel::<()>();
+    thread::spawn(move || {
+        let mut event_line = String::new();
+        while reader.read_line(&mut event_line).unwrap_or(0) > 0 {
+            if event_line.trim() == "POPUP_SHOWN" {
+                let _ = shown_tx.send(());
+            }
+            event_line.clear();
+        }
+    });
+
     let owner_hwnd = HWND(owner_raw as *mut c_void);
     let popup_hwnd = HWND(popup_raw as *mut c_void);
     let mon = query_monitor_bounds_near((500, 12));
@@ -215,6 +238,31 @@ fn unverified_callback_probes_v4_once_after_silent_legacy_and_never_probes_verif
             200,
             None,
         );
+    };
+    let wait_popup_visible = || {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !unsafe { IsWindowVisible(popup_hwnd) }.as_bool() {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if shown_rx.recv_timeout(rem).is_err() {
+                break;
+            }
+        }
+    };
+    let hide_popup = || {
+        unsafe {
+            let _ = SendMessageTimeoutW(
+                owner_hwnd,
+                WM_TEST_HIDE_POPUP,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                500,
+                None,
+            );
+        }
+        while shown_rx.try_recv().is_ok() {}
     };
 
     // `version: 0` and NOT in `verified_tray_callbacks`, yet window class `"TRAY"` has
@@ -272,12 +320,7 @@ fn unverified_callback_probes_v4_once_after_silent_legacy_and_never_probes_verif
         TrayClickOutcome::Delivered,
         "an unknown-version v4-only owner MUST be probed with v4 packing after the legacy layout is ignored"
     );
-    for _ in 0..20 {
-        if unsafe { IsWindowVisible(popup_hwnd) }.as_bool() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_popup_visible();
     assert!(
         unsafe { IsWindowVisible(popup_hwnd) }.as_bool(),
         "the v4 probe must open the v4-only app's menu"
@@ -288,15 +331,7 @@ fn unverified_callback_probes_v4_once_after_silent_legacy_and_never_probes_verif
         "a successful v4 probe must cache NOTIFYICON_VERSION_4 as verified"
     );
     let _ = cancel_active_tray_popup_guard();
-    unsafe {
-        let _ = ShowWindowAsync(popup_hwnd, SW_HIDE);
-    }
-    for _ in 0..20 {
-        if !unsafe { IsWindowVisible(popup_hwnd) }.as_bool() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    hide_popup();
     if let Ok(mut guard) = verified_tray_callbacks().write() {
         guard.remove(&unverified_entry.id);
         guard.remove(&format!("hwnd:{owner_raw:#x}:uid:7"));
@@ -327,15 +362,7 @@ fn unverified_callback_probes_v4_once_after_silent_legacy_and_never_probes_verif
         "legacy popup must also be clamped directly below menubar.bottom (+ 2px gap)"
     );
     let _ = cancel_active_tray_popup_guard();
-    unsafe {
-        let _ = ShowWindowAsync(popup_hwnd, SW_HIDE);
-    }
-    for _ in 0..20 {
-        if !unsafe { IsWindowVisible(popup_hwnd) }.as_bool() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    hide_popup();
     if let Ok(mut guard) = verified_tray_callbacks().write() {
         guard.remove(&unverified_entry.id);
         guard.remove(&format!("hwnd:{owner_raw:#x}:uid:7"));
@@ -359,15 +386,7 @@ fn unverified_callback_probes_v4_once_after_silent_legacy_and_never_probes_verif
         "LeftClick on unverified silent icon must try WM_LBUTTONDBLCLK (through the callback message) to wake double-click-only tray apps"
     );
     let _ = cancel_active_tray_popup_guard();
-    unsafe {
-        let _ = ShowWindowAsync(popup_hwnd, SW_HIDE);
-    }
-    for _ in 0..20 {
-        if !unsafe { IsWindowVisible(popup_hwnd) }.as_bool() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    hide_popup();
 
     // Case D: Cross-process `forward_tray_hover_open` on an already-running unverified
     // (`version == 0`) tray app delivers `NIN_POPUPOPEN` to open its custom hover flyout, and
@@ -383,32 +402,31 @@ fn unverified_callback_probes_v4_once_after_silent_legacy_and_never_probes_verif
         ),
         "forward_tray_hover_open must succeed on cross-process tray helper"
     );
-    for _ in 0..25 {
-        if unsafe { IsWindowVisible(popup_hwnd) }.as_bool() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_popup_visible();
     assert!(
         unsafe { IsWindowVisible(popup_hwnd) }.as_bool(),
         "unverified version==0 hover open must emit NIN_POPUPOPEN and materialize custom hover flyout"
     );
     assert!(forward_tray_hover_leave(&unverified_entry, (100, 300)));
     dismiss_lingering_hover_popups_excluding(&unverified_entry, &baseline_hover);
-    thread::sleep(Duration::from_millis(60));
+    for target in [owner_hwnd, popup_hwnd] {
+        unsafe {
+            let _ = SendMessageTimeoutW(
+                target,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                200,
+                None,
+            );
+        }
+    }
     assert!(
         unsafe { IsWindow(Some(popup_hwnd)) }.as_bool(),
         "dismiss_lingering_hover_popups_excluding must never destroy an app-owned hover flyout"
     );
-    unsafe {
-        let _ = ShowWindowAsync(popup_hwnd, SW_HIDE);
-    }
-    for _ in 0..20 {
-        if !unsafe { IsWindowVisible(popup_hwnd) }.as_bool() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    hide_popup();
 
     // Case E: `NIM_MODIFY(NIF_MESSAGE)` recorded `callback_verified = true` WITHOUT
     // `version_verified` (`(DEFAULT_TRAY_CALLBACK_MSG, 0, false)`) and the app only reacts to
@@ -445,12 +463,7 @@ fn unverified_callback_probes_v4_once_after_silent_legacy_and_never_probes_verif
         TrayClickOutcome::Delivered,
         "the ignored legacy layout must be followed by exactly one v4 probe"
     );
-    for _ in 0..20 {
-        if unsafe { IsWindowVisible(popup_hwnd) }.as_bool() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_popup_visible();
     assert!(
         unsafe { IsWindowVisible(popup_hwnd) }.as_bool(),
         "the v4 probe must wake a v4-only app even when callback_verified==true"
@@ -461,15 +474,7 @@ fn unverified_callback_probes_v4_once_after_silent_legacy_and_never_probes_verif
         "a successful v4 probe must cache NOTIFYICON_VERSION_4 as verified"
     );
     let _ = cancel_active_tray_popup_guard();
-    unsafe {
-        let _ = ShowWindowAsync(popup_hwnd, SW_HIDE);
-    }
-    for _ in 0..20 {
-        if !unsafe { IsWindowVisible(popup_hwnd) }.as_bool() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    hide_popup();
 
     // Case G (Logitech G HUB guard): an owner whose version was AUTHORITATIVELY read as legacy
     // (`version_verified == true`, `version == 0`) is never probed with v4 packing, even if it
@@ -537,12 +542,7 @@ fn unverified_callback_probes_v4_once_after_silent_legacy_and_never_probes_verif
     )
     .expect("RightClick with authoritative version == 4");
     assert_eq!(outcome_known_v4, TrayClickOutcome::Delivered);
-    for _ in 0..10 {
-        if unsafe { IsWindowVisible(popup_hwnd) }.as_bool() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_popup_visible();
     assert!(
         unsafe { IsWindowVisible(popup_hwnd) }.as_bool(),
         "authoritative u_version == 4 must deliver MAKEWPARAM(anchor) / MAKELPARAM(WM_CONTEXTMENU, uid)"
@@ -770,6 +770,23 @@ fn attach_version_requires_an_already_verified_callback() {
 /// registration with a callback drops the memory again.
 #[test]
 fn tray_reregister_useless_memory_is_per_exe_and_persists_across_restart() {
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+        FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+    };
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    use windows::core::HSTRING;
+
+    struct DirChangeGuard(HANDLE);
+    impl Drop for DirChangeGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = FindCloseChangeNotification(self.0);
+            }
+        }
+    }
+
     let _serial = LIVE_TRAY_SINGLETON_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -782,6 +799,43 @@ fn tray_reregister_useless_memory_is_per_exe_and_persists_across_restart() {
         monotonic_ms_now()
     ));
     let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create test appdata dir");
+    let dir_wide = HSTRING::from(dir.as_os_str());
+    let change_handle = unsafe {
+        FindFirstChangeNotificationW(
+            &dir_wide,
+            false,
+            FILE_NOTIFY_CHANGE_FILE_NAME
+                | FILE_NOTIFY_CHANGE_LAST_WRITE
+                | FILE_NOTIFY_CHANGE_SIZE,
+        )
+    }
+    .expect("FindFirstChangeNotificationW");
+    let change_guard = DirChangeGuard(change_handle);
+
+    let wait_for_dir_condition = |pred: &dyn Fn() -> bool| -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if pred() {
+                return true;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let wait_ms = rem.as_millis().min(u32::MAX as u128) as u32;
+            let wait_res = unsafe { WaitForSingleObject(change_guard.0, wait_ms) };
+            if wait_res != WAIT_OBJECT_0 {
+                return pred();
+            }
+            if pred() {
+                return true;
+            }
+            if unsafe { FindNextChangeNotification(change_guard.0) }.is_err() {
+                return pred();
+            }
+        }
+    };
+
     *TEST_APP_DATA_DIR.lock().unwrap() = Some(dir.clone());
     reset_persisted_tray_caches_for_test();
 
@@ -801,14 +855,7 @@ fn tray_reregister_useless_memory_is_per_exe_and_persists_across_restart() {
 
     // The file is written asynchronously off the click path.
     let file = dir.join("tray_reregister_useless.txt");
-    let mut written = false;
-    for _ in 0..40 {
-        if file.exists() {
-            written = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
+    let written = wait_for_dir_condition(&|| file.exists());
     assert!(written, "tray_reregister_useless.txt must be written");
     let text = std::fs::read_to_string(&file).unwrap();
     assert_eq!(
@@ -825,21 +872,16 @@ fn tray_reregister_useless_memory_is_per_exe_and_persists_across_restart() {
     // and that is persisted too (wait for the rewrite).
     forget_tray_reregister_useless(xg);
     assert!(!tray_reregister_known_useless(xg));
-    let mut emptied = false;
-    for _ in 0..40 {
-        if std::fs::read_to_string(&file)
+    let emptied = wait_for_dir_condition(&|| {
+        std::fs::read_to_string(&file)
             .map(|t| t.trim().is_empty())
             .unwrap_or(false)
-        {
-            emptied = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
+    });
     assert!(emptied, "forgetting must rewrite the file");
     reset_persisted_tray_caches_for_test();
     assert!(!tray_reregister_known_useless(xg));
 
+    drop(change_guard);
     *TEST_APP_DATA_DIR.lock().unwrap() = None;
     reset_persisted_tray_caches_for_test();
     let _ = std::fs::remove_dir_all(&dir);
@@ -857,6 +899,7 @@ fn wu_icon_class_receives_v4_nin_select_and_context_menu_on_0x0403() {
     const WM_TEST_QUIT_HELPER: u32 = WM_APP + 0x79;
     const WM_TEST_QUERY_NIN_SELECT: u32 = WM_APP + 0x7A;
     const WM_TEST_QUERY_LAST_WPARAM: u32 = WM_APP + 0x7B;
+    const WM_TEST_HIDE_POPUP: u32 = WM_APP + 0x7C;
 
     static NIN_SELECT_COUNT: AtomicU32 = AtomicU32::new(0);
     static LAST_WPARAM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -874,6 +917,15 @@ fn wu_icon_class_receives_v4_nin_select_and_context_menu_on_0x0403() {
             }
             return LRESULT(0);
         }
+        if msg == WM_TEST_HIDE_POPUP {
+            let pop_raw = POPUP_HWND_SLOT.load(Ordering::Acquire);
+            if pop_raw != 0 {
+                unsafe {
+                    let _ = ShowWindow(HWND(pop_raw as *mut c_void), SW_HIDE);
+                }
+            }
+            return LRESULT(0);
+        }
         if msg == WM_TEST_QUERY_NIN_SELECT {
             return LRESULT(NIN_SELECT_COUNT.load(Ordering::Acquire) as isize);
         }
@@ -885,12 +937,16 @@ fn wu_icon_class_receives_v4_nin_select_and_context_menu_on_0x0403() {
             LAST_WPARAM.store(wparam.0, Ordering::Release);
             if low == NIN_SELECT {
                 NIN_SELECT_COUNT.fetch_add(1, Ordering::AcqRel);
+                println!("NIN_SELECT");
+                let _ = std::io::stdout().flush();
             } else if low == WM_CONTEXTMENU {
                 let pop_raw = POPUP_HWND_SLOT.load(Ordering::Acquire);
                 if pop_raw != 0 {
                     unsafe {
                         let _ = ShowWindow(HWND(pop_raw as *mut c_void), SW_SHOWNOACTIVATE);
                     }
+                    println!("POPUP_SHOWN");
+                    let _ = std::io::stdout().flush();
                 }
             }
             return LRESULT(0);
@@ -1043,6 +1099,24 @@ fn wu_icon_class_receives_v4_nin_select_and_context_menu_on_0x0403() {
     assert_ne!(owner_raw, 0);
     assert_ne!(popup_raw, 0);
 
+    let (shown_tx, shown_rx) = mpsc::channel::<()>();
+    let (nin_tx, nin_rx) = mpsc::channel::<()>();
+    thread::spawn(move || {
+        let mut event_line = String::new();
+        while reader.read_line(&mut event_line).unwrap_or(0) > 0 {
+            match event_line.trim() {
+                "POPUP_SHOWN" => {
+                    let _ = shown_tx.send(());
+                }
+                "NIN_SELECT" => {
+                    let _ = nin_tx.send(());
+                }
+                _ => {}
+            }
+            event_line.clear();
+        }
+    });
+
     let owner_hwnd = HWND(owner_raw as *mut c_void);
     let popup_hwnd = HWND(popup_raw as *mut c_void);
     let mon = query_monitor_bounds_near((500, 12));
@@ -1075,11 +1149,14 @@ fn wu_icon_class_receives_v4_nin_select_and_context_menu_on_0x0403() {
     )
     .expect("RightClick on WUIconClass");
     assert_eq!(right_outcome, TrayClickOutcome::Delivered);
-    for _ in 0..20 {
-        if unsafe { IsWindowVisible(popup_hwnd) }.as_bool() {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while !unsafe { IsWindowVisible(popup_hwnd) }.as_bool() {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if shown_rx.recv_timeout(rem).is_err() {
             break;
         }
-        thread::sleep(Duration::from_millis(10));
     }
     assert!(
         unsafe { IsWindowVisible(popup_hwnd) }.as_bool(),
@@ -1101,13 +1178,15 @@ fn wu_icon_class_receives_v4_nin_select_and_context_menu_on_0x0403() {
 
     let _ = cancel_active_tray_popup_guard();
     unsafe {
-        let _ = ShowWindowAsync(popup_hwnd, SW_HIDE);
-    }
-    for _ in 0..20 {
-        if !unsafe { IsWindowVisible(popup_hwnd) }.as_bool() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
+        let _ = SendMessageTimeoutW(
+            owner_hwnd,
+            WM_TEST_HIDE_POPUP,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            500,
+            None,
+        );
     }
 
     // LeftClick with `callback_message: 0` (also unverified): must deliver NIN_SELECT on 0x0403
@@ -1128,24 +1207,19 @@ fn wu_icon_class_receives_v4_nin_select_and_context_menu_on_0x0403() {
     .expect("LeftClick on WUIconClass");
     assert_eq!(left_outcome, TrayClickOutcome::Delivered);
 
+    let _ = nin_rx.recv_timeout(Duration::from_millis(500));
     let mut nin_count: usize = 0;
-    for _ in 0..20 {
-        let _ = unsafe {
-            SendMessageTimeoutW(
-                owner_hwnd,
-                WM_TEST_QUERY_NIN_SELECT,
-                WPARAM(0),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG,
-                200,
-                Some(&mut nin_count),
-            )
-        };
-        if nin_count > 0 {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    let _ = unsafe {
+        SendMessageTimeoutW(
+            owner_hwnd,
+            WM_TEST_QUERY_NIN_SELECT,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            200,
+            Some(&mut nin_count),
+        )
+    };
     assert_eq!(
         nin_count, 1,
         "LeftClick on WUIconClass must deliver NIN_SELECT on 0x0403 strictly once"
@@ -1154,4 +1228,9 @@ fn wu_icon_class_receives_v4_nin_select_and_context_menu_on_0x0403() {
     if let Ok(mut guard) = verified_tray_callbacks().write() {
         guard.clear();
     }
+    unsafe {
+        let _ = PostMessageW(Some(owner_hwnd), WM_TEST_QUIT_HELPER, WPARAM(0), LPARAM(0));
+    }
+    drop(child.0.stdin.take());
+    let _ = child.0.wait();
 }

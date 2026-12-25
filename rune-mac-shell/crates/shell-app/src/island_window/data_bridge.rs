@@ -18,7 +18,7 @@ use shell_win32::NanoIslandPreferences;
 
 use crate::os_services::MediaPlaybackSnapshot;
 use crate::state::ShellRuntime;
-use crate::widgets::island_bridge::island_widget_instance_id;
+use crate::features::widgets_bridge::island_widget_instance_id;
 
 /// Returns `true` when NanoIsland owns transient system HUD notifications, suppressing duplicate
 /// standalone floating `VolumeHud` popups.
@@ -561,10 +561,12 @@ pub(crate) fn plugin_metadata(widget_id: &str, locale: UiLocale) -> (String, Str
 /// overwriting them with empty `None` trees.
 pub(crate) fn try_build_plugin_cards_and_ids(
     mounted_ids: &[String],
-    runtime: &ShellRuntime,
+    _runtime: &ShellRuntime,
     locale: UiLocale,
 ) -> Option<(Vec<IslandPluginCard>, HashMap<String, u64>)> {
-    let widgets_ctrl = crate::widgets::resolve_widgets_controller(runtime);
+    #[cfg(feature = "feat-widgets")]
+    let widgets_ctrl = crate::features::widgets_bridge::resolve_widgets_controller();
+    #[cfg(feature = "feat-widgets")]
     let ctrl_guard = match widgets_ctrl.as_ref() {
         Some(ctrl_arc) => match ctrl_arc.try_lock() {
             Ok(guard) => Some(guard),
@@ -585,6 +587,7 @@ pub(crate) fn try_build_plugin_cards_and_ids(
             island_widget_instance_id(widget_id, WidgetSize::IslandExpanded),
         );
         let (title, summary, accent_rgb) = plugin_metadata(widget_id, locale);
+        #[cfg(feature = "feat-widgets")]
         let (tree_compact, tree_expanded, tree_vertical, tree_detached) =
             if let Some(ref ctrl) = ctrl_guard {
                 (
@@ -596,6 +599,8 @@ pub(crate) fn try_build_plugin_cards_and_ids(
             } else {
                 (None, None, None, None)
             };
+        #[cfg(not(feature = "feat-widgets"))]
+        let (tree_compact, tree_expanded, tree_vertical, tree_detached) = (None, None, None, None);
         cards.push(IslandPluginCard {
             widget_id: widget_id.to_owned(),
             title,
@@ -646,8 +651,14 @@ pub(crate) fn build_plugin_cards_for_island(
 /// Extracts a concise live weather summary (e.g. `"22° 晴"`) from any already-evaluated
 /// `"weather_air"` [`WidgetTree`] cached in [`crate::widgets::DesktopWidgetsController`],
 /// performing zero extra network requests. Returns `Err(())` if the controller lock is contended.
-pub(crate) fn extract_cached_weather_text(runtime: &ShellRuntime) -> Result<Option<String>, ()> {
-    let Some(ctrl_arc) = crate::widgets::resolve_widgets_controller(runtime) else {
+#[cfg(not(feature = "feat-widgets"))]
+pub(crate) fn extract_cached_weather_text(_runtime: &ShellRuntime) -> Result<Option<String>, ()> {
+    Ok(None)
+}
+
+#[cfg(feature = "feat-widgets")]
+pub(crate) fn extract_cached_weather_text(_runtime: &ShellRuntime) -> Result<Option<String>, ()> {
+    let Some(ctrl_arc) = crate::features::widgets_bridge::resolve_widgets_controller() else {
         return Ok(None);
     };
     let Ok(ctrl) = ctrl_arc.try_lock() else {
@@ -661,13 +672,13 @@ pub(crate) fn extract_cached_weather_text(runtime: &ShellRuntime) -> Result<Opti
         WidgetSize::IslandVertical,
     ] {
         let instance_id = island_widget_instance_id("weather_air", size);
-        if let Some(tree) = ctrl.island_plugins.trees.get(&instance_id)
+        if let Some(tree) = ctrl.cached_island_plugin_tree(instance_id)
             && let Some(summary) = summarize_weather_tree(tree)
         {
             return Ok(Some(summary));
         }
     }
-    for card in &ctrl.cards {
+    for card in ctrl.cards() {
         for entry in &card.entries {
             if entry.widget_id.eq_ignore_ascii_case("weather_air")
                 && let Some(tree) = &entry.tree
@@ -677,7 +688,7 @@ pub(crate) fn extract_cached_weather_text(runtime: &ShellRuntime) -> Result<Opti
             }
         }
     }
-    for acc in &ctrl.accessory_items {
+    for acc in ctrl.accessory_items() {
         if acc.widget_id.eq_ignore_ascii_case("weather_air")
             && let Some(tree) = &acc.tree
             && let Some(summary) = summarize_weather_tree(tree)
@@ -755,12 +766,13 @@ fn collect_weather_fields(
 
 /// Routes a NanoIsland widget interactive [`CallbackToken`] directly back to the shared
 /// `WidgetRuntimeHandle` owned by [`crate::widgets::DesktopWidgetsController`].
-pub(crate) fn dispatch_island_widget_action(token: CallbackToken, runtime: &ShellRuntime) {
-    if let Some(ctrl_arc) = crate::widgets::resolve_widgets_controller(runtime)
-        && let Ok(ctrl) = ctrl_arc.lock()
-    {
-        ctrl.invoke_callback(token);
+pub(crate) fn dispatch_island_widget_action(token: CallbackToken, _runtime: &ShellRuntime) {
+    #[cfg(feature = "feat-widgets")]
+    if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+        host.invoke_callback(token);
     }
+    #[cfg(not(feature = "feat-widgets"))]
+    let _ = token;
 }
 
 const IM_ICON_RETRY_COOLDOWN: Duration = Duration::from_secs(15);

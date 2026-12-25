@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -6,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use rune_script::runtime::{VmError, VmResult};
 use rune_script::{ContextError, Module};
+use sha2::{Digest, Sha256};
 
 use crate::host::context::{HostExecSlot, current_exec_ctx};
 
@@ -13,8 +15,111 @@ use crate::host::context::{HostExecSlot, current_exec_ctx};
 pub const WIDGET_KV_MAX_BYTES: usize = 128 * 1024;
 /// Hard size limit for any single JSON value (`16 KB`).
 pub const WIDGET_KV_VALUE_MAX_BYTES: usize = 16 * 1024;
+/// Namespace prefix reserved exclusively for built-in widgets.
+pub const BUILTIN_KV_NAMESPACE: &str = "builtin";
 const KV_WRITE_DEBOUNCE: Duration = Duration::from_millis(250);
 const MAX_RETRY_BACKOFF_SHIFT: u32 = 6;
+const MAX_RAW_ENCODED_STEM_BYTES: usize = 120;
+
+/// Derives a collision-free KV storage namespace key combining install/source origin and `widget_id`.
+///
+/// - Built-in widgets (`source_dir == None` or empty) map to `builtin::<widget_id>`.
+/// - Third-party disk widgets (`source_dir == Some(dir)`) hash the canonicalized/normalized install
+///   directory with SHA-256 (`dir-<32-hex>::<widget_id>`), physically isolating identically named
+///   third-party widgets across directories and preventing spoofing of built-in `manifest().id`.
+pub fn namespace_key(source_dir: Option<&Path>, widget_id: &str) -> String {
+    match source_dir.filter(|p| !p.as_os_str().is_empty()) {
+        None => format!("{BUILTIN_KV_NAMESPACE}::{widget_id}"),
+        Some(dir) => {
+            let normalized = normalize_source_dir(dir);
+            let hex = sha256_prefix_hex_128(normalized.as_bytes());
+            format!("dir-{hex}::{widget_id}")
+        }
+    }
+}
+
+/// Encodes a KV storage key into a reversible, collision-free, case-insensitive-safe filename stem
+/// (`kv-<encoded>`). Bytes outside `[a-z0-9-]` (including uppercase ASCII, `_`, `/`, `:`, and
+/// non-ASCII UTF-8) are percent-style hex-escaped as `_xx`.
+pub fn encode_kv_filename_stem(storage_key: &str) -> String {
+    let mut encoded = String::with_capacity(storage_key.len() + 8);
+    for &b in storage_key.as_bytes() {
+        if b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' {
+            encoded.push(char::from(b));
+        } else {
+            let _ = write!(&mut encoded, "_{b:02x}");
+        }
+    }
+    if encoded.len() <= MAX_RAW_ENCODED_STEM_BYTES {
+        format!("kv-{encoded}")
+    } else {
+        let hex = sha256_prefix_hex_128(storage_key.as_bytes());
+        let prefix = encoded.get(..80).unwrap_or(&encoded);
+        format!("kv-{prefix}-h{hex}")
+    }
+}
+
+/// Reverses [`encode_kv_filename_stem`] for non-truncated stems (`<= 120` encoded bytes).
+pub fn decode_kv_filename_stem(stem: &str) -> Option<String> {
+    let body = stem.strip_prefix("kv-")?;
+    let bytes = body.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'_' {
+            let hi = hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = hex_nibble(*bytes.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn sha256_prefix_hex_128(input: &[u8]) -> String {
+    let digest = Sha256::digest(input);
+    let mut hex = String::with_capacity(32);
+    for byte in digest.iter().take(16) {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn normalize_source_dir(dir: &Path) -> String {
+    let resolved = fs::canonicalize(dir)
+        .or_else(|_| std::path::absolute(dir))
+        .unwrap_or_else(|_| dir.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!("//{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
+        .unwrap_or_else(|| raw.into_owned());
+    let mut unified = stripped.replace('\\', "/");
+    while unified.len() > 1 && unified.ends_with('/') {
+        if unified.len() == 3 && unified.as_bytes().get(1) == Some(&b':') {
+            break;
+        }
+        unified.pop();
+    }
+    #[cfg(windows)]
+    {
+        unified.make_ascii_lowercase();
+    }
+    unified
+}
 
 #[derive(Default)]
 struct KvInner {
@@ -57,6 +162,53 @@ impl WidgetKvStore {
                 ..KvInner::default()
             }),
         }
+    }
+
+    /// Reads a UTF-8 JSON value string for `(source_dir, widget_id, key)`.
+    pub fn get_value_namespaced(
+        &self,
+        source_dir: Option<&Path>,
+        widget_id: &str,
+        key: &str,
+    ) -> Option<String> {
+        let ns = namespace_key(source_dir, widget_id);
+        self.get_value(&ns, key)
+    }
+
+    /// Writes a value into the isolated `(source_dir, widget_id)` namespace.
+    pub fn set_value_namespaced(
+        &self,
+        source_dir: Option<&Path>,
+        widget_id: &str,
+        key: &str,
+        val: &str,
+    ) -> Result<(), String> {
+        let ns = namespace_key(source_dir, widget_id);
+        self.set_value(&ns, key, val)
+    }
+
+    /// Removes a key from the isolated `(source_dir, widget_id)` namespace.
+    pub fn remove_key_namespaced(&self, source_dir: Option<&Path>, widget_id: &str, key: &str) {
+        let ns = namespace_key(source_dir, widget_id);
+        self.remove_key(&ns, key);
+    }
+
+    /// Clears all KV entries for the isolated `(source_dir, widget_id)` namespace.
+    pub fn clear_widget_namespaced(&self, source_dir: Option<&Path>, widget_id: &str) {
+        let ns = namespace_key(source_dir, widget_id);
+        self.clear_widget(&ns);
+    }
+
+    /// Returns serialized byte usage for the isolated `(source_dir, widget_id)` namespace.
+    pub fn bytes_used_namespaced(&self, source_dir: Option<&Path>, widget_id: &str) -> usize {
+        let ns = namespace_key(source_dir, widget_id);
+        self.bytes_used(&ns)
+    }
+
+    /// Resolves the physical on-disk JSON file path for `storage_key` when backed by a directory.
+    pub fn kv_file_path_for_key(&self, storage_key: &str) -> Option<PathBuf> {
+        let inner = self.inner.lock().ok()?;
+        kv_file_path(inner.root_dir.as_deref(), storage_key)
     }
 
     /// Reads a UTF-8 JSON value string for `(widget_id, key)`.
@@ -306,11 +458,8 @@ fn map_json_byte_len(map: &BTreeMap<String, String>) -> usize {
 
 fn kv_file_path(root: Option<&Path>, widget_id: &str) -> Option<PathBuf> {
     let dir = root?;
-    let safe: String = widget_id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-        .collect();
-    Some(dir.join(format!("{safe}.json")))
+    let stem = encode_kv_filename_stem(widget_id);
+    Some(dir.join(format!("{stem}.json")))
 }
 
 fn ensure_loaded(inner: &mut KvInner, widget_id: &str) {
@@ -346,7 +495,7 @@ pub fn install_storage_module(
         if let Err(err) = host.require_permission("storage.kv") {
             return VmResult::Err(VmError::panic(err));
         }
-        VmResult::Ok(host.kv_store.get_value(&host.manifest.id, key))
+        VmResult::Ok(host.kv_store.get_value(&host.kv_namespace, key))
     })
     .build()?;
 
@@ -358,7 +507,7 @@ pub fn install_storage_module(
         if let Err(err) = host.require_permission("storage.kv") {
             return VmResult::Err(VmError::panic(err));
         }
-        if let Err(err) = host.kv_store.set_value(&host.manifest.id, key, val) {
+        if let Err(err) = host.kv_store.set_value(&host.kv_namespace, key, val) {
             return VmResult::Err(VmError::panic(err));
         }
         VmResult::Ok(())
@@ -373,7 +522,7 @@ pub fn install_storage_module(
         if let Err(err) = host.require_permission("storage.kv") {
             return VmResult::Err(VmError::panic(err));
         }
-        host.kv_store.remove_key(&host.manifest.id, key);
+        host.kv_store.remove_key(&host.kv_namespace, key);
         VmResult::Ok(())
     })
     .build()?;
@@ -385,7 +534,7 @@ pub fn install_storage_module(
         if let Err(err) = host.require_permission("storage.kv") {
             return VmResult::Err(VmError::panic(err));
         }
-        host.kv_store.clear_widget(&host.manifest.id);
+        host.kv_store.clear_widget(&host.kv_namespace);
         VmResult::Ok(())
     })
     .build()?;

@@ -315,22 +315,5 @@ mod tests {
         gal_rt.frame(0.0);
         let gal_tiled = gal_rt.presented("gallery-sidebar-panel").unwrap().0;
         assert!(gal_tiled[0] <= 1.0, "tiled gallery sidebar should sit flush to left edge: {gal_tiled:?}");
-
-        // 3. NanoFiles window
-        let mut files_state = crate::files::NanoFilesState::sample_state(true, false, false);
-        files_state.tiled_sidebar = false;
-        let mut files_rt = Runtime::new(
-            files_state,
-            crate::files::files_view,
-            crate::files::NANOFILES_DEFAULT_SIZE,
-            Env::new(true, 1.0),
-        );
-        files_rt.frame(0.0);
-        let files_float = files_rt.presented("nanofiles-sidebar-panel").unwrap().0;
-        assert!(files_float[0] >= 7.0, "floating NanoFiles sidebar should have 8pt inset: {files_float:?}");
-        files_rt.update(|s, _| s.tiled_sidebar = true);
-        files_rt.frame(1.0);
-        let files_tiled = files_rt.presented("nanofiles-sidebar-panel").unwrap().0;
-        assert!(files_tiled[0] <= 1.0, "tiled NanoFiles sidebar should sit flush to left edge: {files_tiled:?}");
     }
 }

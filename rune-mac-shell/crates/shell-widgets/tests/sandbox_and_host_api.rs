@@ -1,16 +1,69 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use shell_widget_ir::{CallbackToken, TrapKind, WidgetSize, contains_forbidden_emoji};
 use shell_widgets::host::net::validate_fetch_url;
 use shell_widgets::{
     HostAction, HostLogBuffer, HostTelemetrySnapshot, SandboxEvalRequest, SwrNetService,
-    WidgetCommand, WidgetKvStore, WidgetMountSpec, WidgetRuntimeHandle, builtin_widgets,
-    compile_widget_source, eval_widget_sandboxed, is_ssrf_blocked_ip, sanitize_clipboard_summary,
+    WidgetCommand, WidgetInstanceUpdate, WidgetKvStore, WidgetMountSpec, WidgetRuntimeHandle,
+    builtin_widgets, compile_widget_source, eval_widget_sandboxed, is_ssrf_blocked_ip,
+    sanitize_clipboard_summary,
 };
+
+struct UpdateWaiter {
+    inner: Arc<(Mutex<Vec<WidgetInstanceUpdate>>, Condvar)>,
+}
+
+impl UpdateWaiter {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new((Mutex::new(Vec::new()), Condvar::new())),
+        }
+    }
+
+    fn callback(&self) -> Arc<dyn Fn(Vec<WidgetInstanceUpdate>) + Send + Sync> {
+        let inner = Arc::clone(&self.inner);
+        Arc::new(move |batch| {
+            let (lock, cvar) = &*inner;
+            if let Ok(mut list) = lock.lock() {
+                list.extend(batch);
+                cvar.notify_all();
+            }
+        })
+    }
+
+    fn clear(&self) {
+        let (lock, _) = &*self.inner;
+        if let Ok(mut list) = lock.lock() {
+            list.clear();
+        }
+    }
+
+    fn wait_until(
+        &self,
+        timeout: Duration,
+        mut pred: impl FnMut(&[WidgetInstanceUpdate]) -> bool,
+    ) -> Vec<WidgetInstanceUpdate> {
+        let (lock, cvar) = &*self.inner;
+        let deadline = Instant::now() + timeout;
+        let mut guard = lock.lock().unwrap();
+        while !pred(&guard) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (next, res) = cvar.wait_timeout(guard, rem).unwrap();
+            guard = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+        guard.clone()
+    }
+}
 
 #[test]
 fn all_14_builtins_compile_and_render_across_declared_sizes_without_emoji() {
@@ -295,15 +348,12 @@ fn kv_quota_and_hot_reload_drop_stale_callback_tokens() {
         "#,
     ).unwrap();
 
-    let updates = Arc::new(Mutex::new(Vec::new()));
-    let updates_cb = Arc::clone(&updates);
+    let waiter = UpdateWaiter::new();
     let handle = WidgetRuntimeHandle::start(
         scripts_dir.clone(),
         kv_dir.clone(),
         true,
-        Arc::new(move |batch| {
-            updates_cb.lock().unwrap().extend(batch);
-        }),
+        waiter.callback(),
     );
 
     handle.send(WidgetCommand::Mount(WidgetMountSpec {
@@ -313,27 +363,40 @@ fn kv_quota_and_hot_reload_drop_stale_callback_tokens() {
         size: WidgetSize::Small,
         settings: BTreeMap::new(),
     }));
-    std::thread::sleep(Duration::from_millis(200));
+    let mounted = waiter.wait_until(Duration::from_secs(3), |u| {
+        u.iter().any(|x| x.instance_id == 77 && x.generation == 1)
+    });
+    assert!(mounted.iter().any(|x| x.instance_id == 77 && x.generation == 1));
 
     // Reload increases generation from 1 -> 2, so stale gen 1 token must be ignored.
     handle.send(WidgetCommand::ForceReloadInstance(77));
-    std::thread::sleep(Duration::from_millis(120));
-    handle.send(WidgetCommand::InvokeCallback(CallbackToken::new(77, 1, "stale_click")));
-    std::thread::sleep(Duration::from_millis(120));
+    let reloaded = waiter.wait_until(Duration::from_secs(3), |u| {
+        u.iter().any(|x| x.instance_id == 77 && x.generation == 2)
+    });
+    assert!(reloaded.iter().any(|x| x.instance_id == 77 && x.generation == 2));
 
-    let list = updates.lock().unwrap();
+    handle.send(WidgetCommand::InvokeCallback(CallbackToken::new(77, 1, "stale_click")));
+    handle.send(WidgetCommand::SingleStepTick(77));
+    let list = waiter.wait_until(Duration::from_secs(3), |u| {
+        u.iter().any(|x| {
+            x.dev_snapshot.as_ref().is_some_and(|d| {
+                d.logs
+                    .iter()
+                    .any(|l| l.message.contains("dropped stale CallbackToken"))
+            })
+        })
+    });
     assert!(list.iter().all(|u| {
         let s = format!("{:?}", u.tree);
         !s.contains("stale_click")
     }));
-    drop(list);
 
     handle.send(WidgetCommand::InvokeCallback(CallbackToken::new(77, 2, "fresh_click")));
-    std::thread::sleep(Duration::from_millis(120));
-    let list2 = updates.lock().unwrap();
+    let list2 = waiter.wait_until(Duration::from_secs(3), |u| {
+        u.iter().any(|x| format!("{:?}", x.tree).contains("fresh_click"))
+    });
     assert!(list2.iter().any(|u| format!("{:?}", u.tree).contains("fresh_click")));
 
-    drop(list2);
     handle.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }
@@ -497,14 +560,8 @@ fn all_14_builtins_render_localized_en_us_and_zh_tw_and_worker_refreshes_on_loca
     let notes_src = shell_widgets::find_builtin_source("notes_quick").unwrap();
     fs::write(&script_path, notes_src).unwrap();
 
-    let updates = Arc::new(Mutex::new(Vec::new()));
-    let updates_cb = Arc::clone(&updates);
-    let handle = WidgetRuntimeHandle::start(
-        scripts_dir,
-        kv_dir,
-        false,
-        Arc::new(move |batch| updates_cb.lock().unwrap().extend(batch)),
-    );
+    let waiter = UpdateWaiter::new();
+    let handle = WidgetRuntimeHandle::start(scripts_dir, kv_dir, false, waiter.callback());
     handle.send(WidgetCommand::UpdateTelemetry(Arc::new(telemetry_for_test_locale("zh-CN"))));
     handle.send(WidgetCommand::Mount(WidgetMountSpec {
         instance_id: 88,
@@ -513,15 +570,17 @@ fn all_14_builtins_render_localized_en_us_and_zh_tw_and_worker_refreshes_on_loca
         size: WidgetSize::Small,
         settings: BTreeMap::new(),
     }));
-    std::thread::sleep(Duration::from_millis(220));
+    let list_cn = waiter.wait_until(Duration::from_secs(3), |u| {
+        u.iter().any(|x| format!("{:?}", x.tree).contains("快速备忘录"))
+    });
     handle.send(WidgetCommand::UpdateTelemetry(Arc::new(telemetry_for_test_locale("en-US"))));
-    std::thread::sleep(Duration::from_millis(220));
+    let list = waiter.wait_until(Duration::from_secs(3), |u| {
+        u.iter().any(|x| format!("{:?}", x.tree).contains("Quick Notes"))
+    });
 
-    let list = updates.lock().unwrap();
-    let saw_cn = list.iter().any(|u| format!("{:?}", u.tree).contains("快速备忘录"));
+    let saw_cn = list_cn.iter().any(|u| format!("{:?}", u.tree).contains("快速备忘录"));
     let saw_en = list.iter().any(|u| format!("{:?}", u.tree).contains("Quick Notes"));
     assert!(saw_cn && saw_en, "worker updates count={} cn={saw_cn} en={saw_en}", list.len());
-    drop(list);
     handle.shutdown();
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -606,14 +665,8 @@ fn worker_set_active_instances_hibernates_hidden_widgets_and_hot_wakes_media() {
     )
     .unwrap();
 
-    let updates = Arc::new(Mutex::new(Vec::new()));
-    let updates_cb = Arc::clone(&updates);
-    let handle = WidgetRuntimeHandle::start(
-        scripts_dir,
-        kv_dir,
-        false,
-        Arc::new(move |batch| updates_cb.lock().unwrap().extend(batch)),
-    );
+    let waiter = UpdateWaiter::new();
+    let handle = WidgetRuntimeHandle::start(scripts_dir, kv_dir, false, waiter.callback());
     handle.send(WidgetCommand::Mount(WidgetMountSpec {
         instance_id: 501,
         widget_id: "media_probe".to_string(),
@@ -628,41 +681,44 @@ fn worker_set_active_instances_hibernates_hidden_widgets_and_hot_wakes_media() {
         size: WidgetSize::Small,
         settings: BTreeMap::new(),
     }));
-    std::thread::sleep(Duration::from_millis(180));
+    let initial = waiter.wait_until(Duration::from_secs(3), |u| {
+        u.iter().any(|x| x.instance_id == 501) && u.iter().any(|x| x.instance_id == 502)
+    });
+    assert!(initial.iter().any(|x| x.instance_id == 501) && initial.iter().any(|x| x.instance_id == 502));
 
-    // Mark only 501 active (502 hibernated in hidden stack page / closed NC).
+    // Mark only 501 active (502 hibernated in hidden stack page / closed NC), then trigger media transition.
+    // Single-threaded worker FIFO ordering ensures SetActiveInstances runs before UpdateTelemetry.
+    waiter.clear();
     handle.send(WidgetCommand::SetActiveInstances(HashSet::from([501])));
-    std::thread::sleep(Duration::from_millis(60));
-    updates.lock().unwrap().clear();
-
-    // Media play state transition hot-wakes active `media.control` widget 501 immediately, while 502 stays at 0 Hz.
     let tel = HostTelemetrySnapshot {
         media_playing: true,
         media_title: "Live Track".to_string(),
         ..HostTelemetrySnapshot::default()
     };
     handle.send(WidgetCommand::UpdateTelemetry(Arc::new(tel)));
-    std::thread::sleep(Duration::from_millis(180));
-    {
-        let batch = updates.lock().unwrap();
-        assert!(batch.iter().any(|u| u.instance_id == 501), "active media widget must hot-wake");
-        assert!(
-            batch.iter().all(|u| u.instance_id != 502),
-            "hibernated instance 502 must emit 0 updates while inactive"
-        );
-    }
+    let batch = waiter.wait_until(Duration::from_secs(3), |u| {
+        u.iter()
+            .any(|x| x.instance_id == 501 && format!("{:?}", x.tree).contains("Live Track"))
+    });
+    assert!(batch.iter().any(|u| u.instance_id == 501), "active media widget must hot-wake");
+    assert!(
+        batch.iter().all(|u| u.instance_id != 502),
+        "hibernated instance 502 must emit 0 updates while inactive"
+    );
 
     // Revealing 502 via SetActiveInstances evaluates 502 immediately with latest telemetry.
-    updates.lock().unwrap().clear();
+    waiter.clear();
     handle.send(WidgetCommand::SetActiveInstances(HashSet::from([501, 502])));
-    std::thread::sleep(Duration::from_millis(180));
-    {
-        let batch = updates.lock().unwrap();
-        assert!(
-            batch.iter().any(|u| u.instance_id == 502 && format!("{:?}", u.tree).contains("Live Track")),
-            "newly revealed instance 502 must refresh immediately"
-        );
-    }
+    let batch = waiter.wait_until(Duration::from_secs(3), |u| {
+        u.iter()
+            .any(|x| x.instance_id == 502 && format!("{:?}", x.tree).contains("Live Track"))
+    });
+    assert!(
+        batch
+            .iter()
+            .any(|u| u.instance_id == 502 && format!("{:?}", u.tree).contains("Live Track")),
+        "newly revealed instance 502 must refresh immediately"
+    );
 
     handle.shutdown();
     let _ = fs::remove_dir_all(&tmp);
@@ -790,14 +846,8 @@ fn shared_compiled_widget_isolates_per_instance_logs_and_selective_reload_skips_
     fs::write(&path_a, src_a).unwrap();
     fs::write(&path_b, src_b).unwrap();
 
-    let updates = Arc::new(Mutex::new(Vec::new()));
-    let updates_cb = Arc::clone(&updates);
-    let handle = WidgetRuntimeHandle::start(
-        scripts_dir,
-        kv_dir,
-        true,
-        Arc::new(move |batch| updates_cb.lock().unwrap().extend(batch)),
-    );
+    let waiter = UpdateWaiter::new();
+    let handle = WidgetRuntimeHandle::start(scripts_dir, kv_dir, true, waiter.callback());
 
     handle.send(WidgetCommand::Mount(WidgetMountSpec {
         instance_id: 1,
@@ -820,30 +870,30 @@ fn shared_compiled_widget_isolates_per_instance_logs_and_selective_reload_skips_
         size: WidgetSize::Small,
         settings: BTreeMap::new(),
     }));
-    std::thread::sleep(Duration::from_millis(180));
+    let list = waiter.wait_until(Duration::from_secs(3), |u| {
+        u.iter().any(|x| x.instance_id == 1)
+            && u.iter().any(|x| x.instance_id == 2)
+            && u.iter().any(|x| x.instance_id == 3)
+    });
+    let snap1 = list.iter().find(|u| u.instance_id == 1).unwrap().dev_snapshot.as_ref().unwrap();
+    let snap2 = list.iter().find(|u| u.instance_id == 2).unwrap().dev_snapshot.as_ref().unwrap();
+    assert!(snap1.logs.iter().any(|l| l.message == "log_from_1"));
+    assert!(snap1.logs.iter().all(|l| l.message != "log_from_2"));
+    assert!(snap2.logs.iter().any(|l| l.message == "log_from_2"));
+    assert!(snap2.logs.iter().all(|l| l.message != "log_from_1"));
 
-    {
-        let list = updates.lock().unwrap();
-        let snap1 = list.iter().find(|u| u.instance_id == 1).unwrap().dev_snapshot.as_ref().unwrap();
-        let snap2 = list.iter().find(|u| u.instance_id == 2).unwrap().dev_snapshot.as_ref().unwrap();
-        assert!(snap1.logs.iter().any(|l| l.message == "log_from_1"));
-        assert!(snap1.logs.iter().all(|l| l.message != "log_from_2"));
-        assert!(snap2.logs.iter().any(|l| l.message == "log_from_2"));
-        assert!(snap2.logs.iter().all(|l| l.message != "log_from_1"));
-    }
-
-    updates.lock().unwrap().clear();
+    waiter.clear();
     handle.send(WidgetCommand::ReloadPaths(vec![path_a]));
-    std::thread::sleep(Duration::from_millis(220));
-    {
-        let list = updates.lock().unwrap();
-        assert!(list.iter().any(|u| u.instance_id == 1 && u.generation == 2));
-        assert!(list.iter().any(|u| u.instance_id == 2 && u.generation == 2));
-        assert!(
-            list.iter().all(|u| u.instance_id != 3),
-            "unrelated widget beta (instance 3) must not recompile on alpha.rn ReloadPaths"
-        );
-    }
+    let list = waiter.wait_until(Duration::from_secs(3), |u| {
+        u.iter().any(|x| x.instance_id == 1 && x.generation == 2)
+            && u.iter().any(|x| x.instance_id == 2 && x.generation == 2)
+    });
+    assert!(list.iter().any(|u| u.instance_id == 1 && u.generation == 2));
+    assert!(list.iter().any(|u| u.instance_id == 2 && u.generation == 2));
+    assert!(
+        list.iter().all(|u| u.instance_id != 3),
+        "unrelated widget beta (instance 3) must not recompile on alpha.rn ReloadPaths"
+    );
 
     handle.shutdown();
     let _ = fs::remove_dir_all(&tmp);

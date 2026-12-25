@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use rune::AppHandle;
 use shell_ui::{AppsLauncherState, DockState, MenuBarState, PopoverState, SpotlightState};
@@ -24,10 +24,11 @@ use super::types::{
     AppMgrAppearanceSyncFn, AppMgrOpenFn, AppMgrPrefsSyncFn, ArchiveAppearanceSyncFn,
     ArchiveCompressWizardFn, ArchiveExtractFn, ArchiveOpenFn, ArchivePrefsSyncFn,
     ArchiveQuickCompressFn, ArchiveTestFn, FilesAppearanceSyncFn, FilesPrefsSyncFn,
-    OpenFilesFn, OpenShellFolderFn, RevealFilesFn,
-    SecondaryDesktopWidgetsSurfaceEntry, SecondaryMenuBarHandleEntry, ShotTriggerAction,
+    OpenFilesFn, OpenShellFolderFn, RevealFilesFn, SecondaryMenuBarHandleEntry, ShotTriggerAction,
     SurfaceWakeFn,
 };
+#[cfg(feature = "feat-widgets")]
+use super::types::SecondaryDesktopWidgetsSurfaceEntry;
 use crate::os_services::{
     AppLaunchEntry, AudioOutputDevice, BluetoothDeviceEntry, BluetoothDevicesSnapshot,
     BluetoothStatusSnapshot, EthernetStatusSnapshot, HotspotStatusSnapshot, MediaPlaybackSnapshot,
@@ -161,8 +162,10 @@ pub struct WindowRegistry {
         RwLock<HashMap<isize, SecondaryMenuBarHandleEntry>>,
     pub(crate) desktop_widgets_surface_wake:
         OnceLock<shell_compositor::DesktopWidgetsSurfaceWakeHandle>,
+    #[cfg(feature = "feat-widgets")]
     pub(crate) desktop_widgets_handle:
-        OnceLock<AppHandle<shell_ui::widget_renderer::DesktopWidgetsState>>,
+        OnceLock<AppHandle<crate::features::widgets_bridge::DesktopWidgetsState>>,
+    #[cfg(feature = "feat-widgets")]
     pub(crate) secondary_desktop_widgets_surfaces:
         RwLock<HashMap<isize, SecondaryDesktopWidgetsSurfaceEntry>>,
     pub island_handle: OnceLock<AppHandle<shell_ui::island::NanoIslandState>>,
@@ -197,7 +200,9 @@ impl WindowRegistry {
             apps_launcher_handle: Mutex::new(None),
             secondary_menubar_handles: RwLock::new(HashMap::new()),
             desktop_widgets_surface_wake: OnceLock::new(),
+            #[cfg(feature = "feat-widgets")]
             desktop_widgets_handle: OnceLock::new(),
+            #[cfg(feature = "feat-widgets")]
             secondary_desktop_widgets_surfaces: RwLock::new(HashMap::new()),
             island_handle: OnceLock::new(),
             menubar_hwnd: AtomicIsize::new(0),
@@ -261,6 +266,5 @@ pub struct LegacyLateHooks {
     pub populate_empty_desktop: OnceLock<SurfaceWakeFn>,
     pub dock_screenshot_sync: OnceLock<Arc<dyn Fn(bool) + Send + Sync>>,
     pub taskbar_visibility_sync: OnceLock<Arc<dyn Fn(bool) + Send + Sync>>,
-    pub(crate) desktop_widgets_ctrl: Mutex<Option<Weak<dyn std::any::Any + Send + Sync>>>,
     pub island_controller: OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
 }

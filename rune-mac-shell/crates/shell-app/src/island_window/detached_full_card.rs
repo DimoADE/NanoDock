@@ -15,8 +15,9 @@ use shell_widget_ir::{WidgetSize, WidgetTree};
 use shell_win32::{DetachedIslandSlot, NanoIslandPreferences, get_cursor_pos_px};
 
 use crate::state::ShellRuntime;
-use crate::widgets::DesktopWidgetsController;
-use crate::widgets::island_bridge::island_widget_instance_id;
+#[cfg(feature = "feat-widgets")]
+use crate::features::widgets_bridge::DesktopWidgetsController;
+use crate::features::widgets_bridge::island_widget_instance_id;
 
 use super::controller::NanoIslandController;
 use super::data_bridge::{dispatch_island_widget_action, plugin_metadata};
@@ -99,6 +100,7 @@ pub(crate) fn is_network_detached_key(key: &str) -> bool {
 /// Resolves a detached plugin widget's full interactive [`WidgetTree`] and matching `instance_id`,
 /// preferring [`WidgetSize::IslandExpanded`] and falling back to [`WidgetSize::IslandDetached`]
 /// only when no expanded tree is available.
+#[cfg(feature = "feat-widgets")]
 pub(crate) fn resolve_detached_tree_from_ctrl(
     ctrl: &DesktopWidgetsController,
     widget_id: &str,
@@ -126,12 +128,25 @@ pub(crate) fn resolve_detached_tree_from_ctrl(
 
 /// Returns `Some((tree_opt, instance_id))` when `DesktopWidgetsController` was queried without
 /// contention, or `None` on lock contention so callers avoid clobbering an existing live tree.
+#[cfg(not(feature = "feat-widgets"))]
+pub(crate) fn try_resolve_detached_tree(
+    widget_id: &str,
+    _locale: UiLocale,
+    _runtime: &ShellRuntime,
+) -> Option<(Option<WidgetTree>, u64)> {
+    Some((
+        None,
+        island_widget_instance_id(widget_id, WidgetSize::IslandExpanded),
+    ))
+}
+
+#[cfg(feature = "feat-widgets")]
 pub(crate) fn try_resolve_detached_tree(
     widget_id: &str,
     locale: UiLocale,
-    runtime: &ShellRuntime,
+    _runtime: &ShellRuntime,
 ) -> Option<(Option<WidgetTree>, u64)> {
-    let Some(ctrl_arc) = crate::widgets::resolve_widgets_controller(runtime) else {
+    let Some(ctrl_arc) = crate::features::widgets_bridge::resolve_widgets_controller() else {
         return Some((
             None,
             island_widget_instance_id(widget_id, WidgetSize::IslandExpanded),

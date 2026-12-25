@@ -15,6 +15,7 @@ pub mod search;
 pub mod settings;
 pub mod shortcuts;
 pub mod shot;
+pub mod stage_manager;
 
 #[cfg(test)]
 mod island_tests;
@@ -73,3 +74,4 @@ pub use shortcuts::{
     parse_shortcut_chord, vk_canonical_name,
 };
 pub use shot::{DEFAULT_NANOSHOT_FILE_NAME_TEMPLATE, NanoShotPreferences};
+pub use stage_manager::{StageAnimMode, StageManagerConfig, StageSpringPreset};

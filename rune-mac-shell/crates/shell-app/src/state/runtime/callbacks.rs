@@ -345,7 +345,8 @@ impl ShellRuntime {
             .clone()
     }
 
-    /// Publishes an updated desktop widget summary from [`DesktopWidgetsController`].
+    /// Publishes an updated desktop widget summary from `feat-widgets`.
+    #[cfg_attr(not(feature = "feat-widgets"), allow(dead_code))]
     pub fn set_widget_summary(&self, summary: super::types::WidgetRuntimeSummary) {
         *self
             .widget_summary
@@ -353,29 +354,8 @@ impl ShellRuntime {
             .unwrap_or_else(|e| e.into_inner()) = summary;
     }
 
-    /// Registers a weak handle to the active desktop widget controller (`Arc<Mutex<DesktopWidgetsController>>`).
-    pub fn set_desktop_widgets_controller_any(
-        &self,
-        ctrl: std::sync::Weak<dyn std::any::Any + Send + Sync>,
-    ) {
-        *self
-            .hooks.desktop_widgets_ctrl
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(ctrl);
-    }
-
-    /// Upgrades the active desktop widget controller when mounted.
-    pub fn desktop_widgets_controller_any(
-        &self,
-    ) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
-        self.hooks.desktop_widgets_ctrl
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-    }
-
     /// Registers the lock-free `DesktopWidgetsSurfaceWakeHandle` for cursor click-through sync.
+    #[cfg_attr(not(feature = "feat-widgets"), allow(dead_code))]
     pub fn set_desktop_widgets_surface_wake(
         &self,
         wake: shell_compositor::DesktopWidgetsSurfaceWakeHandle,
@@ -391,26 +371,29 @@ impl ShellRuntime {
     }
 
     /// Registers the desktop widgets Rune `AppHandle` for lock-free hover clearing.
+    #[cfg(feature = "feat-widgets")]
     pub fn set_desktop_widgets_handle(
         &self,
-        handle: rune::AppHandle<shell_ui::widget_renderer::DesktopWidgetsState>,
+        handle: rune::AppHandle<crate::features::widgets_bridge::DesktopWidgetsState>,
     ) {
         let _ = self.windows.desktop_widgets_handle.set(handle);
     }
 
     /// Returns the desktop widgets Rune `AppHandle` when mounted.
+    #[cfg(feature = "feat-widgets")]
     pub fn desktop_widgets_handle(
         &self,
-    ) -> Option<&rune::AppHandle<shell_ui::widget_renderer::DesktopWidgetsState>> {
+    ) -> Option<&rune::AppHandle<crate::features::widgets_bridge::DesktopWidgetsState>> {
         std::sync::OnceLock::get(&self.windows.desktop_widgets_handle)
     }
 
     /// Registers a secondary display's `desktop_widgets` surface handle, wake handle, and `HWND`.
+    #[cfg(feature = "feat-widgets")]
     pub fn register_secondary_desktop_widgets_surface(
         &self,
         monitor_id: isize,
         wake: shell_compositor::DesktopWidgetsSurfaceWakeHandle,
-        handle: rune::AppHandle<shell_ui::widget_renderer::DesktopWidgetsState>,
+        handle: rune::AppHandle<crate::features::widgets_bridge::DesktopWidgetsState>,
         hwnd: isize,
     ) {
         if monitor_id == 0 {
@@ -425,6 +408,7 @@ impl ShellRuntime {
     }
 
     /// Unregisters a detached secondary display's `desktop_widgets` surface and `HWND`.
+    #[cfg(feature = "feat-widgets")]
     pub fn unregister_secondary_desktop_widgets_surface(&self, monitor_id: isize) {
         let removed = self
             .windows.secondary_desktop_widgets_surfaces
@@ -439,12 +423,13 @@ impl ShellRuntime {
 
     /// Snapshots all mounted `(surface_key, wake, app_handle)` desktop widget surfaces
     /// (`surface_key == 0` for primary, `hmonitor` for secondaries).
+    #[cfg(feature = "feat-widgets")]
     pub fn desktop_widgets_surfaces_snapshot(
         &self,
     ) -> Vec<(
         isize,
         shell_compositor::DesktopWidgetsSurfaceWakeHandle,
-        Option<rune::AppHandle<shell_ui::widget_renderer::DesktopWidgetsState>>,
+        Option<rune::AppHandle<crate::features::widgets_bridge::DesktopWidgetsState>>,
     )> {
         let mut out = Vec::with_capacity(4);
         if let Some(wake) = self.desktop_widgets_surface_wake() {

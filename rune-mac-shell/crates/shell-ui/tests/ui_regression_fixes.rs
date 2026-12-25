@@ -606,12 +606,10 @@ fn apple_menu_cascading_submenu_snapshots_and_perimeter_invariants() {
 
 #[test]
 fn widget_charts_guard_nan_and_infinity_without_panicking() {
-    use shell_ui::widget_renderer::{
-        DesktopWidgetCardView, DesktopWidgetItemView, DesktopWidgetsState, desktop_widgets_view,
-    };
+    use shell_ui::widget_renderer::{render_widget_tree, resolve_widget_palette};
     use shell_widget_ir::{
-        CrossAlign, KeyedWidgetNode, SemanticRole, WidgetBackground, WidgetHealthState, WidgetNode,
-        WidgetSize, WidgetTree,
+        CrossAlign, KeyedWidgetNode, SemanticRole, WidgetBackground, WidgetNode,
+        WidgetRenderMode, WidgetSize, WidgetTree,
     };
 
     let tree = WidgetTree {
@@ -678,31 +676,27 @@ fn widget_charts_guard_nan_and_infinity_without_panicking() {
         skeleton_loading: false,
     };
 
-    let mut st = DesktopWidgetsState::new([0.0, 0.0, 800.0, 600.0], true, false);
-    st.cards.push(DesktopWidgetCardView {
-        card_id: 1,
-        x_dip: 24.0,
-        y_dip: 24.0,
-        size: WidgetSize::Large,
-        mode_override: None,
-        smart_rotate_enabled: false,
-        active_index: 0,
-        entries: vec![DesktopWidgetItemView {
-            instance_id: 1,
-            widget_id: "nan_guard_probe".to_string(),
-            display_name: "NaN Probe".to_string(),
-            enabled: true,
-            tree: Some(tree),
-            health: WidgetHealthState::Ok { render_us: 100 },
-            ui_issues: Vec::new(),
-        }],
-    });
-    let mut rt = Runtime::new(
-        st,
-        |s: &DesktopWidgetsState, cx: &mut Cx<DesktopWidgetsState>| desktop_widgets_view(s, cx),
-        (800.0, 600.0),
-        Env::new(true, 1.0),
+    let palette = resolve_widget_palette(
+        &tree.background,
+        WidgetRenderMode::FullColor,
+        true,
+        false,
+        false,
+        false,
     );
+    fn render_probe(t: &WidgetTree, _cx: &mut Cx<WidgetTree>) -> rune::El {
+        let palette = resolve_widget_palette(
+            &t.background,
+            WidgetRenderMode::FullColor,
+            true,
+            false,
+            false,
+            false,
+        );
+        render_widget_tree(1, t, &palette, true, None)
+    }
+    let _ = palette;
+    let mut rt = Runtime::new(tree, render_probe, (800.0, 600.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
 }
@@ -774,15 +768,8 @@ fn three_state_full_shell_and_widgets_polish_snapshots_and_concentric_invariants
     use shell_ui::colors::srgb_rgba;
     use shell_ui::popover::AudioOutputDeviceItem;
     use shell_ui::tokens::CONCENTRIC_CORNER_SPECS;
-    use shell_ui::widget_renderer::{
-        DesktopWidgetCardView, DesktopWidgetItemView, DesktopWidgetsState, desktop_widgets_view,
-    };
     use shell_ui::{
         DownloadsStackViewState, MenuBarBackdropMode, MenuBarNetworkIconState, TrayIconViewItem,
-    };
-    use shell_widget_ir::{
-        CrossAlign, FontRole, KeyedWidgetNode, SemanticRole, SfSymbol, WidgetBackground,
-        WidgetHealthState, WidgetNode, WidgetSize, WidgetTree,
     };
 
     for spec in CONCENTRIC_CORNER_SPECS {
@@ -828,249 +815,6 @@ fn three_state_full_shell_and_widgets_polish_snapshots_and_concentric_invariants
                 dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
             }
         }
-    };
-
-    let build_widgets = |dark: bool, rt_mode: bool, offset_x: f32| -> DesktopWidgetsState {
-        let pomo_tree = WidgetTree {
-            manifest_id: "pomodoro".into(),
-            size: WidgetSize::Small,
-            background: WidgetBackground::SystemGlass,
-            root: KeyedWidgetNode::new(
-                "col",
-                WidgetNode::Column {
-                    gap_dip: 8.0,
-                    padding_dip: 14.0,
-                    align: CrossAlign::Center,
-                    children: vec![
-                        KeyedWidgetNode::new(
-                            "hdr",
-                            WidgetNode::Text {
-                                value: "专注计时".into(),
-                                font: FontRole::Caption,
-                                size_dip: 11.5,
-                                bold: true,
-                                tabular_nums: false,
-                                max_lines: 1,
-                                role: SemanticRole::Secondary,
-                            },
-                        ),
-                        KeyedWidgetNode::new(
-                            "ring",
-                            WidgetNode::ProgressRing {
-                                value_01: 0.72,
-                                diameter_dip: 92.0,
-                                stroke_dip: 8.5,
-                                role: SemanticRole::Accent,
-                                center_label: Some("25:00".into()),
-                                center_icon: None,
-                            },
-                        ),
-                    ],
-                },
-            ),
-            next_refresh_secs: 60,
-            smart_relevance_score: 0.8,
-            skeleton_loading: false,
-        };
-
-        let clock_tree = WidgetTree {
-            manifest_id: "world_clock".into(),
-            size: WidgetSize::Small,
-            background: WidgetBackground::SystemGlass,
-            root: KeyedWidgetNode::new(
-                "col",
-                WidgetNode::Column {
-                    gap_dip: 4.0,
-                    padding_dip: 12.0,
-                    align: CrossAlign::Center,
-                    children: vec![KeyedWidgetNode::new(
-                        "dial",
-                        WidgetNode::AnalogClock {
-                            hour: 10,
-                            minute: 10,
-                            second: 32,
-                            diameter_dip: 128.0,
-                            show_seconds: true,
-                            dial_style: String::new(),
-                            sweep_seconds: false,
-                            live: false,
-                        },
-                    )],
-                },
-            ),
-            next_refresh_secs: 60,
-            smart_relevance_score: 0.7,
-            skeleton_loading: false,
-        };
-
-        let status_tree = WidgetTree {
-            manifest_id: "status_mix".into(),
-            size: WidgetSize::Medium,
-            background: WidgetBackground::SystemGlass,
-            root: KeyedWidgetNode::new(
-                "row",
-                WidgetNode::Row {
-                    gap_dip: 16.0,
-                    padding_dip: 16.0,
-                    align: CrossAlign::Center,
-                    children: vec![
-                        KeyedWidgetNode::new(
-                            "bat",
-                            WidgetNode::ProgressRing {
-                                value_01: 0.86,
-                                diameter_dip: 64.0,
-                                stroke_dip: 6.5,
-                                role: SemanticRole::Positive,
-                                center_label: None,
-                                center_icon: Some(SfSymbol::Battery100),
-                            },
-                        ),
-                        KeyedWidgetNode::new(
-                            "tasks",
-                            WidgetNode::Column {
-                                gap_dip: 8.0,
-                                padding_dip: 0.0,
-                                align: CrossAlign::Start,
-                                children: vec![
-                                    KeyedWidgetNode::new(
-                                        "t0",
-                                        WidgetNode::Text {
-                                            value: "今日待办 · 86% 电量".into(),
-                                            font: FontRole::Headline,
-                                            size_dip: 13.0,
-                                            bold: true,
-                                            tabular_nums: true,
-                                            max_lines: 1,
-                                            role: SemanticRole::Primary,
-                                        },
-                                    ),
-                                    KeyedWidgetNode::new(
-                                        "r1",
-                                        WidgetNode::Row {
-                                            gap_dip: 6.0,
-                                            padding_dip: 0.0,
-                                            align: CrossAlign::Center,
-                                            children: vec![
-                                                KeyedWidgetNode::new(
-                                                    "ic1",
-                                                    WidgetNode::Icon {
-                                                        symbol: SfSymbol::CheckCircle,
-                                                        size_dip: 16.0,
-                                                        role: SemanticRole::Positive,
-                                                    },
-                                                ),
-                                                KeyedWidgetNode::new(
-                                                    "tx1",
-                                                    WidgetNode::Text {
-                                                        value: "完成三态视觉快照核验".into(),
-                                                        font: FontRole::Body,
-                                                        size_dip: 12.5,
-                                                        bold: false,
-                                                        tabular_nums: false,
-                                                        max_lines: 1,
-                                                        role: SemanticRole::Primary,
-                                                    },
-                                                ),
-                                            ],
-                                        },
-                                    ),
-                                    KeyedWidgetNode::new(
-                                        "r2",
-                                        WidgetNode::Row {
-                                            gap_dip: 6.0,
-                                            padding_dip: 0.0,
-                                            align: CrossAlign::Center,
-                                            children: vec![
-                                                KeyedWidgetNode::new(
-                                                    "ic2",
-                                                    WidgetNode::Icon {
-                                                        symbol: SfSymbol::Circle,
-                                                        size_dip: 16.0,
-                                                        role: SemanticRole::Secondary,
-                                                    },
-                                                ),
-                                                KeyedWidgetNode::new(
-                                                    "tx2",
-                                                    WidgetNode::Text {
-                                                        value: "验证 04:25 比例等宽数字".into(),
-                                                        font: FontRole::MonoTabular,
-                                                        size_dip: 12.0,
-                                                        bold: false,
-                                                        tabular_nums: true,
-                                                        max_lines: 1,
-                                                        role: SemanticRole::Secondary,
-                                                    },
-                                                ),
-                                            ],
-                                        },
-                                    ),
-                                ],
-                            },
-                        ),
-                    ],
-                },
-            ),
-            next_refresh_secs: 60,
-            smart_relevance_score: 0.9,
-            skeleton_loading: false,
-        };
-
-        let mut ws = DesktopWidgetsState::new([0.0, 0.0, 1280.0, 760.0], dark, rt_mode);
-        ws.cards.push(DesktopWidgetCardView {
-            card_id: 101,
-            x_dip: offset_x,
-            y_dip: 52.0,
-            size: WidgetSize::Small,
-            mode_override: None,
-            smart_rotate_enabled: false,
-            active_index: 0,
-            entries: vec![DesktopWidgetItemView {
-                instance_id: 101,
-                widget_id: "pomodoro".into(),
-                display_name: "专注".into(),
-                enabled: true,
-                tree: Some(pomo_tree),
-                health: WidgetHealthState::Ok { render_us: 80 },
-                ui_issues: Vec::new(),
-            }],
-        });
-        ws.cards.push(DesktopWidgetCardView {
-            card_id: 102,
-            x_dip: offset_x + 172.0,
-            y_dip: 52.0,
-            size: WidgetSize::Small,
-            mode_override: None,
-            smart_rotate_enabled: false,
-            active_index: 0,
-            entries: vec![DesktopWidgetItemView {
-                instance_id: 102,
-                widget_id: "world_clock".into(),
-                display_name: "时钟".into(),
-                enabled: true,
-                tree: Some(clock_tree),
-                health: WidgetHealthState::Ok { render_us: 90 },
-                ui_issues: Vec::new(),
-            }],
-        });
-        ws.cards.push(DesktopWidgetCardView {
-            card_id: 103,
-            x_dip: offset_x,
-            y_dip: 224.0,
-            size: WidgetSize::Medium,
-            mode_override: None,
-            smart_rotate_enabled: false,
-            active_index: 0,
-            entries: vec![DesktopWidgetItemView {
-                instance_id: 103,
-                widget_id: "status_mix".into(),
-                display_name: "今日概览".into(),
-                enabled: true,
-                tree: Some(status_tree),
-                health: WidgetHealthState::Ok { render_us: 85 },
-                ui_issues: Vec::new(),
-            }],
-        });
-        ws
     };
 
     struct BgRect {
@@ -1159,26 +903,6 @@ fn three_state_full_shell_and_widgets_polish_snapshots_and_concentric_invariants
                 }
             }
         };
-
-        // Render DesktopWidgets transparently and composite onto wallpaper (`x = 536..864`, clear of left submenu & right CC).
-        let mut ws_rt = Runtime::new(
-            build_widgets(dark, rt_mode, 536.0),
-            desktop_widgets_view,
-            (full_w, full_h),
-            Env::new(dark, scale),
-        );
-        ws_rt.set_transparent(true);
-        ws_rt.frame(0.0);
-        let ws_tgt = Offscreen::new(&gpu.device, canvas_pw, canvas_ph);
-        macos_optical::render_runtime_to_offscreen(
-            &mut renderer,
-            &gpu.device,
-            &gpu.queue,
-            &ws_tgt,
-            &mut ws_rt,
-        );
-        let ws_px = ws_tgt.read(&gpu.device);
-        alpha_over(&mut canvas_px, canvas_pw, canvas_ph, &ws_px, canvas_pw, canvas_ph, 0, 0);
 
         // 2. MenuBar (`1280 x 28` at top).
         let mut tray_color = TrayIconViewItem::with_straight_rgba(

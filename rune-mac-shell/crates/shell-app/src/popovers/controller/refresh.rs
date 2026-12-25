@@ -183,12 +183,22 @@ impl PopoverController {
         });
     }
 
+    #[cfg(not(feature = "feat-widgets"))]
+    fn build_widget_popover_content_for_locale(
+        _source: &ActivePopoverSource,
+        _locale: UiLocale,
+        _runtime: &Arc<ShellRuntime>,
+    ) -> Option<PopoverContent> {
+        None
+    }
+
+    #[cfg(feature = "feat-widgets")]
     fn build_widget_popover_content_for_locale(
         source: &ActivePopoverSource,
         locale: UiLocale,
-        runtime: &Arc<ShellRuntime>,
+        _runtime: &Arc<ShellRuntime>,
     ) -> Option<PopoverContent> {
-        let ctrl_arc = crate::widgets::resolve_widgets_controller(runtime)?;
+        let ctrl_arc = crate::features::widgets_bridge::resolve_widgets_controller()?;
         let ctrl = ctrl_arc.lock().ok()?;
         match source {
             ActivePopoverSource::WidgetGallery => {
@@ -199,7 +209,13 @@ impl PopoverController {
                 .map(PopoverContent::StackEditor),
             ActivePopoverSource::WidgetInspector(inst_id) => ctrl
                 .dev_snapshot_for(*inst_id)
-                .map(|snap| crate::widgets::build_widget_inspector_content(snap, ctrl.wireframe_on, locale)),
+                .map(|snap| {
+                    crate::features::widgets_bridge::build_widget_inspector_content(
+                        snap,
+                        ctrl.is_wireframe_on(),
+                        locale,
+                    )
+                }),
             ActivePopoverSource::WidgetCardMenu(card_id) => {
                 ctrl.build_context_menu_for_card(*card_id, locale)
             }

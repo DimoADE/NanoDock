@@ -10,8 +10,7 @@ use shell_compositor::{
 };
 
 use crate::app::safety::LiveServices;
-use crate::os_services::stage_manager::icon_extractor::DockIconLookupFn;
-use crate::os_services::stage_manager::service::{DismissPopoversFn, StageManagerService};
+use crate::features::stage_manager_bridge;
 use crate::popovers::{PopoverController, build_control_center_state};
 use crate::state::ShellRuntime;
 
@@ -27,7 +26,7 @@ pub(super) fn start_stage_manager_and_hotkey(
     crate::features::sysmon_bridge::start_live_takeover_and_auto_open(rt_boot);
     let pop_for_sm = Arc::downgrade(pop_boot);
     let rt_for_pop_dismiss = Arc::downgrade(rt_boot);
-    let dismiss_popovers: DismissPopoversFn = Arc::new(move || {
+    let dismiss_popovers: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let Some(rt_up) = rt_for_pop_dismiss.upgrade() else {
             return;
         };
@@ -46,25 +45,10 @@ pub(super) fn start_stage_manager_and_hotkey(
             }
         });
     });
-    rt_boot.set_dismiss_popovers_callback(Arc::clone(&dismiss_popovers));
+    rt_boot.set_dismiss_popovers_callback(dismiss_popovers);
 
-    let rt_for_icons = Arc::downgrade(rt_boot);
-    let dock_icon_lookup: DockIconLookupFn = Arc::new(move |_hwnd, app_key| {
-        let rt_up = rt_for_icons.upgrade()?;
-        let img = rt_up.icon_store.dock_fallback_rgba(app_key)?;
-        Some((img.width, img.height, img.rgba))
-    });
-
-    match StageManagerService::start(
-        rt_boot.own_hwnds_vec(),
-        Some(dock_icon_lookup),
-        Some(dismiss_popovers),
-    ) {
-        Ok(svc_inst) => {
-            let sm_handle = svc_inst.handle();
-            rt_boot.set_stage_manager_handle(Some(sm_handle.clone()));
-            rt_boot.sync_stage_manager_anchors();
-            sm_handle.set_reduce_motion_override(rt_boot.effective_reduce_motion());
+    match stage_manager_bridge::start_stage_manager_service(rt_boot, pop_boot) {
+        Ok((svc_inst, sm_handle)) => {
             if let Ok(mut svc) = services_arc.lock() {
                 svc._stage_manager_service = Some(svc_inst);
             }

@@ -1,0 +1,266 @@
+//! Hierarchical semantic UI action enums emitted by NanoFiles views.
+//!
+//! Splits the legacy 96-variant flat `FilesAction` enum into 8 cohesive domain sub-enums
+//! so action routing, pattern matching, and unit testing stay structured and maintainable.
+
+use super::model::{
+    FilesContextCommand, FilesContextMenuState, FilesFilter, FilesSortDir, FilesSortField,
+    FilesViewMode,
+};
+
+/// Top-level semantic UI action emitted by NanoFiles views for host controller consumption.
+///
+/// Strictly bounded to 8 domain variants (`Nav`, `Selection`, `FileOp`, `Shelf`, `View`, `Tab`,
+/// `Dialog`, `Window`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum FilesAction {
+    /// Directory navigation, tree expansion, search/filter, archive browsing, and sidebar locations.
+    Nav(FilesNavAction),
+    /// Entry selection, marquee selection, and inline filename editing.
+    Selection(FilesSelectionAction),
+    /// Filesystem mutations, clipboard/drag-drop transfers, context menus, and shell commands.
+    FileOp(FilesFileOpAction),
+    /// Sidebar Drop Shelf staging and batch operations.
+    Shelf(FilesShelfAction),
+    /// Presentation modes, sort order, visibility toggles, Quick Look, menus, and viewport state.
+    View(FilesViewAction),
+    /// Multi-tab creation, switching, closing, and drag reordering.
+    Tab(FilesTabAction),
+    /// Modal dialog confirmation, cancellation, and file conflict resolution.
+    Dialog(FilesDialogAction),
+    /// Window lifecycle, spawning, caption controls, and Settings deep-link.
+    Window(FilesWindowAction),
+}
+
+/// Navigation, search, filter, archive-view, and sidebar destination/group actions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FilesNavAction {
+    Navigate(usize, String),
+    GoBack(usize),
+    GoForward(usize),
+    GoUp(usize),
+    OpenEntry(usize, String),
+    ToggleExpand(usize, String),
+    TriggerSearch(String),
+    ClearSearch,
+    SetFilter(FilesFilter),
+    ArchiveOpenCurrent(usize),
+    ArchiveExtractCurrent(usize),
+    AddSidebarGroup(String),
+    CreatePinnedGroup { name: String, paths: Vec<String> },
+    AddCurrentFolderToGroup(String),
+    RemoveSidebarGroup(String),
+    RemoveGroupPath { group: String, path: String },
+    PinFolders { group: String, paths: Vec<String> },
+    EjectDisk(String),
+}
+
+/// Selection and inline-rename actions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FilesSelectionAction {
+    SelectEntry {
+        pane: usize,
+        index: usize,
+        ctrl: bool,
+        shift: bool,
+    },
+    SetSelectionPaths {
+        pane: usize,
+        paths: Vec<String>,
+    },
+    SelectAll(usize),
+    InvertSelection(usize),
+    StartInlineRename(usize, String),
+    CommitInlineRename(usize, String, String),
+    CancelInlineRename,
+}
+
+/// File CRUD, clipboard, transfer, drag-and-drop, and shell context menu actions.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FilesFileOpAction {
+    CopySelected(usize),
+    CutSelected(usize),
+    ClearCut,
+    Paste(usize),
+    DeleteSelected {
+        pane: usize,
+        permanent: bool,
+    },
+    Undo,
+    Redo,
+    OpenBatchRename(usize),
+    SubmitBatchRename {
+        paths: Vec<String>,
+        prefix: String,
+        suffix: String,
+        find: String,
+        replace: String,
+        start_index: u32,
+    },
+    OpenNewFolder(usize),
+    SubmitNewFolder(usize, String),
+    CreateNewFile {
+        pane: usize,
+        label: String,
+        extension: String,
+    },
+    MoveSelectedToDir(usize),
+    OpenTerminal(usize),
+    ContextCommand {
+        pane: usize,
+        paths: Vec<String>,
+        command: FilesContextCommand,
+    },
+    OpenContextMenu(FilesContextMenuState),
+    CloseContextMenu,
+    InvokeContextAction(String),
+    InvokeShellMenuCmd(u32),
+    ShowNativeContextMenu {
+        path: String,
+        x_dip: f32,
+        y_dip: f32,
+    },
+    ShowProperties(Vec<String>),
+    OpenWith(String),
+    OpenWithApp {
+        path: String,
+        app_id: String,
+    },
+    CancelTransfer(u64),
+    DismissTransfer(u64),
+    DropFilesIntoPath {
+        target_path: String,
+        paths: Vec<String>,
+        is_move: bool,
+    },
+    OutboundDragEnded {
+        paths: Vec<String>,
+        from_shelf: bool,
+        moved: bool,
+    },
+}
+
+/// Sidebar Drop Shelf staging and batch execution actions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FilesShelfAction {
+    AddSelected(usize),
+    DropPaths(Vec<String>),
+    ReadClipboard,
+    Remove(String),
+    Clear,
+    CopyToActive,
+    MoveToActive,
+    ZipToActive,
+}
+
+/// View mode, sorting, Quick Look, UI toggles, toolbar menus, and viewport geometry actions.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FilesViewAction {
+    SetViewMode(FilesViewMode),
+    SetSort(FilesSortField, FilesSortDir),
+    ToggleFoldersFirst,
+    ToggleQuickLook(usize),
+    CloseQuickLook,
+    ToggleShowDropShelf,
+    ToggleShowBookmarks,
+    ToggleQuickAccess,
+    ToggleCloud,
+    ToggleHiddenFiles,
+    ToggleExtensions,
+    ToggleCheckboxes,
+    ToggleCompactRows,
+    ToggleShowLocations,
+    ToggleConfirmEjectDisk,
+    SetSidebarOnRight(bool),
+    ToggleSidebarCollapsed,
+    ToggleSidebarMoreMenu,
+    ToggleToolbarMoreMenu,
+    ToggleSortMenu,
+    ToggleInspectorPreview,
+    UpdateScrollOffset(usize, f32),
+    UpdateViewportHeight(f32),
+}
+
+/// Multi-tab bar actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilesTabAction {
+    New(usize),
+    Close(usize, usize),
+    Switch(usize, usize),
+    Reorder { id: u64, target: u64 },
+}
+
+/// Modal dialog confirmation, cancellation, and conflict-resolution actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilesDialogAction {
+    Confirm,
+    ConfirmDelete { dont_ask_again: bool },
+    Cancel,
+    ResolveConflict(u32),
+}
+
+/// Window lifecycle, caption control, and Settings navigation actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilesWindowAction {
+    NewWindow,
+    OpenSettings,
+    Close,
+    Minimize,
+    Zoom,
+}
+
+impl From<FilesNavAction> for FilesAction {
+    #[inline]
+    fn from(action: FilesNavAction) -> Self {
+        Self::Nav(action)
+    }
+}
+
+impl From<FilesSelectionAction> for FilesAction {
+    #[inline]
+    fn from(action: FilesSelectionAction) -> Self {
+        Self::Selection(action)
+    }
+}
+
+impl From<FilesFileOpAction> for FilesAction {
+    #[inline]
+    fn from(action: FilesFileOpAction) -> Self {
+        Self::FileOp(action)
+    }
+}
+
+impl From<FilesShelfAction> for FilesAction {
+    #[inline]
+    fn from(action: FilesShelfAction) -> Self {
+        Self::Shelf(action)
+    }
+}
+
+impl From<FilesViewAction> for FilesAction {
+    #[inline]
+    fn from(action: FilesViewAction) -> Self {
+        Self::View(action)
+    }
+}
+
+impl From<FilesTabAction> for FilesAction {
+    #[inline]
+    fn from(action: FilesTabAction) -> Self {
+        Self::Tab(action)
+    }
+}
+
+impl From<FilesDialogAction> for FilesAction {
+    #[inline]
+    fn from(action: FilesDialogAction) -> Self {
+        Self::Dialog(action)
+    }
+}
+
+impl From<FilesWindowAction> for FilesAction {
+    #[inline]
+    fn from(action: FilesWindowAction) -> Self {
+        Self::Window(action)
+    }
+}

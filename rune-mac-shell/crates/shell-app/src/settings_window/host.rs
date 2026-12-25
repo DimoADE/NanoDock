@@ -38,24 +38,26 @@ fn handle_change(
                 .map_err(|e| e.to_string())?;
         }
         Change::ConfigureAccessory(id) => {
-            if let Some(widgets) = crate::widgets::resolve_widgets_controller(rt)
-                && let Ok(widgets) = widgets.lock()
-            {
-                widgets.open_accessory_settings(&id, rt, pop);
+            #[cfg(feature = "feat-widgets")]
+            if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+                host.lock()
+                    .open_accessory_settings_on_monitor(&id, None, host.bridge().as_ref());
             }
+            #[cfg(not(feature = "feat-widgets"))]
+            let _ = id;
         }
         Change::Set(Label::WidgetMono, value) => {
-            if let Some(widgets) = crate::widgets::resolve_widgets_controller(rt)
-                && let Ok(mut widgets) = widgets.lock()
-            {
-                widgets.set_aod_mode(value != 0, rt);
+            #[cfg(feature = "feat-widgets")]
+            if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+                host.set_aod_mode(value != 0);
             }
+            #[cfg(not(feature = "feat-widgets"))]
+            let _ = value;
         }
         Change::Command(Label::EditAccessories) => {
-            if let Some(widgets) = crate::widgets::resolve_widgets_controller(rt)
-                && let Ok(ctrl) = widgets.lock()
-            {
-                ctrl.open_gallery(rt, true);
+            #[cfg(feature = "feat-widgets")]
+            if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+                host.open_gallery(true);
             }
         }
         Change::Command(Label::WidgetGallery) | Change::Set(Label::Widgets, _) => {
@@ -64,11 +66,12 @@ fn handle_change(
             } else {
                 "widgets:toggle_desktop"
             };
-            if let Some(widgets) = crate::widgets::resolve_widgets_controller(rt)
-                && let Ok(mut widgets) = widgets.lock()
-            {
-                widgets.handle_widgets_menu_action(action, rt, pop);
+            #[cfg(feature = "feat-widgets")]
+            if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+                host.handle_widgets_menu_action_on_monitor(action, None);
             }
+            #[cfg(not(feature = "feat-widgets"))]
+            let _ = action;
         }
         Change::Command(
             label @ (Label::Repo | Label::License | Label::Changelog | Label::Contact),
@@ -131,10 +134,9 @@ fn handle_change(
             rt.recall_all_detached_islands();
         }
         Change::Command(Label::IslandOpenWorkshop) => {
-            if let Some(widgets) = crate::widgets::resolve_widgets_controller(rt)
-                && let Ok(ctrl) = widgets.lock()
-            {
-                ctrl.open_gallery_island(rt);
+            #[cfg(feature = "feat-widgets")]
+            if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+                host.open_gallery_island();
             }
         }
         other => return rt.change_preference(other),
@@ -177,11 +179,10 @@ fn preview_slider(rt: &ShellRuntime, label: Label, value: Option<u32>) {
                 g.blur_percent = blur;
             });
         }
-        if let Some(widgets) = crate::widgets::resolve_widgets_controller(rt)
-            && let Ok(mut widgets) = widgets.lock()
-        {
-            let next_style = widgets.surface_style.with_blur_percent(blur);
-            widgets.set_surface_style(next_style);
+        #[cfg(feature = "feat-widgets")]
+        if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+            let next_style = host.lock().surface_style().with_blur_percent(blur);
+            host.set_surface_style(next_style);
         }
         rt.sync_shot_appearance();
         let mb_blur = blur.min(100);
@@ -863,18 +864,10 @@ fn wire_tray_launchers(
 }
 
 fn reset_widget_layout(rt: &ShellRuntime) -> Result<(), String> {
-    use crate::widgets::layout_store::{
-        default_first_boot_layout, reconcile_layout_cards_for_work_area, save_layout_atomic,
-    };
-    if let Some(controller) = crate::widgets::resolve_widgets_controller(rt) {
-        let mut widgets = controller.lock().unwrap_or_else(|e| e.into_inner());
-        let mut layout = default_first_boot_layout();
-        reconcile_layout_cards_for_work_area(&mut layout, None, widgets.work_area_dip, false);
-        save_layout_atomic(&widgets.layout_path, &layout).map_err(|e| e.to_string())?;
-        widgets.layout = layout;
-        widgets.rebuild_views_from_layout();
-        widgets.sync_runtime_summary(rt);
-        widgets.sync_ui_and_surface();
+    #[cfg(feature = "feat-widgets")]
+    if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+        host.lock()
+            .reset_layout_to_default(host.bridge().as_ref())?;
     }
     rt.refresh_settings_window();
     Ok(())

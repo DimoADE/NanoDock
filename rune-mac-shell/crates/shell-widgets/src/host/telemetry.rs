@@ -1,8 +1,8 @@
 use rune_script::runtime::{Object, VmError, VmResult};
-use rune_script::{ContextError, Module, ToValue};
+use rune_script::{ContextError, Module};
 use serde::{Deserialize, Serialize};
 
-use crate::host::context::{HostExecSlot, current_exec_ctx};
+use crate::host::context::{HostExecSlot, current_exec_ctx, obj_insert, vec_push};
 
 /// Connected peripheral battery item surfaced through `::host::sys::batteries()`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -168,18 +168,18 @@ fn install_time_mod(
         }
         let t = &host.telemetry;
         let mut obj = Object::new();
-        let _ = obj.insert("year".try_into().unwrap(), (t.year as i64).to_value().unwrap());
-        let _ = obj.insert("month".try_into().unwrap(), (t.month as i64).to_value().unwrap());
-        let _ = obj.insert("day".try_into().unwrap(), (t.day as i64).to_value().unwrap());
-        let _ = obj.insert("weekday".try_into().unwrap(), (t.weekday_sun0 as i64).to_value().unwrap());
-        let _ = obj.insert("hour".try_into().unwrap(), (t.hour as i64).to_value().unwrap());
-        let _ = obj.insert("minute".try_into().unwrap(), (t.minute as i64).to_value().unwrap());
-        let _ = obj.insert("second".try_into().unwrap(), (t.second as i64).to_value().unwrap());
-        let _ = obj.insert("date_label".try_into().unwrap(), t.date_label.as_str().to_value().unwrap());
-        let _ = obj.insert("weekday_label".try_into().unwrap(), t.weekday_label.as_str().to_value().unwrap());
-        let _ = obj.insert("time_label".try_into().unwrap(), t.time_label.as_str().to_value().unwrap());
-        let _ = obj.insert("unix_secs".try_into().unwrap(), t.unix_secs.to_value().unwrap());
-        let _ = obj.insert("locale".try_into().unwrap(), t.locale.as_str().to_value().unwrap());
+        obj_insert(&mut obj, "year", t.year as i64);
+        obj_insert(&mut obj, "month", t.month as i64);
+        obj_insert(&mut obj, "day", t.day as i64);
+        obj_insert(&mut obj, "weekday", t.weekday_sun0 as i64);
+        obj_insert(&mut obj, "hour", t.hour as i64);
+        obj_insert(&mut obj, "minute", t.minute as i64);
+        obj_insert(&mut obj, "second", t.second as i64);
+        obj_insert(&mut obj, "date_label", t.date_label.as_str());
+        obj_insert(&mut obj, "weekday_label", t.weekday_label.as_str());
+        obj_insert(&mut obj, "time_label", t.time_label.as_str());
+        obj_insert(&mut obj, "unix_secs", t.unix_secs);
+        obj_insert(&mut obj, "locale", t.locale.as_str());
         VmResult::Ok(obj)
     })
     .build()?;
@@ -207,26 +207,26 @@ fn install_sys_mod(
         let mut hist_vec = rune_script::runtime::Vec::new();
         if t.cpu_history.is_empty() {
             for _ in 0..8 {
-                let _ = hist_vec.push((t.cpu_percent as i64).to_value().unwrap());
+                vec_push(&mut hist_vec, t.cpu_percent as i64);
             }
         } else {
             for &sample in &t.cpu_history {
-                let _ = hist_vec.push((sample as i64).to_value().unwrap());
+                vec_push(&mut hist_vec, sample as i64);
             }
         }
         let disk_used = ((t.disk_c_used_gb as f64) * 10.0).round() / 10.0;
         let disk_total = ((t.disk_c_total_gb as f64) * 10.0).round() / 10.0;
-        let _ = obj.insert("cpu".try_into().unwrap(), (t.cpu_percent as i64).to_value().unwrap());
-        let _ = obj.insert("ram".try_into().unwrap(), (t.ram_percent as i64).to_value().unwrap());
-        let _ = obj.insert("ram_used_gb".try_into().unwrap(), used_gb.to_value().unwrap());
-        let _ = obj.insert("ram_total_gb".try_into().unwrap(), total_gb.to_value().unwrap());
-        let _ = obj.insert("disk_c".try_into().unwrap(), (t.disk_c_percent as i64).to_value().unwrap());
-        let _ = obj.insert("disk_c_used_gb".try_into().unwrap(), disk_used.to_value().unwrap());
-        let _ = obj.insert("disk_c_total_gb".try_into().unwrap(), disk_total.to_value().unwrap());
-        let _ = obj.insert("cpu_history".try_into().unwrap(), hist_vec.to_value().unwrap());
-        let _ = obj.insert("net_down_kbps".try_into().unwrap(), (t.net_down_kbps as i64).to_value().unwrap());
-        let _ = obj.insert("net_up_kbps".try_into().unwrap(), (t.net_up_kbps as i64).to_value().unwrap());
-        let _ = obj.insert("location".try_into().unwrap(), t.location_name.as_str().to_value().unwrap());
+        obj_insert(&mut obj, "cpu", t.cpu_percent as i64);
+        obj_insert(&mut obj, "ram", t.ram_percent as i64);
+        obj_insert(&mut obj, "ram_used_gb", used_gb);
+        obj_insert(&mut obj, "ram_total_gb", total_gb);
+        obj_insert(&mut obj, "disk_c", t.disk_c_percent as i64);
+        obj_insert(&mut obj, "disk_c_used_gb", disk_used);
+        obj_insert(&mut obj, "disk_c_total_gb", disk_total);
+        obj_insert(&mut obj, "cpu_history", hist_vec);
+        obj_insert(&mut obj, "net_down_kbps", t.net_down_kbps as i64);
+        obj_insert(&mut obj, "net_up_kbps", t.net_up_kbps as i64);
+        obj_insert(&mut obj, "location", t.location_name.as_str());
         VmResult::Ok(obj)
     })
     .build()?;
@@ -241,11 +241,11 @@ fn install_sys_mod(
         let mut out = rune_script::runtime::Vec::new();
         for b in &host.telemetry.batteries {
             let mut obj = Object::new();
-            let _ = obj.insert("name".try_into().unwrap(), b.name.as_str().to_value().unwrap());
-            let _ = obj.insert("kind".try_into().unwrap(), b.kind.as_str().to_value().unwrap());
-            let _ = obj.insert("percent".try_into().unwrap(), (b.percent as i64).to_value().unwrap());
-            let _ = obj.insert("charging".try_into().unwrap(), b.charging.to_value().unwrap());
-            let _ = out.push(obj.to_value().unwrap());
+            obj_insert(&mut obj, "name", b.name.as_str());
+            obj_insert(&mut obj, "kind", b.kind.as_str());
+            obj_insert(&mut obj, "percent", b.percent as i64);
+            obj_insert(&mut obj, "charging", b.charging);
+            vec_push(&mut out, obj);
         }
         VmResult::Ok(out)
     })

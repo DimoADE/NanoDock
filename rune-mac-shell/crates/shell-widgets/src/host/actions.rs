@@ -1,7 +1,7 @@
 use rune_script::runtime::{Object, VmError, VmResult};
-use rune_script::{ContextError, Module, ToValue};
+use rune_script::{ContextError, Module};
 
-use crate::host::context::{HostExecSlot, current_exec_ctx};
+use crate::host::context::{HostExecSlot, current_exec_ctx, obj_insert};
 
 /// Allowed non-admin OS action queued out of the Rune VM to `shell-app`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,14 +63,8 @@ fn install_audio_mod(
             return VmResult::Err(VmError::panic(err));
         }
         let mut obj = Object::new();
-        let _ = obj.insert(
-            "volume".try_into().unwrap(),
-            (host.telemetry.audio_volume_percent as i64).to_value().unwrap(),
-        );
-        let _ = obj.insert(
-            "muted".try_into().unwrap(),
-            host.telemetry.audio_muted.to_value().unwrap(),
-        );
+        obj_insert(&mut obj, "volume", host.telemetry.audio_volume_percent as i64);
+        obj_insert(&mut obj, "muted", host.telemetry.audio_muted);
         VmResult::Ok(obj)
     })
     .build()?;
@@ -118,11 +112,11 @@ fn install_media_mod(
         }
         let t = &host.telemetry;
         let mut obj = Object::new();
-        let _ = obj.insert("title".try_into().unwrap(), t.media_title.as_str().to_value().unwrap());
-        let _ = obj.insert("artist".try_into().unwrap(), t.media_artist.as_str().to_value().unwrap());
-        let _ = obj.insert("album".try_into().unwrap(), t.media_album.as_str().to_value().unwrap());
-        let _ = obj.insert("playing".try_into().unwrap(), t.media_playing.to_value().unwrap());
-        let _ = obj.insert("progress".try_into().unwrap(), t.media_progress_01.to_value().unwrap());
+        obj_insert(&mut obj, "title", t.media_title.as_str());
+        obj_insert(&mut obj, "artist", t.media_artist.as_str());
+        obj_insert(&mut obj, "album", t.media_album.as_str());
+        obj_insert(&mut obj, "playing", t.media_playing);
+        obj_insert(&mut obj, "progress", t.media_progress_01);
         VmResult::Ok(obj)
     })
     .build()?;

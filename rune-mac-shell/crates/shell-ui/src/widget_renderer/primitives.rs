@@ -65,10 +65,10 @@ pub fn render_widget_tree_localized(
 
 /// Live GPU uniform handles attached when rendering desktop widget trees so clocks and skeleton
 /// shimmer animate at display VSync with zero view rebuilds.
-pub(super) struct WidgetLiveDrives<'a> {
-    pub(super) clock_sweep: &'a super::clock_shader::LiveClockHands,
-    pub(super) clock_tick: &'a super::clock_shader::LiveClockHands,
-    pub(super) shimmer: &'a [Live<f32>; 4],
+pub struct WidgetLiveDrives<'a> {
+    pub clock_sweep: &'a super::clock_shader::LiveClockHands,
+    pub clock_tick: &'a super::clock_shader::LiveClockHands,
+    pub shimmer: &'a [Live<f32>; 4],
 }
 
 /// Renders a [`WidgetTree`] with optional live wall-clock drive (`live_clock_secs_of_day`),
@@ -102,7 +102,7 @@ pub fn render_widget_tree_animated(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn render_widget_tree_with_live(
+pub fn render_widget_tree_with_live(
     instance_id: u64,
     tree: &WidgetTree,
     palette: &ResolvedWidgetPalette,

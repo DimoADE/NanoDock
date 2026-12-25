@@ -65,9 +65,12 @@ pub(super) struct ShellSurfaceApps {
     pub(super) island_app: App<shell_ui::island::NanoIslandState>,
     pub(super) island_handle: AppHandle<shell_ui::island::NanoIslandState>,
     pub(super) island_size_dip: (f32, f32),
-    pub(super) desktop_widgets_app: App<shell_ui::widget_renderer::DesktopWidgetsState>,
-    pub(super) desktop_widgets_handle: AppHandle<shell_ui::widget_renderer::DesktopWidgetsState>,
-    pub(super) desktop_widgets_controller: Arc<Mutex<crate::widgets::DesktopWidgetsController>>,
+    #[cfg(feature = "feat-widgets")]
+    pub(super) desktop_widgets_app: App<crate::features::widgets_bridge::DesktopWidgetsState>,
+    #[cfg(feature = "feat-widgets")]
+    pub(super) desktop_widgets_handle: AppHandle<crate::features::widgets_bridge::DesktopWidgetsState>,
+    #[cfg(feature = "feat-widgets")]
+    pub(super) desktop_widgets_host: crate::features::widgets_bridge::WidgetsHostHandle,
     pub(super) runtime: Arc<ShellRuntime>,
 }
 
@@ -214,13 +217,15 @@ pub(super) fn build_shell_surface_apps(
             }
         }));
     }
-    let (desktop_widgets_app, desktop_widgets_handle, desktop_widgets_controller) =
-        crate::widgets::init_desktop_widgets_surface(
+    #[cfg(feature = "feat-widgets")]
+    let (desktop_widgets_app, desktop_widgets_handle, desktop_widgets_host) =
+        crate::features::widgets_bridge::init_desktop_widgets_surface(
             is_headless,
             launch_cfg.is_virtual_desktop,
             launch_cfg.widget_dev,
             layout,
             &runtime,
+            &hosts.popover_controller,
         );
 
     ShellSurfaceApps {
@@ -245,9 +250,12 @@ pub(super) fn build_shell_surface_apps(
         island_app: overlays.island_app.ambient_fps(fps),
         island_handle: overlays.island_handle,
         island_size_dip: overlays.island_size_dip,
+        #[cfg(feature = "feat-widgets")]
         desktop_widgets_app: desktop_widgets_app.ambient_fps(fps),
+        #[cfg(feature = "feat-widgets")]
         desktop_widgets_handle,
-        desktop_widgets_controller,
+        #[cfg(feature = "feat-widgets")]
+        desktop_widgets_host,
         runtime,
     }
 }
@@ -923,8 +931,8 @@ fn bind_runtime_compositor_hooks(
             {
                 apps.set_allow_screenshots(allow, rt_opt.as_deref());
             }
-            if let Some(rt) = rt_opt.as_deref()
-                && let Some(widgets_arc) = crate::widgets::resolve_widgets_controller(rt)
+            #[cfg(feature = "feat-widgets")]
+            if let Some(widgets_arc) = crate::features::widgets_bridge::resolve_widgets_controller()
                 && let Ok(mut widgets) = widgets_arc.lock()
             {
                 widgets.set_allow_screenshots(allow);

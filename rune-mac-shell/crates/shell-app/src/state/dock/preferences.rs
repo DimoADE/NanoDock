@@ -272,22 +272,26 @@ impl ShellRuntime {
         }
         crate::features::sysmon_bridge::set_monitor_font_and_sidebar(font, tiled_sidebar);
         self.sync_files_appearance();
-        if let Some(handle) = std::sync::OnceLock::get(&self.windows.desktop_widgets_handle) {
-            handle.update(move |_, tx| {
-                tx.set_font_families(font, "Consolas");
-            });
-        }
-        let secondary_widget_handles: Vec<_> = self
-            .windows.secondary_desktop_widgets_surfaces
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .map(|(_, handle, _)| handle.clone())
-            .collect();
-        for handle in secondary_widget_handles {
-            handle.update(move |_, tx| {
-                tx.set_font_families(font, "Consolas");
-            });
+        #[cfg(feature = "feat-widgets")]
+        {
+            if let Some(handle) = std::sync::OnceLock::get(&self.windows.desktop_widgets_handle) {
+                handle.update(move |_, tx| {
+                    tx.set_font_families(font, "Consolas");
+                });
+            }
+            let secondary_widget_handles: Vec<_> = self
+                .windows
+                .secondary_desktop_widgets_surfaces
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .map(|(_, handle, _)| handle.clone())
+                .collect();
+            for handle in secondary_widget_handles {
+                handle.update(move |_, tx| {
+                    tx.set_font_families(font, "Consolas");
+                });
+            }
         }
         if let Some(handle) = std::sync::OnceLock::get(&self.windows.add_apps_dialog) {
             handle.update(move |_, tx| {

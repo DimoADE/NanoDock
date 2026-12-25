@@ -270,15 +270,15 @@ fn wire_overlay_and_launcher_callbacks(surface: &ShellSurfaceApps, hosts: &Shell
     });
 
     // 2c. Desktop Widgets callbacks
-    let widgets_cbs = crate::widgets::build_desktop_widgets_callbacks(
-        Arc::clone(runtime),
-        Arc::clone(&surface.desktop_widgets_controller),
-        Arc::clone(&hosts.popover_controller),
-    );
-    surface.desktop_widgets_handle.update_if(move |state, _| {
-        state.callbacks = widgets_cbs;
-        false
-    });
+    #[cfg(feature = "feat-widgets")]
+    {
+        let widgets_cbs =
+            crate::features::widgets_bridge::build_desktop_widgets_callbacks(&surface.desktop_widgets_host);
+        surface.desktop_widgets_handle.update_if(move |state, _| {
+            state.callbacks = widgets_cbs;
+            false
+        });
+    }
 }
 
 fn wire_dock_click_and_trash_callbacks(
@@ -491,8 +491,10 @@ fn register_dock_slots_and_apply_callbacks(
         let docks = Arc::clone(&hosts.secondary_docks);
         let sec_rec = Arc::clone(&hosts.secondary_menubar_host);
         let hi_rec = Arc::clone(&hosts.home_indicator_host);
+        #[cfg(feature = "feat-widgets")]
         let sec_dw_rec = Arc::clone(&hosts.secondary_desktop_widgets_host);
-        let dw_ctrl_rec = Arc::clone(&surface.desktop_widgets_controller);
+        #[cfg(feature = "feat-widgets")]
+        let dw_host_rec = surface.desktop_widgets_host.clone();
         *MULTI_MONITOR_RECONCILE_SLOT
             .get_or_init(|| Mutex::new(None))
             .lock()
@@ -505,11 +507,11 @@ fn register_dock_slots_and_apply_callbacks(
                 if let Ok(mut host) = hi_rec.lock() {
                     host.reconcile_on_ui_thread(&rt_rec);
                 }
+                #[cfg(feature = "feat-widgets")]
                 if let Ok(mut host) = sec_dw_rec.lock() {
                     host.reconcile_on_ui_thread(
-                        &rt_rec,
-                        &dw_ctrl_rec,
-                        &pop_rec,
+                        dw_host_rec.bridge(),
+                        dw_host_rec.controller(),
                         crate::app::bootstrap::extract_win32_hwnd,
                     );
                 }

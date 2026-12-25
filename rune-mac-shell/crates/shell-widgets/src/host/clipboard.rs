@@ -1,7 +1,7 @@
 use rune_script::runtime::{Object, VmError, VmResult};
-use rune_script::{ContextError, Module, ToValue};
+use rune_script::{ContextError, Module};
 
-use crate::host::context::{HostExecSlot, current_exec_ctx};
+use crate::host::context::{HostExecSlot, current_exec_ctx, obj_insert};
 use crate::manifest::is_clipboard_preview_permitted;
 
 const MAX_CLIPBOARD_PREVIEW_CHARS: usize = 120;
@@ -78,23 +78,11 @@ pub fn install_clipboard_module(
             String::new()
         };
         let mut obj = Object::new();
-        let _ = obj.insert("preview".try_into().unwrap(), preview.as_str().to_value().unwrap());
-        let _ = obj.insert(
-            "mime".try_into().unwrap(),
-            host.telemetry.clipboard_mime.as_str().to_value().unwrap(),
-        );
-        let _ = obj.insert(
-            "char_count".try_into().unwrap(),
-            (host.telemetry.clipboard_char_count as i64).to_value().unwrap(),
-        );
-        let _ = obj.insert(
-            "redacted_by_net_policy".try_into().unwrap(),
-            (!preview_ok).to_value().unwrap(),
-        );
-        let _ = obj.insert(
-            "seq".try_into().unwrap(),
-            (host.telemetry.clipboard_seq as i64).to_value().unwrap(),
-        );
+        obj_insert(&mut obj, "preview", preview.as_str());
+        obj_insert(&mut obj, "mime", host.telemetry.clipboard_mime.as_str());
+        obj_insert(&mut obj, "char_count", host.telemetry.clipboard_char_count as i64);
+        obj_insert(&mut obj, "redacted_by_net_policy", !preview_ok);
+        obj_insert(&mut obj, "seq", host.telemetry.clipboard_seq as i64);
         VmResult::Ok(obj)
     })
     .build()?;

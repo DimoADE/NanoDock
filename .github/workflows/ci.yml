@@ -83,6 +83,9 @@ jobs:
           cargo test -p feat-capture
           cargo test -p feat-sysmon
           cargo test -p feat-search
+          cargo test -p feat-files
+          cargo test -p feat-widgets
+          cargo test -p feat-stage-manager
           cargo test -p tray-tap-dll
           cargo test -p shell-widget-ir
           cargo test -p shell-widgets
@@ -121,7 +124,7 @@ jobs:
           cargo build --release -p nanosearch-svc
           cargo build --release -p nanodock-bridge
           $env:RUNE_EMBED_TRAY_TAP_DLL_PATH = (Resolve-Path "target/release/tray_tap.dll").Path
-          cargo build --release --no-default-features --features feat-archive,feat-appmgr,feat-capture,feat-sysmon,feat-search -p shell-app
+          cargo build --release --no-default-features --features feat-archive,feat-appmgr,feat-capture,feat-sysmon,feat-search,feat-files,feat-widgets,feat-stage-manager -p shell-app
           foreach ($bin in @(
             "target/release/shell-app.exe",
             "target/release/tray_tap.dll",

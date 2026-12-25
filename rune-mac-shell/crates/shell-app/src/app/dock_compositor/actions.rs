@@ -327,12 +327,28 @@ fn dispatch_dock_click_bypass(
     }
 }
 
+#[cfg(not(feature = "feat-stage-manager"))]
+fn try_route_dock_click_to_stage_manager(
+    _modifiers: DockModifiers,
+    _input: &DockClickInput,
+    _action: &DockClickAction,
+    _rt_click: &Arc<ShellRuntime>,
+) -> bool {
+    false
+}
+
+#[cfg(feature = "feat-stage-manager")]
 fn try_route_dock_click_to_stage_manager(
     modifiers: DockModifiers,
     input: &DockClickInput,
     action: &DockClickAction,
     rt_click: &Arc<ShellRuntime>,
 ) -> bool {
+    use crate::features::stage_manager_bridge::{
+        StageDockRoute, decide_stage_dock_click_route, query_monitor_device_name,
+        resolve_stage_dock_active_flag, resolve_window_app_key,
+    };
+
     let Some(sm) = (!modifiers.ctrl && !modifiers.win && !modifiers.shift)
         .then(|| rt_click.stage_manager_handle())
         .flatten()
@@ -364,12 +380,9 @@ fn try_route_dock_click_to_stage_manager(
     let mut resolved_key = String::new();
     for w in &input.windows {
         let hwnd = windows::Win32::Foundation::HWND(w.hwnd as *mut std::ffi::c_void);
-        let (mon, key) = sm.tracked_hwnd_location(w.hwnd).unwrap_or_else(|| {
-            (
-                crate::os_services::stage_manager::filter::query_monitor_device_name(hwnd),
-                crate::os_services::stage_manager::filter::resolve_window_app_key(hwnd),
-            )
-        });
+        let (mon, key) = sm
+            .tracked_hwnd_location(w.hwnd)
+            .unwrap_or_else(|| (query_monitor_device_name(hwnd), resolve_window_app_key(hwnd)));
         if resolved_key.is_empty() && !key.is_empty() {
             resolved_key = key.clone();
         }
@@ -388,49 +401,34 @@ fn try_route_dock_click_to_stage_manager(
         .or(fallback_mon)
         .unwrap_or_else(|| {
             let hwnd = windows::Win32::Foundation::HWND(first_win.hwnd as *mut std::ffi::c_void);
-            sm.tracked_hwnd_location(first_win.hwnd).unwrap_or_else(|| {
-                (
-                    crate::os_services::stage_manager::filter::query_monitor_device_name(hwnd),
-                    resolved_key,
-                )
-            })
+            sm.tracked_hwnd_location(first_win.hwnd)
+                .unwrap_or_else(|| (query_monitor_device_name(hwnd), resolved_key))
         });
     let is_fg_min_intent = matches!(action, DockClickAction::MinimizeForegroundApp { .. });
     let is_in_active = sm.is_app_in_active_stage(&monitor, &app_key);
     let is_bg = sm.is_app_in_background_sidebar(&monitor, &app_key);
-    let is_active =
-        crate::os_services::stage_manager::process_watch::resolve_stage_dock_active_flag(
-            is_in_active,
-            is_bg,
-            is_fg_min_intent,
-            input
-                .windows
-                .iter()
-                .any(|w| sm.is_enabled_and_should_handle_minimize(w.hwnd)),
-        );
-    match crate::os_services::stage_manager::process_watch::decide_stage_dock_click_route(
-        true,
-        modifiers.alt,
-        is_active,
+    let is_active = resolve_stage_dock_active_flag(
+        is_in_active,
         is_bg,
         is_fg_min_intent,
-    ) {
-        crate::os_services::stage_manager::process_watch::StageDockRoute::StageStashActiveApp => {
+        input
+            .windows
+            .iter()
+            .any(|w| sm.is_enabled_and_should_handle_minimize(w.hwnd)),
+    );
+    match decide_stage_dock_click_route(true, modifiers.alt, is_active, is_bg, is_fg_min_intent) {
+        StageDockRoute::StageStashActiveApp => {
             rt_click.set_last_dock_activated_app(None);
             rt_click.mark_dock_app_inactive(&input.app_id);
             sm.eject_or_stash_active_app(&monitor, &app_key);
             true
         }
-        crate::os_services::stage_manager::process_watch::StageDockRoute::StageActivateOrPull {
-            alt_held,
-        } => {
+        StageDockRoute::StageActivateOrPull { alt_held } => {
             rt_click.set_last_dock_activated_app(Some(&input.app_id));
             sm.on_dock_app_click(&monitor, &app_key, alt_held);
             true
         }
-        crate::os_services::stage_manager::process_watch::StageDockRoute::PassThroughToDock => {
-            false
-        }
+        StageDockRoute::PassThroughToDock => false,
     }
 }
 

@@ -22,7 +22,6 @@ fn main() {
     }
 
     build_and_stage_tray_tap_dll(&manifest_dir, &out_dir, &target_os);
-    compile_stage_manager_shaders(&manifest_dir, &out_dir, &target_os);
 }
 
 fn find_windows_sdk_tool(exe_name: &str) -> Option<PathBuf> {
@@ -55,104 +54,6 @@ fn find_windows_sdk_tool(exe_name: &str) -> Option<PathBuf> {
 
 fn find_windows_rc_exe() -> Option<PathBuf> {
     find_windows_sdk_tool("rc.exe")
-}
-
-fn find_windows_fxc_exe() -> Option<PathBuf> {
-    find_windows_sdk_tool("fxc.exe")
-}
-
-fn compile_stage_manager_shaders(manifest_dir: &Path, out_dir: &Path, target_os: &str) {
-    let shader_dir = manifest_dir
-        .join("src")
-        .join("os_services")
-        .join("stage_manager")
-        .join("shaders");
-    let shaders = [
-        ("card_3d.hlsl", "stage_card_3d_vs.dxbc", "stage_card_3d_ps.dxbc"),
-        (
-            "badge_icon.hlsl",
-            "stage_badge_icon_vs.dxbc",
-            "stage_badge_icon_ps.dxbc",
-        ),
-        (
-            "downsample_blit.hlsl",
-            "stage_downsample_blit_vs.dxbc",
-            "stage_downsample_blit_ps.dxbc",
-        ),
-        (
-            "solid_rect.hlsl",
-            "stage_solid_rect_vs.dxbc",
-            "stage_solid_rect_ps.dxbc",
-        ),
-    ];
-
-    for (hlsl_name, _, _) in shaders {
-        println!("cargo:rerun-if-changed={}", shader_dir.join(hlsl_name).display());
-    }
-
-    if target_os != "windows" {
-        for (_, vs_out, ps_out) in shaders {
-            write_if_changed(&out_dir.join(vs_out), &[]);
-            write_if_changed(&out_dir.join(ps_out), &[]);
-        }
-        return;
-    }
-
-    let fxc_exe = find_windows_fxc_exe().expect(
-        "Windows SDK fxc.exe not found in PATH or C:\\Program Files (x86)\\Windows Kits\\10\\bin\\<ver>\\x64\\fxc.exe",
-    );
-
-    for (hlsl_name, vs_out, ps_out) in shaders {
-        let src_path = shader_dir.join(hlsl_name);
-        compile_hlsl_to_dxbc(&fxc_exe, &src_path, "vs_main", "vs_5_0", &out_dir.join(vs_out));
-        compile_hlsl_to_dxbc(&fxc_exe, &src_path, "ps_main", "ps_5_0", &out_dir.join(ps_out));
-    }
-}
-
-fn compile_hlsl_to_dxbc(
-    fxc_exe: &Path,
-    src_path: &Path,
-    entry: &str,
-    profile: &str,
-    out_path: &Path,
-) {
-    let output = Command::new(fxc_exe)
-        .arg("/nologo")
-        .arg("/O3")
-        .arg("/T")
-        .arg(profile)
-        .arg("/E")
-        .arg(entry)
-        .arg("/Fo")
-        .arg(out_path)
-        .arg(src_path)
-        .output()
-        .unwrap_or_else(|e| {
-            panic!(
-                "failed to spawn fxc.exe ({}) for {} ({entry}/{profile}): {e}",
-                fxc_exe.display(),
-                src_path.display()
-            )
-        });
-
-    assert!(
-        output.status.success(),
-        "fxc.exe failed for {} ({entry}/{profile}, exit={:?}):\n--- stdout ---\n{}\n--- stderr ---\n{}",
-        src_path.display(),
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-
-    let bytes = fs::read(out_path).unwrap_or_else(|e| {
-        panic!("missing compiled DXBC output at {}: {e}", out_path.display())
-    });
-    assert!(
-        bytes.len() >= 4 && bytes.starts_with(b"DXBC"),
-        "compiled shader at {} is not a valid DXBC container (len={})",
-        out_path.display(),
-        bytes.len()
-    );
 }
 
 fn parse_pkg_version_quad() -> (u16, u16, u16, u16) {

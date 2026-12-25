@@ -71,9 +71,9 @@ pub(super) fn wire_notification_callbacks(
         if let Ok(mut ctrl) = pop_nc_settings.lock() {
             ctrl.close(&rt_nc_settings);
         }
-        if let Some(widgets)=crate::widgets::resolve_widgets_controller(&rt_nc_settings)
-            && let Ok(ctrl)=widgets.lock(){
-            ctrl.open_gallery(&rt_nc_settings,true);
+        #[cfg(feature = "feat-widgets")]
+        if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+            host.open_gallery(true);
         }
     }));
 }

@@ -254,6 +254,7 @@ pub fn handle_window_fan_select_action(hwnd: isize, is_minimized: bool, runtime:
         return;
     }
     let raw_hwnd = HWND(hwnd as *mut _);
+    #[cfg(feature = "feat-stage-manager")]
     if let Some(sm) = runtime.stage_manager_handle().filter(|sm| {
         sm.is_enabled()
             && (sm.is_enabled_and_manages(hwnd)
@@ -261,8 +262,8 @@ pub fn handle_window_fan_select_action(hwnd: isize, is_minimized: bool, runtime:
     }) {
         let (monitor, app_key) = sm.tracked_hwnd_location(hwnd).unwrap_or_else(|| {
             (
-                crate::os_services::stage_manager::filter::query_monitor_device_name(raw_hwnd),
-                crate::os_services::stage_manager::filter::resolve_window_app_key(raw_hwnd),
+                crate::features::stage_manager_bridge::query_monitor_device_name(raw_hwnd),
+                crate::features::stage_manager_bridge::resolve_window_app_key(raw_hwnd),
             )
         });
         if !monitor.is_empty() && !app_key.is_empty() {

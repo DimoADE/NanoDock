@@ -35,6 +35,7 @@ pub(crate) fn spawn_status_and_media_poller(
             let mut desktop_stamps = Vec::new();
             let mut devices = super::device_alerts::ConnectionAlerts::default();
             let mut working_set_trimmer = IdleWorkingSetTrimPolicy::new();
+            #[cfg(feature = "feat-widgets")]
             let mut widgets_active = false;
             let mut last_oled_minute_bucket: Option<u64> = None;
             while !stop_flag.load(Ordering::Acquire) {
@@ -95,14 +96,18 @@ pub(crate) fn spawn_status_and_media_poller(
                         && !widget_summary.accessory_items.is_empty())
                     || island_has_plugins;
                 // Give the controller a final tick to unmount workers when cards disappear.
-                if (active || widgets_active)
-                    && let Some(ctrl_arc) = crate::widgets::resolve_widgets_controller(&runtime)
+                #[cfg(feature = "feat-widgets")]
                 {
-                    crate::widgets::DesktopWidgetsController::push_telemetry_from_background(
-                        &ctrl_arc, &runtime,
-                    );
+                    if (active || widgets_active)
+                        && let Some(host) = crate::features::widgets_bridge::active_widgets_handle()
+                    {
+                        host.push_telemetry_from_background();
+                    }
+                    widgets_active = active;
                 }
-                widgets_active = active;
+                #[cfg(not(feature = "feat-widgets"))]
+                let _ = active;
+                #[cfg(feature = "feat-widgets")]
                 if desktop_visible {
                     for (_key, wake, _) in runtime.desktop_widgets_surfaces_snapshot() {
                         let dw_hwnd = wake.hwnd();

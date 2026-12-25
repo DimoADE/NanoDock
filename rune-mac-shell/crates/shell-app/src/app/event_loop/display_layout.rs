@@ -164,9 +164,10 @@ pub(crate) fn apply_live_display_layout(
         rt_ui.request_workarea_setup_for_topology_if_changed(None);
     }
 
+    #[cfg(feature = "feat-widgets")]
     if (mon_changed || menubar_drift)
         && !rt_ui.fullscreen_active.load(Ordering::Acquire)
-        && let Some(ctrl_arc) = crate::widgets::resolve_widgets_controller(rt_ui)
+        && let Some(ctrl_arc) = crate::features::widgets_bridge::resolve_widgets_controller()
         && let Ok(mut ctrl) = ctrl_arc.try_lock()
     {
         let dw_scale = (new_layout.scale as f32).max(0.5);

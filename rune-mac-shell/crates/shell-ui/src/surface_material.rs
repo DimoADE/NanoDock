@@ -680,16 +680,6 @@ mod tests {
         assert_eq!(gallery.surface_style().mode, GlobalMaterialMode::LiquidGlass);
         gallery.frosted = true;
         assert_eq!(gallery.surface_style().mode, GlobalMaterialMode::Frosted);
-
-        let mut widgets =
-            crate::widget_renderer::DesktopWidgetsState::new([0.0, 0.0, 800.0, 600.0], true, false);
-        widgets.frosted = true;
-        widgets.glass_tinted = false;
-        widgets.blur_percent = 60;
-        assert_eq!(
-            widgets.surface_style(),
-            GlobalSurfaceStyle::from_flags(true, false, 60)
-        );
     }
 
     #[test]

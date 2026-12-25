@@ -13,7 +13,6 @@ pub mod brand_icons;
 pub mod charts;
 pub mod colors;
 pub mod dock;
-pub mod files;
 pub mod home_indicator;
 pub mod i18n;
 pub mod island;
@@ -25,7 +24,6 @@ pub mod optical_lab;
 pub mod popover;
 pub mod radial_menu;
 pub mod spotlight;
-pub mod stage_manager;
 pub mod state;
 pub mod surface_material;
 pub mod toast_banner;
@@ -323,43 +321,7 @@ pub use home_indicator::{
     HomeIndicatorPhase, HomeIndicatorState, HomeIndicatorTickResult, home_indicator_poll,
     home_indicator_view,
 };
-pub use stage_manager::{
-    BADGE_ICON_WGSL, CARD_3D_WGSL, GroupPose3D, MonitorStageLayoutHint, MonitorWorkspace,
-    PhysicalFlightFrame, Rect2D, STAGE_BADGE_QUAD_PAD_RATIO, STAGE_BADGE_SHADOW_MARGIN_DIP,
-    STAGE_CARD_CORNER_RADIUS_DESK_DIP, STAGE_CARD_CORNER_RADIUS_SIDE_DIP,
-    STAGE_CARD_SHADOW_MARGIN_DIP, STAGE_DESKTOP_REVEAL_MAX_MOVE_PX, STAGE_DOCK_SNAP_BAND_DIP,
-    STAGE_DRAG_OUT_MERGE_DIP, STAGE_FAN_BASE_CENTER_INSET_DIP, STAGE_FAN_CARD_BASE_H_DIP,
-    STAGE_FAN_CARD_BASE_W_DIP, STAGE_FAN_EDGE_PIVOT_INSET_DIP, STAGE_FLIGHT_INTERRUPT_GUARD_MS,
-    STAGE_FLIGHT_LANDING_GUARD_MS, STAGE_FLIGHT_PIXEL_SNAP_TC, STAGE_FLIGHT_PIXEL_SNAP_VEL_EPS,
-    STAGE_FLIGHT_START_GUARD_MS,
-    STAGE_GROUP_MAX_VISIBLE_BADGES,
-    STAGE_GROUP_MAX_VISIBLE_CARDS, STAGE_HOVER_HYSTERESIS_PAD_DIP, STAGE_MODE_B_MIN_CARD_H_DIP,
-    STAGE_MODE_B_MIN_CARD_W_DIP, STAGE_MODE_B_THRESHOLD_DIP, STAGE_PERSPECTIVE_D_DIP,
-    STAGE_PIVOT_INSET_DIP, STAGE_SELF_MUTATION_GUARD_MS, STAGE_SIDEBAR_DRAG_MAGNET_Y_DIP,
-    STAGE_SIDEBAR_DRAG_TO_DESKTOP_DIST_DIP, STAGE_SIDEBAR_GAP_DIVIDER_W_DIP,
-    STAGE_SIDEBAR_MAX_VISIBLE_GROUPS, STAGE_SIDEBAR_OCCLUSION_BAND_DIP,
-    STAGE_SIDEBAR_SLOT_PITCH_DIP, STAGE_SIDEBAR_WAKE_STRIP_HEIGHT_DIP,
-    STAGE_SIDEBAR_WAKE_STRIP_WIDTH_DIP, STAGE_SIDEBAR_WINDOW_WIDTH_DIP, STAGE_SLOT_GAP_DIP,
-    STAGE_SLOT_HEIGHT_DIP, STAGE_SLOT_INNER_H_DIP, STAGE_SLOT_INNER_W_DIP,
-    STAGE_SLOT_OUTER_MARGIN_DIP, STAGE_SLOT_WIDTH_DIP, STAGE_SPRING_TARGET_DEADZONE_PX,
-    SidebarEdge, SidebarWindowBoundsDip, SidebarWindowMode, Spring1D, StageAnimMode,
-    StageBadgeInput, StageBadgeLayout, StageCardInput, StageCardLayout, StageEffect,
-    StageFanCardInput, StageFanCardSolved, StageFanGroupParams, StageFanGroupSolved,
-    StageFanHitSlotPx, StageFanIconSolved, StageFanWindowHitPx, StageGroup, StageId,
-    StageManagerConfig, StageManagerEngine, StageMoveContext,
-    StageSpringPreset, StageStackMode, StageWindowRecord, WindowFlightEndpoints,
-    WindowFlightSample, adaptive_sidebar_slot_height_dip, build_group_projection_matrix_col_major,
-    compute_expanded_sidebar_width_dip, compute_group_badges_layout,
-    compute_group_badges_layout_with_card, compute_group_cards_layout, compute_group_pivot,
-    compute_group_pose, compute_physical_swapchain_size, compute_sidebar_local_slot_rects,
-    compute_sidebar_slot_rects, compute_sidebar_window_bounds_dip, evaluate_flight_frame,
-    evaluate_flight_frame_physical, evaluate_flight_frame_physical_with_arc_amp,
-    evaluate_flight_frame_physical_with_motion, evaluate_flight_frame_with_arc_amp,
-    hit_test_sidebar_fan_px, hit_test_sidebar_slot,
-    hit_test_sidebar_slot_px, mul_mat4_col_major, project_explicit_3d_vertex,
-    project_local_vertex_to_clip, sidebar_base_center_x_dip, sidebar_edge_pivot_x_dip,
-    sidebar_slot_gap_dip, solve_stage_fan_group, transpose_4x4,
-};
+pub use nano_config::{StageAnimMode, StageManagerConfig, StageSpringPreset};
 pub use radial_menu::{
     RADIAL_CANVAS_SIZE_DIP, RADIAL_DIAMETER_DIP, RADIAL_INNER_RADIUS_DIP, RADIAL_OUTER_RADIUS_DIP,
     RADIAL_SECTOR_ICONS, RADIAL_SHADOW_MARGIN_DIP, RadialBuiltinKind, RadialMenuState,

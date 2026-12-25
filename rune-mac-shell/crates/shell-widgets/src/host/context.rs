@@ -2,6 +2,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use rune_script::runtime::{Object, Vec as RuneVec};
+use rune_script::ToValue;
 use shell_widget_ir::WidgetManifest;
 
 use crate::host::actions::HostAction;
@@ -126,6 +128,22 @@ pub fn current_exec_ctx(slot: &HostExecSlot) -> Option<HostExecContext> {
     slot.lock().ok().and_then(|g| g.clone())
 }
 
+/// Panic-free helper inserting a `ToValue`-convertible field into a Rune [`Object`].
+pub(crate) fn obj_insert<T: ToValue>(obj: &mut Object, key: &str, val: T) {
+    if let Ok(k) = rune_script::alloc::String::try_from(key)
+        && let Ok(v) = val.to_value()
+    {
+        let _ = obj.insert(k, v);
+    }
+}
+
+/// Panic-free helper pushing a `ToValue`-convertible item onto a Rune [`RuneVec`].
+pub(crate) fn vec_push<T: ToValue>(vec: &mut RuneVec, val: T) {
+    if let Ok(v) = val.to_value() {
+        let _ = vec.push(v);
+    }
+}
+
 /// Immutable snapshot wrapper + scoped capability state injected per script execution.
 #[derive(Clone)]
 pub struct HostExecContext {
@@ -133,6 +151,8 @@ pub struct HostExecContext {
     pub generation: u64,
     pub dev_mode: bool,
     pub manifest: Arc<WidgetManifest>,
+    /// Isolated KV storage key derived from `(source_dir, manifest.id)`.
+    pub kv_namespace: String,
     pub telemetry: Arc<HostTelemetrySnapshot>,
     pub settings: Arc<BTreeMap<String, String>>,
     pub actions_out: Arc<Mutex<Vec<HostAction>>>,

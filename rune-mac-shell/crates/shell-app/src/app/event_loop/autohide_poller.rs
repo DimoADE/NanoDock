@@ -545,6 +545,19 @@ fn tick_dock_and_overlay_surfaces(
     }
 }
 
+#[cfg(not(feature = "feat-widgets"))]
+fn sync_desktop_widgets_click_through(
+    _hitting_monitors: &mut HashSet<isize>,
+    _runtime: &ShellRuntime,
+    _cursor_opt: Option<(i32, i32)>,
+    _mouse_button_down: bool,
+    _force_click_through: bool,
+    _fullscreen_monitors: &HashSet<isize>,
+    _game_monitor: Option<isize>,
+) {
+}
+
+#[cfg(feature = "feat-widgets")]
 fn sync_desktop_widgets_click_through(
     hitting_monitors: &mut HashSet<isize>,
     runtime: &ShellRuntime,

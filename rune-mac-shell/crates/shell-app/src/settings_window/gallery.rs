@@ -87,10 +87,11 @@ const GALLERY_SCENES: &[GalleryScene] = &[
     }),
 ];
 
+#[cfg(feature = "feat-widgets")]
 pub(crate) fn gallery_spec(
     runtime: &std::sync::Arc<crate::state::ShellRuntime>,
     visible: bool,
-    controller: &std::sync::Arc<std::sync::Mutex<crate::widgets::DesktopWidgetsController>>,
+    widgets_host: &crate::features::widgets_bridge::WidgetsHostHandle,
 ) -> rune::AnyWindowSpec {
     let spec = rune::AppSpec {
         poll: Some(gallery_poll),
@@ -98,10 +99,9 @@ pub(crate) fn gallery_spec(
         ..rune::AppSpec::new("NanoDock · Widgets", SIZE, Gallery::default, view)
     };
     let initial = if runtime.is_headless && visible {
-        controller
+        widgets_host
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .gallery_snapshot(runtime, false)
+            .gallery_snapshot(widgets_host.bridge(), false)
     } else {
         Gallery::default()
     };

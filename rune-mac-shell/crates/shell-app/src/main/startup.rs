@@ -60,7 +60,7 @@ pub(super) fn parse_cli_or_exit(raw_args: Vec<String>) -> Option<ShellCliArgs> {
         std::process::exit(tray_diag::run_list_tray_diagnostic());
     }
     if let Some(audit_args) = cli.widget_audit_args {
-        std::process::exit(crate::widgets::run_widget_audit_cli(&audit_args));
+        std::process::exit(crate::features::widgets_bridge::run_widget_audit_cli(&audit_args));
     }
     if let Some(archive_args) = cli.archive_cli_args {
         std::process::exit(crate::features::archive_bridge::run_headless_archive_cli(&archive_args));

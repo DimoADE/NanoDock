@@ -1,4 +1,53 @@
 use super::*;
+use windows::Win32::UI::WindowsAndMessaging::{WINDOW_EX_STYLE, WNDPROC};
+
+fn register_popup_test_class(cls: PCWSTR, wnd_proc: WNDPROC) -> windows::Win32::Foundation::HMODULE {
+    let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: wnd_proc,
+        hInstance: hinst.into(),
+        lpszClassName: cls,
+        ..Default::default()
+    };
+    let _ = unsafe { RegisterClassExW(&wc) };
+    hinst
+}
+
+fn create_popup_test_window(
+    ex_style: WINDOW_EX_STYLE,
+    cls: PCWSTR,
+    title: PCWSTR,
+    rect: (i32, i32, i32, i32),
+    hinst: windows::Win32::Foundation::HMODULE,
+) -> HWND {
+    unsafe {
+        CreateWindowExW(
+            ex_style,
+            cls,
+            title,
+            WS_POPUP,
+            rect.0,
+            rect.1,
+            rect.2,
+            rect.3,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+    }
+    .expect("CreateWindowExW popup test window")
+}
+
+unsafe extern "system" fn def_popup_test_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
 
 /// Foreground handoff ladder: step 0 = direct success, step 2 = attached to the foreground
 /// thread, step 3 = elevated / unattachable foreground thread (modifier pulse), step 1 = no
@@ -70,11 +119,21 @@ fn clamped_tray_popup_origin_pushes_menu_and_offscreen_flyout_below_menubar() {
 
 #[test]
 fn live_win32_popup_clamp_seam_hit_and_outside_dismiss_spare_baseline_windows() {
-    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+    use std::sync::OnceLock;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SW_SHOWNOACTIVATE, ShowWindow, WM_WINDOWPOSCHANGED,
+    };
 
     let _serial = LIVE_TRAY_SINGLETON_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+
+    struct ReclampWatch {
+        hwnd: isize,
+        target_top: i32,
+        tx: mpsc::Sender<()>,
+    }
+    static RECLAMP_WATCHER: OnceLock<Mutex<Option<ReclampWatch>>> = OnceLock::new();
 
     unsafe extern "system" fn stubborn_popup_wnd_proc(
         hwnd: HWND,
@@ -87,87 +146,40 @@ fn live_win32_popup_clamp_seam_hit_and_outside_dismiss_spare_baseline_windows() 
         if msg == WM_CLOSE {
             return LRESULT(0);
         }
+        if msg == WM_WINDOWPOSCHANGED
+            && let Ok(guard) = RECLAMP_WATCHER.get_or_init(|| Mutex::new(None)).lock()
+            && let Some(ref watch) = *guard
+            && hwnd.0 as isize == watch.hwnd
+        {
+            let mut rc = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok() && rc.top == watch.target_top {
+                let _ = watch.tx.send(());
+            }
+        }
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
     const WM_TEST_MOVE_POPUP: u32 = WM_APP + 0x71;
     const WM_TEST_DESTROY_ALL: u32 = WM_APP + 0x72;
+    const WM_TEST_SHOW_POPUPS: u32 = WM_APP + 0x73;
 
     let (tx, rx) = mpsc::sync_channel::<(u32, isize, isize, isize)>(1);
+    let (shown_tx, shown_rx) = mpsc::sync_channel::<()>(1);
+    let (moved_tx, moved_rx) = mpsc::sync_channel::<()>(1);
     let ui_thread = thread::spawn(move || {
         let tid = unsafe { GetCurrentThreadId() };
-        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
         let cls = w!("RuneStubbornTrayPopupTestCls");
-        let wc = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(stubborn_popup_wnd_proc),
-            hInstance: hinst.into(),
-            lpszClassName: cls,
-            ..Default::default()
-        };
-        let _ = unsafe { RegisterClassExW(&wc) };
-
-        let mk = |x: i32, y: i32, w: i32, h: i32| -> HWND {
-            let hwnd = unsafe {
-                CreateWindowExW(
-                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-                    cls,
-                    w!("PopupTest"),
-                    WS_POPUP,
-                    x,
-                    y,
-                    w,
-                    h,
-                    None,
-                    None,
-                    Some(hinst.into()),
-                    None,
-                )
-            }
-            .expect("CreateWindowExW popup test window");
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            }
-            hwnd
-        };
+        let hinst = register_popup_test_class(cls, Some(stubborn_popup_wnd_proc));
+        let topmost = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
 
         // 1. Pre-existing visible popup/sticker (`Snipaste` / `Steam Friends`) BEFORE click:
-        let sticker = mk(300, 18, 200, 160);
+        let sticker = create_popup_test_window(topmost, cls, w!("PopupTest"), (300, 18, 200, 160), hinst);
+        unsafe {
+            let _ = ShowWindow(sticker, SW_SHOWNOACTIVATE);
+        }
         // 2. Newly spawned popups created after baseline is taken (start hidden first):
-        let steam_menu = unsafe {
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-                cls,
-                w!("SteamMenu"),
-                WS_POPUP,
-                420,
-                20,
-                220,
-                280,
-                None,
-                None,
-                Some(hinst.into()),
-                None,
-            )
-        }
-        .expect("create steam_menu");
-        let hover_flyout = unsafe {
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-                cls,
-                w!("HoverFlyout"),
-                WS_POPUP,
-                680,
-                -212,
-                240,
-                200,
-                None,
-                None,
-                Some(hinst.into()),
-                None,
-            )
-        }
-        .expect("create hover_flyout");
+        let steam_menu = create_popup_test_window(topmost, cls, w!("SteamMenu"), (420, 20, 220, 280), hinst);
+        let hover_flyout = create_popup_test_window(topmost, cls, w!("HoverFlyout"), (680, -212, 240, 200), hinst);
 
         let _ = tx.send((
             tid,
@@ -178,6 +190,14 @@ fn live_win32_popup_clamp_seam_hit_and_outside_dismiss_spare_baseline_windows() 
 
         let mut msg = MSG::default();
         while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+            if msg.message == WM_TEST_SHOW_POPUPS {
+                unsafe {
+                    let _ = ShowWindow(steam_menu, SW_SHOWNOACTIVATE);
+                    let _ = ShowWindow(hover_flyout, SW_SHOWNOACTIVATE);
+                }
+                let _ = shown_tx.send(());
+                continue;
+            }
             if msg.message == WM_TEST_MOVE_POPUP {
                 let target = HWND(msg.wParam.0 as *mut c_void);
                 let ny = msg.lParam.0 as i32;
@@ -192,6 +212,7 @@ fn live_win32_popup_clamp_seam_hit_and_outside_dismiss_spare_baseline_windows() 
                         SWP_NOSIZE | SWP_NOACTIVATE,
                     );
                 }
+                let _ = moved_tx.send(());
                 continue;
             }
             if msg.message == WM_TEST_DESTROY_ALL {
@@ -227,17 +248,12 @@ fn live_win32_popup_clamp_seam_hit_and_outside_dismiss_spare_baseline_windows() 
     let flyout_hwnd = HWND(flyout_raw as *mut c_void);
     let sticker_hwnd = HWND(sticker_raw as *mut c_void);
     unsafe {
-        let _ = ShowWindowAsync(menu_hwnd, SW_SHOWNOACTIVATE);
-        let _ = ShowWindowAsync(flyout_hwnd, SW_SHOWNOACTIVATE);
+        PostThreadMessageW(ui_tid, WM_TEST_SHOW_POPUPS, WPARAM(0), LPARAM(0))
+            .expect("post WM_TEST_SHOW_POPUPS");
     }
-    for _ in 0..30 {
-        if unsafe { IsWindowVisible(menu_hwnd) }.as_bool()
-            && unsafe { IsWindowVisible(flyout_hwnd) }.as_bool()
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    shown_rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("test popups must become visible");
 
     let mon = query_monitor_bounds_near((420, 20));
     let menubar = ScreenRectPx::new(mon.left, mon.top, mon.right, mon.top + 42);
@@ -309,6 +325,15 @@ fn live_win32_popup_clamp_seam_hit_and_outside_dismiss_spare_baseline_windows() 
         false,
     );
     thread::sleep(Duration::from_millis(120));
+    let (reclamp_tx, reclamp_rx) = mpsc::channel::<()>();
+    *RECLAMP_WATCHER
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap() = Some(ReclampWatch {
+        hwnd: menu_raw,
+        target_top: menubar.bottom,
+        tx: reclamp_tx,
+    });
     unsafe {
         let _ = PostThreadMessageW(
             ui_tid,
@@ -317,9 +342,12 @@ fn live_win32_popup_clamp_seam_hit_and_outside_dismiss_spare_baseline_windows() 
             LPARAM((menubar.top + 14) as isize),
         );
     }
+    moved_rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("popup move must execute before checking re-clamp");
     let mut reclamped = false;
-    for _ in 0..25 {
-        thread::sleep(Duration::from_millis(20));
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
         let mut rc_now = RECT::default();
         if unsafe { GetWindowRect(menu_hwnd, &mut rc_now) }.is_ok()
             && rc_now.top == menubar.bottom
@@ -327,7 +355,17 @@ fn live_win32_popup_clamp_seam_hit_and_outside_dismiss_spare_baseline_windows() 
             reclamped = true;
             break;
         }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if reclamp_rx.recv_timeout(rem).is_err() {
+            break;
+        }
     }
+    *RECLAMP_WATCHER
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap() = None;
     assert!(
         reclamped,
         "popup guard must continuously re-clamp async late repositionings (>120ms) back below MenuBar"
@@ -343,7 +381,19 @@ fn live_win32_popup_clamp_seam_hit_and_outside_dismiss_spare_baseline_windows() 
         &baseline,
         guard_gen,
     );
-    thread::sleep(Duration::from_millis(80));
+    for target in [menu_hwnd, flyout_hwnd] {
+        unsafe {
+            let _ = SendMessageTimeoutW(
+                target,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                200,
+                None,
+            );
+        }
+    }
     assert!(
         unsafe { IsWindow(Some(menu_hwnd)) }.as_bool()
             && unsafe { IsWindowVisible(menu_hwnd) }.as_bool(),
@@ -390,16 +440,8 @@ fn stabilize_tray_popups_avoids_redundant_setwindowpos_and_preserves_submenu_zor
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
-    let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let cls = w!("RuneTraySubmenuZOrderTestCls");
-    let wc = WNDCLASSEXW {
-        cbSize: size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(counting_popup_wnd_proc),
-        hInstance: hinst.into(),
-        lpszClassName: cls,
-        ..Default::default()
-    };
-    let _ = unsafe { RegisterClassExW(&wc) };
+    let hinst = register_popup_test_class(cls, Some(counting_popup_wnd_proc));
 
     let self_pid = unsafe { GetCurrentProcessId() };
     let mut tree_pids = HashSet::new();
@@ -408,41 +450,10 @@ fn stabilize_tray_popups_avoids_redundant_setwindowpos_and_preserves_submenu_zor
 
     let mon = query_monitor_bounds_near((400, 20));
     let menubar = ScreenRectPx::new(mon.left, mon.top, mon.right, mon.top + 42);
+    let topmost = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
 
-    let parent_menu = unsafe {
-        CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            cls,
-            w!("ParentMenu"),
-            WS_POPUP,
-            mon.left + 320,
-            mon.top + 14,
-            200,
-            260,
-            None,
-            None,
-            Some(hinst.into()),
-            None,
-        )
-    }
-    .expect("create parent_menu");
-    let child_submenu = unsafe {
-        CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            cls,
-            w!("ChildSubmenu"),
-            WS_POPUP,
-            mon.left + 510,
-            mon.top + 80,
-            180,
-            180,
-            None,
-            None,
-            Some(hinst.into()),
-            None,
-        )
-    }
-    .expect("create child_submenu");
+    let parent_menu = create_popup_test_window(topmost, cls, w!("ParentMenu"), (mon.left + 320, mon.top + 14, 200, 260), hinst);
+    let child_submenu = create_popup_test_window(topmost, cls, w!("ChildSubmenu"), (mon.left + 510, mon.top + 80, 180, 180), hinst);
 
     unsafe {
         let _ = ShowWindow(parent_menu, SW_SHOWNOACTIVATE);
@@ -523,9 +534,10 @@ fn stabilize_tray_popups_avoids_redundant_setwindowpos_and_preserves_submenu_zor
 
 #[test]
 fn real_win32_trackpopupmenu_32768_clamps_below_menubar_and_dismisses_modal_loop() {
+    use std::sync::OnceLock;
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, DestroyMenu, MF_STRING, TPM_LEFTALIGN, TPM_RETURNCMD,
-        TPM_TOPALIGN, TrackPopupMenu,
+        AppendMenuW, CreatePopupMenu, DestroyMenu, MF_STRING, MSGF_MENU, TPM_LEFTALIGN,
+        TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WM_ENTERIDLE,
     };
 
     let _serial = LIVE_TRAY_SINGLETON_TEST_LOCK
@@ -535,17 +547,48 @@ fn real_win32_trackpopupmenu_32768_clamps_below_menubar_and_dismisses_modal_loop
     const WM_OPEN_REAL_MENU: u32 = WM_APP + 0x81;
     const WM_QUIT_MENU_THREAD: u32 = WM_APP + 0x82;
 
+    static MENU_READY_TX: OnceLock<Mutex<Option<mpsc::SyncSender<()>>>> = OnceLock::new();
+
+    unsafe extern "system" fn real_menu_owner_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_ENTERIDLE
+            && wparam.0 == MSGF_MENU as usize
+            && let Ok(guard) = MENU_READY_TX.get_or_init(|| Mutex::new(None)).lock()
+            && let Some(ref ready_tx) = *guard
+        {
+            let _ = ready_tx.try_send(());
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    let (menu_ready_tx, menu_ready_rx) = mpsc::sync_channel::<()>(1);
+    *MENU_READY_TX.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(menu_ready_tx);
+
     let menu_exited = Arc::new(AtomicBool::new(false));
     let menu_exited_flag = Arc::clone(&menu_exited);
+    let (exited_tx, exited_rx) = mpsc::sync_channel::<()>(1);
     let (tx, rx) = mpsc::sync_channel::<u32>(1);
 
     let menu_thread = thread::spawn(move || {
         let tid = unsafe { GetCurrentThreadId() };
         let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let cls = w!("RuneRealMenuOwnerTestCls");
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(real_menu_owner_proc),
+            hInstance: hinst.into(),
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        let _ = unsafe { RegisterClassExW(&wc) };
         let owner = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW,
-                w!("STATIC"),
+                cls,
                 w!("RealMenuOwner"),
                 WS_POPUP,
                 0,
@@ -583,6 +626,7 @@ fn real_win32_trackpopupmenu_32768_clamps_below_menubar_and_dismisses_modal_loop
                     )
                 };
                 menu_exited_flag.store(true, Ordering::Release);
+                let _ = exited_tx.try_send(());
                 continue;
             }
             if msg.message == WM_QUIT_MENU_THREAD {
@@ -614,8 +658,12 @@ fn real_win32_trackpopupmenu_32768_clamps_below_menubar_and_dismisses_modal_loop
     }
 
     let mut clamped_menu_hwnd: Option<HWND> = None;
-    for _ in 0..30 {
-        thread::sleep(Duration::from_millis(15));
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while clamped_menu_hwnd.is_none() {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let _ = menu_ready_rx.recv_timeout(rem);
         let found = stabilize_tray_popups_with_pids(
             &tree_pids,
             Some(menubar),
@@ -630,10 +678,8 @@ fn real_win32_trackpopupmenu_32768_clamps_below_menubar_and_dismisses_modal_loop
                 break;
             }
         }
-        if clamped_menu_hwnd.is_some() {
-            break;
-        }
     }
+    *MENU_READY_TX.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
 
     let menu_hwnd = clamped_menu_hwnd.expect("real #32768 TrackPopupMenu window must appear");
     let mut rc = RECT::default();
@@ -656,11 +702,8 @@ fn real_win32_trackpopupmenu_32768_clamps_below_menubar_and_dismisses_modal_loop
         dismiss_gen,
     );
 
-    for _ in 0..30 {
-        if menu_exited.load(Ordering::Acquire) {
-            break;
-        }
-        thread::sleep(Duration::from_millis(15));
+    if !menu_exited.load(Ordering::Acquire) {
+        let _ = exited_rx.recv_timeout(Duration::from_millis(500));
     }
     assert!(
         menu_exited.load(Ordering::Acquire),
@@ -679,6 +722,7 @@ fn real_win32_trackpopupmenu_32768_clamps_below_menubar_and_dismisses_modal_loop
 /// window through `AttachThreadInput`, which ended the modal menu loop instantly).
 #[test]
 fn forwarded_right_click_keeps_native_trackpopupmenu_open() {
+    use std::sync::OnceLock;
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, DestroyMenu, MF_STRING, TPM_LEFTALIGN, TPM_RETURNCMD,
         TPM_TOPALIGN, TrackPopupMenu,
@@ -694,9 +738,15 @@ fn forwarded_right_click_keeps_native_trackpopupmenu_open() {
     static MENU_OPENED: AtomicBool = AtomicBool::new(false);
     static CB_SEEN: AtomicU32 = AtomicU32::new(0);
     static LAST_LP: AtomicIsize = AtomicIsize::new(0);
+    static MENU_OPENED_TX: OnceLock<Mutex<Option<mpsc::SyncSender<()>>>> = OnceLock::new();
+    static MENU_EXITED_TX: OnceLock<Mutex<Option<mpsc::SyncSender<()>>>> = OnceLock::new();
     CB_SEEN.store(0, Ordering::Release);
     MENU_EXITED.store(false, Ordering::Release);
     MENU_OPENED.store(false, Ordering::Release);
+    let (opened_tx, opened_rx) = mpsc::sync_channel::<()>(1);
+    let (exited_tx, exited_rx) = mpsc::sync_channel::<()>(1);
+    *MENU_OPENED_TX.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(opened_tx);
+    *MENU_EXITED_TX.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(exited_tx);
 
     unsafe extern "system" fn native_menu_owner_proc(
         hwnd: HWND,
@@ -717,6 +767,11 @@ fn forwarded_right_click_keeps_native_trackpopupmenu_open() {
                     // stale foreground window left by an earlier test's helper thread.
                 }
                 MENU_OPENED.store(true, Ordering::Release);
+                if let Ok(guard) = MENU_OPENED_TX.get_or_init(|| Mutex::new(None)).lock()
+                    && let Some(ref tx) = *guard
+                {
+                    let _ = tx.try_send(());
+                }
                 let _ = unsafe {
                     TrackPopupMenu(
                         hmenu,
@@ -729,6 +784,11 @@ fn forwarded_right_click_keeps_native_trackpopupmenu_open() {
                     )
                 };
                 MENU_EXITED.store(true, Ordering::Release);
+                if let Ok(guard) = MENU_EXITED_TX.get_or_init(|| Mutex::new(None)).lock()
+                    && let Some(ref tx) = *guard
+                {
+                    let _ = tx.try_send(());
+                }
                 unsafe {
                     let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
                     let _ = DestroyMenu(hmenu);
@@ -814,11 +874,8 @@ fn forwarded_right_click_keeps_native_trackpopupmenu_open() {
     .expect("right-click forwarding");
     assert_eq!(outcome, TrayClickOutcome::Delivered);
 
-    for _ in 0..40 {
-        if MENU_OPENED.load(Ordering::Acquire) {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
+    if !MENU_OPENED.load(Ordering::Acquire) {
+        let _ = opened_rx.recv_timeout(Duration::from_millis(500));
     }
     assert!(
         MENU_OPENED.load(Ordering::Acquire),
@@ -830,9 +887,9 @@ fn forwarded_right_click_keeps_native_trackpopupmenu_open() {
         LAST_LP.load(Ordering::Acquire)
     );
     // Let the stabilizer burst + session guard run their activation / clamping passes.
-    thread::sleep(Duration::from_millis(400));
+    let exited_early = exited_rx.recv_timeout(Duration::from_millis(400)).is_ok();
     assert!(
-        !MENU_EXITED.load(Ordering::Acquire) && tray_owner_thread_in_menu_mode(owner_raw),
+        !exited_early && !MENU_EXITED.load(Ordering::Acquire) && tray_owner_thread_in_menu_mode(owner_raw),
         "native #32768 menu must stay open after the forwarded right-click"
     );
 
@@ -848,12 +905,11 @@ fn forwarded_right_click_keeps_native_trackpopupmenu_open() {
             None,
         );
     }
-    for _ in 0..30 {
-        if MENU_EXITED.load(Ordering::Acquire) {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
+    if !MENU_EXITED.load(Ordering::Acquire) {
+        let _ = exited_rx.recv_timeout(Duration::from_millis(500));
     }
+    *MENU_OPENED_TX.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
+    *MENU_EXITED_TX.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
     unsafe {
         let _ = PostThreadMessageW(menu_tid, WM_QUIT, WPARAM(0), LPARAM(0));
     }
@@ -962,25 +1018,8 @@ fn non_topmost_submenu_zorder_hover_click_guard_isolation_and_frameless_main_win
         .unwrap_or_else(|e| e.into_inner());
     let _ = cancel_active_tray_popup_guard();
 
-    unsafe extern "system" fn test_popup_wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-    }
-
-    let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let cls = w!("RuneNonTopmostSubmenuZOrderCls");
-    let wc = WNDCLASSEXW {
-        cbSize: size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(test_popup_wnd_proc),
-        hInstance: hinst.into(),
-        lpszClassName: cls,
-        ..Default::default()
-    };
-    let _ = unsafe { RegisterClassExW(&wc) };
+    let hinst = register_popup_test_class(cls, Some(def_popup_test_wnd_proc));
 
     let self_pid = unsafe { GetCurrentProcessId() };
     let mut tree_pids = HashSet::new();
@@ -988,41 +1027,10 @@ fn non_topmost_submenu_zorder_hover_click_guard_isolation_and_frameless_main_win
     let baseline = snapshot_tray_visible_hwnds_with_pids(&tree_pids);
     let mon = query_monitor_bounds_near((400, 20));
     let menubar = ScreenRectPx::new(mon.left, mon.top, mon.right, mon.top + 42);
+    let non_topmost = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
-    let parent_menu = unsafe {
-        CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            cls,
-            w!("NonTopmostParentMenu"),
-            WS_POPUP,
-            mon.left + 320,
-            mon.top + 14,
-            200,
-            260,
-            None,
-            None,
-            Some(hinst.into()),
-            None,
-        )
-    }
-    .expect("create non-topmost parent_menu");
-    let child_submenu = unsafe {
-        CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            cls,
-            w!("NonTopmostChildSubmenu"),
-            WS_POPUP,
-            mon.left + 510,
-            mon.top + 80,
-            180,
-            180,
-            None,
-            None,
-            Some(hinst.into()),
-            None,
-        )
-    }
-    .expect("create non-topmost child_submenu");
+    let parent_menu = create_popup_test_window(non_topmost, cls, w!("NonTopmostParentMenu"), (mon.left + 320, mon.top + 14, 200, 260), hinst);
+    let child_submenu = create_popup_test_window(non_topmost, cls, w!("NonTopmostChildSubmenu"), (mon.left + 510, mon.top + 80, 180, 180), hinst);
 
     unsafe {
         let _ = ShowWindow(parent_menu, SW_SHOWNOACTIVATE);
@@ -1218,25 +1226,8 @@ fn stabilize_tray_popups_with_icon_centers_invading_popup_below_menubar_without_
         .lock()
         .unwrap_or_else(|e| e.into_inner());
 
-    unsafe extern "system" fn noop_popup_wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-    }
-
-    let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let cls = w!("RuneStabilizeIconAlignTestCls");
-    let wc = WNDCLASSEXW {
-        cbSize: size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(noop_popup_wnd_proc),
-        hInstance: hinst.into(),
-        lpszClassName: cls,
-        ..Default::default()
-    };
-    let _ = unsafe { RegisterClassExW(&wc) };
+    let hinst = register_popup_test_class(cls, Some(def_popup_test_wnd_proc));
 
     let self_pid = unsafe { GetCurrentProcessId() };
     let tree_pids = HashSet::from([self_pid]);
@@ -1246,23 +1237,8 @@ fn stabilize_tray_popups_with_icon_centers_invading_popup_below_menubar_without_
     let menubar = ScreenRectPx::new(mon.left, mon.top, mon.right, mon.top + 42);
     let icon = ScreenRectPx::new(mon.left + 788, mon.top, mon.left + 812, mon.top + 42); // cx = mon.left + 800
 
-    let popup = unsafe {
-        CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            cls,
-            w!("MisplacedMenu"),
-            WS_POPUP,
-            mon.left + 100,
-            mon.top + 10,
-            200,
-            240,
-            None,
-            None,
-            Some(hinst.into()),
-            None,
-        )
-    }
-    .expect("create popup");
+    let topmost = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+    let popup = create_popup_test_window(topmost, cls, w!("MisplacedMenu"), (mon.left + 100, mon.top + 10, 200, 240), hinst);
     unsafe {
         let _ = ShowWindow(popup, SW_SHOWNOACTIVATE);
     }
@@ -1297,66 +1273,18 @@ fn stabilize_tray_hover_popups_clamps_detected_baseline_flyout_below_menubar() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
 
-    unsafe extern "system" fn test_def_wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-    }
-
-    let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let cls = w!("RuneHoverBaselineClampTestCls");
-    let wc = WNDCLASSEXW {
-        cbSize: size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(test_def_wnd_proc),
-        hInstance: hinst.into(),
-        lpszClassName: cls,
-        ..Default::default()
-    };
-    let _ = unsafe { RegisterClassExW(&wc) };
+    let hinst = register_popup_test_class(cls, Some(def_popup_test_wnd_proc));
 
     let mon = query_monitor_bounds_near((400, 20));
     let menubar = ScreenRectPx::new(mon.left, mon.top, mon.right, mon.top + 42);
     let icon = ScreenRectPx::new(mon.left + 788, mon.top, mon.left + 812, mon.top + 42);
+    let topmost = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
 
     // Simulate a reusable hover flyout window stuck at the very top edge (`y == mon.top`)
     // plus an unrelated pre-existing floating sticker that must stay untouched.
-    let reused_flyout = unsafe {
-        CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            cls,
-            w!("ReusedHoverFlyout"),
-            WS_POPUP,
-            mon.left + 700,
-            mon.top,
-            240,
-            180,
-            None,
-            None,
-            Some(hinst.into()),
-            None,
-        )
-    }
-    .expect("create reused hover flyout");
-    let unrelated_sticker = unsafe {
-        CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            cls,
-            w!("UnrelatedSticker"),
-            WS_POPUP,
-            mon.left + 200,
-            mon.top,
-            180,
-            140,
-            None,
-            None,
-            Some(hinst.into()),
-            None,
-        )
-    }
-    .expect("create unrelated sticker");
+    let reused_flyout = create_popup_test_window(topmost, cls, w!("ReusedHoverFlyout"), (mon.left + 700, mon.top, 240, 180), hinst);
+    let unrelated_sticker = create_popup_test_window(topmost, cls, w!("UnrelatedSticker"), (mon.left + 200, mon.top, 180, 140), hinst);
     unsafe {
         let _ = ShowWindow(reused_flyout, SW_SHOWNOACTIVATE);
         let _ = ShowWindow(unrelated_sticker, SW_SHOWNOACTIVATE);

@@ -1,0 +1,41 @@
+[package]
+name = "feat-widgets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Layer 3 vertical feature crate for Desktop Widgets (sandbox runtime host, desktop canvas UI, Smart Stack, gallery/workshop host, and settings contributor)."
+
+[features]
+default = []
+dev-tooling = []
+
+[dependencies]
+macos-kit = { workspace = true }
+macos-optical = { workspace = true }
+nano-config = { workspace = true }
+nano-core = { workspace = true }
+nano-i18n = { workspace = true }
+nano-shell-api = { workspace = true }
+notify = { workspace = true }
+rune = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+shell-compositor = { workspace = true }
+shell-island-core = { workspace = true }
+shell-sysmon = { workspace = true }
+shell-ui = { workspace = true }
+shell-widget-ir = { workspace = true }
+shell-widgets = { workspace = true }
+shell-win32 = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

@@ -108,7 +108,8 @@ fn push_secondary_app_window_specs(
     launch_cfg: &StartupLaunchConfig,
     runtime: &Arc<ShellRuntime>,
     hosts: &ShellHostBundle,
-    desktop_widgets_controller: &Arc<Mutex<crate::widgets::DesktopWidgetsController>>,
+    #[cfg(feature = "feat-widgets")]
+    desktop_widgets_host: &crate::features::widgets_bridge::WidgetsHostHandle,
 ) {
     windows.push(crate::settings_window::window_spec(
         runtime,
@@ -127,10 +128,11 @@ fn push_secondary_app_window_specs(
     ) {
         windows.push(spec);
     }
+    #[cfg(feature = "feat-widgets")]
     windows.push(crate::settings_window::gallery_spec(
         runtime,
         launch_cfg.targeted_window.as_deref() == Some("widget_library"),
-        desktop_widgets_controller,
+        desktop_widgets_host,
     ));
     windows.push(crate::apps_launcher::add_apps_dialog_spec(
         runtime,
@@ -149,7 +151,7 @@ fn push_secondary_app_window_specs(
         is_headless,
         launch_cfg.targeted_window.as_deref() == Some("radial_menu"),
     ));
-    windows.push(crate::files_window::window_spec(
+    if let Some(spec) = crate::features::files_bridge::build_files_window(
         runtime,
         launch_cfg.targeted_window.as_deref() == Some("files"),
         (
@@ -158,7 +160,9 @@ fn push_secondary_app_window_specs(
         ),
         is_headless,
         launch_cfg.targeted_scene.as_deref(),
-    ));
+    ) {
+        windows.push(spec);
+    }
     windows.extend(crate::features::archive_bridge::build_archive_windows(
         runtime,
         launch_cfg.targeted_window.as_deref() == Some("archive"),
@@ -194,7 +198,8 @@ pub(super) fn build_all_window_specs(
     let runtime = surface.runtime;
     let volume_hud_controller = surface.volume_hud_controller;
     let toast_banner_controller = surface.toast_banner_controller;
-    let desktop_widgets_controller = surface.desktop_widgets_controller;
+    #[cfg(feature = "feat-widgets")]
+    let desktop_widgets_host = surface.desktop_widgets_host;
 
     let menubar_window = build_menubar_window_spec(
         surface.menubar_app,
@@ -257,7 +262,8 @@ pub(super) fn build_all_window_specs(
         launch_cfg,
         &runtime,
         hosts,
-        &desktop_widgets_controller,
+        #[cfg(feature = "feat-widgets")]
+        &desktop_widgets_host,
     );
     if let Some(tb_app) = toast_banner_app {
         let toast_banner_window = WindowSpec::from_app("toast_banner", tb_app)
@@ -270,12 +276,12 @@ pub(super) fn build_all_window_specs(
             .boxed();
         windows.push(toast_banner_window);
     }
-    windows.push(crate::widgets::build_desktop_widgets_window_spec(
+    #[cfg(feature = "feat-widgets")]
+    windows.push(crate::features::widgets_bridge::build_desktop_widgets_window_spec(
         is_headless,
         use_layout_px,
         surface.desktop_widgets_app,
-        &runtime,
-        &desktop_widgets_controller,
+        &desktop_widgets_host,
         extract_win32_hwnd,
     ));
     windows.push(crate::island_window::build_island_window_spec(

@@ -56,12 +56,7 @@ fn main() {
     if let Some(code) = shell_win32::dispatch_win_key_relay_helper() {
         std::process::exit(code);
     }
-    if let Some(watchdog_pid) =
-        os_services::stage_manager::shm_watchdog::parse_watchdog_arg_from_env()
-    {
-        os_services::stage_manager::shm_watchdog::run_watchdog_child(watchdog_pid);
-        return;
-    }
+    shell_app::features::stage_manager_bridge::try_run_watchdog_child_from_env();
     startup_metrics::mark_process_start();
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();

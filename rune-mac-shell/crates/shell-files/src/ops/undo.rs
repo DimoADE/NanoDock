@@ -208,17 +208,18 @@ fn execute_undo(record: &UndoRecord) -> io::Result<()> {
                 }
             }
 
-            // 2. Restore overwritten targets from backups when unmodified since the copy.
-            for entry in overwritten.iter().rev() {
-                restore_overwritten_copy_target(entry)?;
-            }
-
-            // 3. Remove newly created directories only when empty (preserving user-added files).
+            // 2. Remove newly created directories bottom-up when empty so overwritten targets
+            //    that were replaced by a nested directory tree become removable/restorable.
             for dir in created_dirs.iter().rev() {
                 if !dir.exists() {
                     continue;
                 }
                 ignore_dir_not_empty(fs::remove_dir(dir))?;
+            }
+
+            // 3. Restore overwritten targets from backups when unmodified since the copy.
+            for entry in overwritten.iter().rev() {
+                restore_overwritten_copy_target(entry)?;
             }
             Ok(())
         }

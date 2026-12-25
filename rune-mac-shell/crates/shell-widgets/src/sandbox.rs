@@ -1,17 +1,19 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use rune_script::alloc::limit;
 use rune_script::runtime::{Object, VmError, budget};
-use rune_script::{ToValue, Value, Vm};
+use rune_script::{Value, Vm};
 use shell_widget_ir::{
     KeyedWidgetNode, StackFrame, TrapKind, WidgetNode, WidgetRuntimeTrap, WidgetSize,
     WidgetStressKind, WidgetTree,
 };
 
 use crate::compiler::CompiledWidget;
-use crate::host::context::{StdoutCaptureGuard, enter_exec_ctx};
+use crate::host::context::{StdoutCaptureGuard, enter_exec_ctx, obj_insert};
+use crate::host::storage::namespace_key;
 use crate::host::{HostAction, HostExecContext, HostLogBuffer, HostTelemetrySnapshot, SwrNetService, WidgetKvStore};
 use crate::ir_decode::decode_widget_tree;
 
@@ -46,23 +48,39 @@ pub struct SandboxEvalRequest<'a> {
 }
 
 /// Evaluates `on_action(ctx, slot_id)` (when `action_slot` is `Some`) followed by `render(ctx)`
-/// inside strict instruction budget (`250k`) + heap allocation (`4 MiB`) bounds.
+/// inside strict instruction budget (`250k`) + heap allocation (`4 MiB`) bounds using the default
+/// built-in KV namespace.
 pub fn eval_widget_sandboxed(req: SandboxEvalRequest<'_>) -> SandboxEvalResult {
-    eval_with_vm(req, &mut None)
+    eval_with_vm_and_source(req, &mut None, None)
+}
+
+/// Evaluates a widget inside strict sandbox bounds while binding KV storage to the isolated
+/// `(source_dir, manifest.id)` namespace (`None` = built-in, `Some(dir)` = third-party disk dir).
+pub fn eval_widget_sandboxed_with_source(
+    req: SandboxEvalRequest<'_>,
+    source_dir: Option<&Path>,
+) -> SandboxEvalResult {
+    eval_with_vm_and_source(req, &mut None, source_dir)
 }
 
 /// Each worker slot owns its VM. Rebuild it on a unit change or after a trap.
-pub(crate) fn eval_with_vm(req: SandboxEvalRequest<'_>, cached: &mut Option<Vm>) -> SandboxEvalResult {
+pub(crate) fn eval_with_vm_and_source(
+    req: SandboxEvalRequest<'_>,
+    cached: &mut Option<Vm>,
+    source_dir: Option<&Path>,
+) -> SandboxEvalResult {
     let start = Instant::now();
     let actions_out = Arc::new(Mutex::new(Vec::new()));
     let locale = req.telemetry.locale.clone();
     let dark_mode = req.telemetry.dark_mode;
     let reduce_transparency = req.telemetry.reduce_transparency;
+    let kv_namespace = namespace_key(source_dir, &req.compiled.manifest.id);
     let exec_ctx = HostExecContext {
         instance_id: req.instance_id,
         generation: req.generation,
         dev_mode: req.dev_mode,
         manifest: Arc::clone(&req.compiled.manifest),
+        kv_namespace,
         telemetry: req.telemetry,
         settings: req.settings,
         actions_out: Arc::clone(&actions_out),
@@ -268,27 +286,15 @@ fn build_script_ctx_object(
 ) -> Object {
     let (w, h) = size.dimensions_dip();
     let mut obj = Object::new();
-    let _ = obj.insert(
-        "size".try_into().unwrap(),
-        size.as_str_id().to_value().unwrap(),
-    );
-    let _ = obj.insert("width".try_into().unwrap(), (w as f64).to_value().unwrap());
-    let _ = obj.insert("height".try_into().unwrap(), (h as f64).to_value().unwrap());
-    let _ = obj.insert(
-        "instance_id".try_into().unwrap(),
-        (instance_id as i64).to_value().unwrap(),
-    );
-    let _ = obj.insert(
-        "generation".try_into().unwrap(),
-        (generation as i64).to_value().unwrap(),
-    );
-    let _ = obj.insert("dev_mode".try_into().unwrap(), dev_mode.to_value().unwrap());
-    let _ = obj.insert("locale".try_into().unwrap(), locale.to_value().unwrap());
-    let _ = obj.insert("dark_mode".try_into().unwrap(), dark_mode.to_value().unwrap());
-    let _ = obj.insert(
-        "reduce_transparency".try_into().unwrap(),
-        reduce_transparency.to_value().unwrap(),
-    );
+    obj_insert(&mut obj, "size", size.as_str_id());
+    obj_insert(&mut obj, "width", w as f64);
+    obj_insert(&mut obj, "height", h as f64);
+    obj_insert(&mut obj, "instance_id", instance_id as i64);
+    obj_insert(&mut obj, "generation", generation as i64);
+    obj_insert(&mut obj, "dev_mode", dev_mode);
+    obj_insert(&mut obj, "locale", locale);
+    obj_insert(&mut obj, "dark_mode", dark_mode);
+    obj_insert(&mut obj, "reduce_transparency", reduce_transparency);
     obj
 }
 

@@ -409,12 +409,14 @@ fn build_island_callbacks(
             }
         })),
         on_open_workshop: Some(Arc::new(move || {
-            if let Some(rt) = rt_workshop.upgrade()
-                && let Some(widgets) = crate::widgets::resolve_widgets_controller(&rt)
-                && let Ok(ctrl) = widgets.lock()
+            #[cfg(feature = "feat-widgets")]
+            if rt_workshop.upgrade().is_some()
+                && let Some(host) = crate::features::widgets_bridge::active_widgets_handle()
             {
-                ctrl.open_gallery_workshop(&rt);
+                host.open_gallery_workshop();
             }
+            #[cfg(not(feature = "feat-widgets"))]
+            let _ = &rt_workshop;
         })),
         on_recall_all_detached: Some(Arc::new(move || {
             if let Some(rt) = rt_recall.upgrade() {

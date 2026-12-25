@@ -59,7 +59,8 @@ struct BootstrapContext {
     hud_boot: Arc<Mutex<VolumeHudController>>,
     hud_vis_boot: Arc<AtomicBool>,
     toast_banner_boot: Option<Arc<Mutex<ToastBannerController>>>,
-    widgets_boot: Arc<Mutex<crate::widgets::DesktopWidgetsController>>,
+    #[cfg(feature = "feat-widgets")]
+    widgets_boot: crate::features::widgets_bridge::WidgetsHostHandle,
     spotlight_hotkey: HotkeySpec,
     benchmark_startup_ms: Option<u64>,
     enforce_menubar_workarea: bool,
@@ -104,7 +105,8 @@ pub(super) fn spawn_post_frame0_bootstrap(
         hud_boot: Arc::clone(&surface.volume_hud_controller),
         hud_vis_boot: Arc::clone(&surface.volume_hud_visible),
         toast_banner_boot: surface.toast_banner_controller.clone(),
-        widgets_boot: Arc::clone(&surface.desktop_widgets_controller),
+        #[cfg(feature = "feat-widgets")]
+        widgets_boot: surface.desktop_widgets_host.clone(),
         spotlight_hotkey: launch_cfg.spotlight_hotkey.clone(),
         benchmark_startup_ms: launch_cfg.benchmark_startup_ms,
         enforce_menubar_workarea: launch_cfg.enforce_menubar_workarea,
@@ -159,11 +161,16 @@ fn start_desktop_widgets_service(ctx: &BootstrapContext, services_arc: &Arc<Mute
     if ctx.stop_boot.load(Ordering::Acquire) {
         return;
     }
-    if let Ok(mut ctrl) = ctx.widgets_boot.lock() {
-        ctrl.start_worker(Arc::clone(&ctx.rt_boot), Arc::clone(&ctx.widgets_boot));
+    #[cfg(feature = "feat-widgets")]
+    {
+        ctx.widgets_boot.start_worker();
     }
     let settings = crate::settings_window::start_hotkey(&ctx.rt_boot);
-    let widget_dev = crate::widgets::start_widget_dev_hotkey(Arc::clone(&ctx.rt_boot), Arc::clone(&ctx.widgets_boot));
+    #[cfg(feature = "feat-widgets")]
+    let widget_dev =
+        crate::features::widgets_bridge::start_widget_dev_hotkey(ctx.widgets_boot.clone());
+    #[cfg(not(feature = "feat-widgets"))]
+    let widget_dev = None;
     let folder_handler = LiveServices::start_folder_handler(&ctx.rt_boot);
     let shortcuts = crate::shortcuts::bootstrap_shortcuts(&ctx.rt_boot, &ctx.pop_boot, &ctx.sp_boot, &ctx.spotlight_hotkey.label);
     crate::features::archive_bridge::start_live_ipc_server(&ctx.rt_boot);
@@ -912,12 +919,12 @@ fn start_genie_services(ctx: &BootstrapContext, services_arc: &Arc<Mutex<LiveSer
             let rt_genie = Arc::clone(&ctx.rt_boot);
             match GenieMinimizeHook::start_without_mouse_ll(
                 Arc::clone(&anim_disabled_flag),
-                move |trigger| {
+                move |mut trigger| {
                     if rt_genie.are_window_animations_disabled() { return; }
-                    if let Some(sm) = rt_genie.stage_manager_handle().filter(|sm| sm.is_enabled_and_should_handle_minimize(trigger.hwnd)) {
-                        if let Some(s) = trigger.snapshot {
-                            sm.supply_pre_minimize_snapshot(trigger.hwnd, s.bgra, s.width, s.height);
-                        }
+                    if crate::features::stage_manager_bridge::try_intercept_genie_minimize(
+                        &rt_genie,
+                        &mut trigger,
+                    ) {
                         return;
                     }
                     // An explicit Dock / menu Genie session already owns this window.

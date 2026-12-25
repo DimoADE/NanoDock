@@ -33,10 +33,9 @@ pub fn apply_locale_everywhere(
     runtime.set_locale(locale);
     runtime.sync_search_appearance();
 
-    if let Some(wc) = crate::widgets::resolve_widgets_controller(runtime)
-        && let Ok(mut ctrl) = wc.lock()
-    {
-        ctrl.refresh_locale(locale, runtime);
+    #[cfg(feature = "feat-widgets")]
+    if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+        host.refresh_locale(locale);
     }
 
     SpotlightController::refresh_locale_arc(spotlight, locale, runtime);

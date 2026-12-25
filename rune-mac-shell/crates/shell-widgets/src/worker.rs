@@ -16,8 +16,9 @@ use shell_widget_ir::{
 
 use crate::builtins::find_builtin_source;
 use crate::compiler::{CompiledWidget, compile_widget_source};
+use crate::host::storage::namespace_key;
 use crate::host::{HostAction, HostLogBuffer, HostTelemetrySnapshot, SwrNetService, WidgetKvStore};
-use crate::sandbox::{SandboxEvalRequest, eval_with_vm};
+use crate::sandbox::{SandboxEvalRequest, eval_with_vm_and_source};
 
 const HOT_RELOAD_DEBOUNCE: Duration = Duration::from_millis(100);
 const MAX_COMPILED_CACHE_ENTRIES: usize = 64;
@@ -93,6 +94,7 @@ struct InstanceSlot {
     last_published_gen: u64,
     wake_seq: u64,
     compiled: Option<Arc<CompiledWidget>>,
+    kv_source_dir: Option<PathBuf>,
     vm: Option<rune_script::Vm>,
     compile_errors: Vec<WidgetCompileError>,
     dirty_reload: bool,
@@ -466,14 +468,23 @@ fn handle_clear_kv(
     batch: &mut Vec<WidgetInstanceUpdate>,
 ) {
     state.kv_store.clear_widget(widget_id);
+    state.kv_store.clear_widget_namespaced(None, widget_id);
     let ids: Vec<u64> = state
         .instances
         .iter()
-        .filter(|(_, s)| s.spec.widget_id == widget_id)
+        .filter(|(_, s)| {
+            s.spec.widget_id == widget_id
+                || s.compiled.as_ref().is_some_and(|c| c.manifest.id == widget_id)
+        })
         .map(|(id, _)| *id)
         .collect();
     for id in ids {
         if let Some(slot) = state.instances.get_mut(&id) {
+            if let Some(c) = &slot.compiled {
+                state
+                    .kv_store
+                    .clear_widget_namespaced(slot.kv_source_dir.as_deref(), &c.manifest.id);
+            }
             slot.logs
                 .push_info("dev", format!("KV cleared for `{widget_id}`"));
         }
@@ -630,6 +641,7 @@ fn mount_instance(
         last_published_gen: 0,
         wake_seq: 0,
         compiled: None,
+        kv_source_dir: None,
         vm: None,
         compile_errors: Vec::new(),
         dirty_reload: true,
@@ -736,7 +748,9 @@ fn drain_due_wakes(state: &mut WorkerState, batch: &mut Vec<WidgetInstanceUpdate
         if top.deadline > now {
             break;
         }
-        let item = state.wake_heap.pop().unwrap().0;
+        let Some(Reverse(item)) = state.wake_heap.pop() else {
+            break;
+        };
         let Some(slot) = state.instances.get(&item.instance_id) else {
             continue;
         };
@@ -771,6 +785,17 @@ fn compile_slot(slot: &mut InstanceSlot, dev_mode: bool, cache: &mut CompiledCac
             snippet_lines: Vec::new(),
         }];
         return;
+    };
+
+    let is_builtin = find_builtin_source(&slot.spec.widget_id).is_some_and(|b| b == src);
+    slot.kv_source_dir = if is_builtin {
+        None
+    } else {
+        slot.spec
+            .script_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
     };
 
     let cache_key = (
@@ -839,7 +864,7 @@ fn evaluate_slot(
             logs: slot.logs.clone(),
             action_slot,
         };
-        let eval = eval_with_vm(request, &mut slot.vm);
+        let eval = eval_with_vm_and_source(request, &mut slot.vm, slot.kv_source_dir.as_deref());
         slot.last_eval_at = Instant::now();
 
         let mut tree = eval.tree;
@@ -901,6 +926,7 @@ fn evaluate_slot(
         slot.last_tree = tree.clone();
         slot.last_dev_log_count = log_count;
 
+        let kv_ns = namespace_key(slot.kv_source_dir.as_deref(), &compiled.manifest.id);
         let dev_snapshot = logs_snapshot.map(|logs| WidgetDevSnapshot {
             instance_id,
             widget_id: slot.spec.widget_id.clone(),
@@ -909,7 +935,7 @@ fn evaluate_slot(
             health: health.clone(),
             ui_issues: Vec::new(),
             logs,
-            kv_bytes: kv_store.bytes_used(&compiled.manifest.id),
+            kv_bytes: kv_store.bytes_used(&kv_ns),
             active_override: slot.dev_override.clone(),
         });
 

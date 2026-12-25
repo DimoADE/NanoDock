@@ -1270,6 +1270,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "feat-files"
+version = "0.3.0"
+dependencies = [
+ "image",
+ "macos-kit",
+ "macos-optical",
+ "nano-config",
+ "nano-core",
+ "nano-i18n",
+ "nano-shell-api",
+ "rune 0.0.1",
+ "serde",
+ "serde_json",
+ "shell-files",
+ "shell-ui",
+ "shell-win32",
+ "windows",
+]
+
+[[package]]
 name = "feat-search"
 version = "0.3.0"
 dependencies = [
@@ -1291,6 +1311,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "feat-stage-manager"
+version = "0.3.0"
+dependencies = [
+ "arc-swap",
+ "bytemuck",
+ "crossbeam-channel",
+ "macos-kit",
+ "macos-optical",
+ "nano-config",
+ "nano-core",
+ "nano-i18n",
+ "nano-shell-api",
+ "png",
+ "pollster 0.4.0",
+ "rune 0.0.1",
+ "serde",
+ "serde_json",
+ "shell-compositor",
+ "shell-ui",
+ "shell-win32",
+ "wgpu",
+ "windows",
+ "windows-core 0.62.2",
+]
+
+[[package]]
 name = "feat-sysmon"
 version = "0.3.0"
 dependencies = [
@@ -1307,6 +1353,30 @@ dependencies = [
  "shell-win32",
  "windows",
  "windows-core 0.62.2",
+]
+
+[[package]]
+name = "feat-widgets"
+version = "0.3.0"
+dependencies = [
+ "macos-kit",
+ "macos-optical",
+ "nano-config",
+ "nano-core",
+ "nano-i18n",
+ "nano-shell-api",
+ "notify",
+ "rune 0.0.1",
+ "serde",
+ "serde_json",
+ "shell-compositor",
+ "shell-island-core",
+ "shell-sysmon",
+ "shell-ui",
+ "shell-widget-ir",
+ "shell-widgets",
+ "shell-win32",
+ "windows",
 ]
 
 [[package]]
@@ -2245,7 +2315,7 @@ dependencies = [
  "blake3",
  "bytemuck",
  "log",
- "pollster",
+ "pollster 1.0.3",
  "rune 0.0.1",
  "windows",
 ]
@@ -3335,6 +3405,12 @@ dependencies = [
 
 [[package]]
 name = "pollster"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
+
+[[package]]
+name = "pollster"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e9b9cf600136f5b976fbc5727d58c26e1ecab8ee23088d44ef1c7af793550ab"
@@ -3630,7 +3706,7 @@ dependencies = [
  "objc2-metal 0.3.2",
  "parley",
  "png",
- "pollster",
+ "pollster 1.0.3",
  "procwatch",
  "raw-window-handle",
  "rune-core 0.0.1",
@@ -3774,7 +3850,7 @@ version = "0.0.1"
 dependencies = [
  "bytemuck",
  "objc2 0.6.5",
- "pollster",
+ "pollster 1.0.3",
  "rune-core 0.0.1",
  "rune-staging",
  "wayland-client",
@@ -3835,7 +3911,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-io-surface",
  "objc2-metal 0.3.2",
- "pollster",
+ "pollster 1.0.3",
  "rune-core 0.0.1",
  "rune-gpu",
  "rune-image",
@@ -4290,8 +4366,11 @@ dependencies = [
  "feat-appmgr",
  "feat-archive",
  "feat-capture",
+ "feat-files",
  "feat-search",
+ "feat-stage-manager",
  "feat-sysmon",
+ "feat-widgets",
  "image",
  "libmimalloc-sys",
  "macos-optical",
@@ -4408,7 +4487,7 @@ dependencies = [
  "macos-kit",
  "macos-optical",
  "png",
- "pollster",
+ "pollster 1.0.3",
  "rune 0.0.1",
  "shell-ui",
  "wgpu",

@@ -121,6 +121,7 @@ impl WindowEcologyState {
                 })
                 .collect();
             runtime.sync_island_ecology(&self.cached_fs_vec, &maximized_monitors);
+            #[cfg(feature = "feat-widgets")]
             for (_key, wake, _) in runtime.desktop_widgets_surfaces_snapshot() {
                 let dw_hwnd = wake.hwnd();
                 if dw_hwnd != 0

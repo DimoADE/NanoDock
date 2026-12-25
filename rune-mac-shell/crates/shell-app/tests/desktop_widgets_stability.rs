@@ -1,20 +1,27 @@
 //! Regression & concurrency stress tests proving desktop widgets are deadlock-free across
 //! background workers + simulated UI thread ticks, merge `force_zorder_check` cleanly,
 //! clamp coordinates on display layout changes, and are excluded by Stage Manager eligibility.
+#![cfg(all(feature = "feat-widgets", feature = "feat-stage-manager"))]
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use shell_app::layout::compute_shell_layout;
-use shell_app::os_services::stage_manager::filter::{
+use feat_stage_manager::host::filter::{
     WindowEligibility, WindowFilterInput, classify_window_eligibility,
 };
+use feat_widgets::{
+    DesktopWidgetsController, DesktopWidgetsState, WidgetsHostBridge, WidgetsHostHandle,
+    desktop_widgets_view,
+};
+use rune::{App, AppHandle, AppSpec};
+use shell_app::features::widgets_bridge::{
+    ShellRuntimeWidgetsBridge, register_widgets_handle,
+};
+use shell_app::layout::compute_shell_layout;
 use shell_app::popovers;
 use shell_app::state::{ShellRuntime, UiIconStore};
-use shell_app::widgets::{self, DesktopWidgetsController};
-use rune::{App, AppSpec};
 use shell_compositor::{DesktopWidgetsSurfaceTarget, DesktopWidgetsSurfaceWakeHandle, RectPx};
 use shell_ui::{
     CONTROL_CENTER_TOTAL_HEIGHT_DIP, CONTROL_CENTER_WIDTH_DIP, DOCK_WINDOW_HEIGHT_DIP, DockState,
@@ -89,9 +96,31 @@ fn build_headless_runtime() -> (Arc<ShellRuntime>, TempFilesGuard) {
     (runtime, TempFilesGuard(vec![settings_path, pins_path]))
 }
 
+fn default_test_widgets_state() -> DesktopWidgetsState {
+    DesktopWidgetsState::new([0.0, 0.0, 1280.0, 800.0], true, false)
+}
+
+fn build_test_widgets_app(
+    work_area_dip: [f32; 4],
+    dark: bool,
+    reduce_transparency: bool,
+) -> (App<DesktopWidgetsState>, AppHandle<DesktopWidgetsState>) {
+    let app = App::new(AppSpec::new(
+        "Test Desktop Widgets",
+        (work_area_dip[2].max(800.0), work_area_dip[3].max(600.0)),
+        default_test_widgets_state,
+        desktop_widgets_view,
+    ))
+    .init(move || DesktopWidgetsState::new(work_area_dip, dark, reduce_transparency));
+    let handle = app.handle();
+    (app, handle)
+}
+
 #[test]
 fn desktop_widgets_concurrent_workers_and_ui_pump_never_deadlock() {
     let (runtime, _guard) = build_headless_runtime();
+    let bridge: Arc<dyn WidgetsHostBridge> =
+        Arc::new(ShellRuntimeWidgetsBridge::new(Arc::clone(&runtime), None));
     let ctrl = Arc::new(Mutex::new(DesktopWidgetsController::new(
         true,
         false,
@@ -109,14 +138,14 @@ fn desktop_widgets_concurrent_workers_and_ui_pump_never_deadlock() {
     // 1. Telemetry background ticker thread
     {
         let c = Arc::clone(&ctrl);
-        let rt = Arc::clone(&runtime);
+        let b = Arc::clone(&bridge);
         let s = Arc::clone(&stop);
         handles.push(std::thread::spawn(move || {
             for _ in 0..500 {
                 if s.load(Ordering::Acquire) {
                     break;
                 }
-                DesktopWidgetsController::push_telemetry_from_background(&c, &rt);
+                DesktopWidgetsController::push_telemetry_from_background(&c, b.as_ref());
             }
         }));
     }
@@ -167,7 +196,7 @@ fn desktop_widgets_concurrent_workers_and_ui_pump_never_deadlock() {
     // 4. Locale toggle thread
     {
         let c = Arc::clone(&ctrl);
-        let rt = Arc::clone(&runtime);
+        let b = Arc::clone(&bridge);
         let s = Arc::clone(&stop);
         handles.push(std::thread::spawn(move || {
             for idx in 0..500 {
@@ -180,7 +209,7 @@ fn desktop_widgets_concurrent_workers_and_ui_pump_never_deadlock() {
                     } else {
                         shell_ui::UiLocale::ZhCn
                     };
-                    guard.refresh_locale(next_loc, &rt);
+                    guard.refresh_locale(next_loc, b.as_ref());
                 }
                 std::thread::yield_now();
             }
@@ -303,19 +332,22 @@ fn make_display_desc(
 
 #[test]
 fn three_monitor_mixed_dpi_gallery_drag_cross_monitor_merge_and_hotplug_persistence() {
+    use feat_widgets::host::drag_handoff::handle_popover_widget_drag_event;
+    use feat_widgets::host::layout_store::monitor_key_for_descriptor;
+    use feat_widgets::host::monitor_surfaces::SecondaryWidgetSurfaceEntry;
     use popovers::PopoverController;
     use shell_ui::{PopoverWidgetDragEvent, PopoverWidgetDragSource};
     use shell_widget_ir::WidgetSize;
-    use widgets::drag_handoff::handle_popover_widget_drag_event;
-    use widgets::layout_store::monitor_key_for_descriptor;
-    use widgets::monitor_surfaces::SecondaryWidgetSurfaceEntry;
-    use widgets::window_wire::build_desktop_widgets_app;
 
     let (runtime, _guard) = build_headless_runtime();
     let popovers = Arc::new(Mutex::new(PopoverController::new(
         "Alt+Space".to_string(),
         false,
     )));
+    let bridge: Arc<dyn WidgetsHostBridge> = Arc::new(ShellRuntimeWidgetsBridge::new(
+        Arc::clone(&runtime),
+        Some(&popovers),
+    ));
 
     // Exact 3-monitor mixed-DPI layout:
     // Primary Right: (0, 0) 2560x1600 @ 150% DPI
@@ -330,9 +362,9 @@ fn three_monitor_mixed_dpi_gallery_drag_cross_monitor_merge_and_hotplug_persiste
     let left_work = [0.0, 0.0, 1920.0, 1080.0];
     let bottom_work = [0.0, 0.0, 2560.0, 1440.0];
 
-    let (_p_app, p_handle) = build_desktop_widgets_app(false, primary_work, true, false);
-    let (_l_app, l_handle) = build_desktop_widgets_app(false, left_work, true, false);
-    let (_b_app, b_handle) = build_desktop_widgets_app(false, bottom_work, true, false);
+    let (_p_app, p_handle) = build_test_widgets_app(primary_work, true, false);
+    let (_l_app, l_handle) = build_test_widgets_app(left_work, true, false);
+    let (_b_app, b_handle) = build_test_widgets_app(bottom_work, true, false);
     let left_wake = DesktopWidgetsSurfaceWakeHandle::new(1.0);
     let bottom_wake = DesktopWidgetsSurfaceWakeHandle::new(1.0);
 
@@ -370,7 +402,8 @@ fn three_monitor_mixed_dpi_gallery_drag_cross_monitor_merge_and_hotplug_persiste
             surface_wake: bottom_wake.clone(),
         });
     }
-    widgets::controller::register_widgets_controller(&runtime, &ctrl);
+    let host_handle = WidgetsHostHandle::new(Arc::clone(&ctrl), Arc::clone(&bridge));
+    register_widgets_handle(&host_handle);
 
     // 1. Initially primary has 4 cards (visible=true), secondaries have 0 cards (visible=false).
     let (p_target, _) = ctrl.lock().unwrap().surface_wake().take_pending();
@@ -384,11 +417,10 @@ fn three_monitor_mixed_dpi_gallery_drag_cross_monitor_merge_and_hotplug_persiste
         assert!(c.handle_widgets_menu_action_on_monitor(
             "widgets:gallery",
             Some(0x1002),
-            &runtime,
-            &popovers,
+            &bridge,
         ));
         assert_eq!(popovers.lock().unwrap().active_monitor_id(), Some(0x1002));
-        c.mount_new_widget("weather_air", WidgetSize::Medium, &runtime);
+        c.mount_new_widget("weather_air", WidgetSize::Medium, bridge.as_ref());
     }
     let left_card_id = {
         let c = ctrl.lock().unwrap();
@@ -410,8 +442,8 @@ fn three_monitor_mixed_dpi_gallery_drag_cross_monitor_merge_and_hotplug_persiste
             tree: None,
             screen_px: (2400, 1750),
         },
-        &runtime,
-        &popovers,
+        &ctrl,
+        bridge.as_ref(),
     );
     assert!(
         bottom_wake
@@ -427,8 +459,8 @@ fn three_monitor_mixed_dpi_gallery_drag_cross_monitor_merge_and_hotplug_persiste
             size: WidgetSize::Small,
             screen_px: (2400, 1750),
         },
-        &runtime,
-        &popovers,
+        &ctrl,
+        bridge.as_ref(),
     );
     let bottom_card_id = {
         let c = ctrl.lock().unwrap();
@@ -446,8 +478,8 @@ fn three_monitor_mixed_dpi_gallery_drag_cross_monitor_merge_and_hotplug_persiste
     // 4. Dragging existing Primary card 3 (Small) across to Left (-900, 300), then merging onto Bottom Small card (2450, 1750).
     {
         let mut c = ctrl.lock().unwrap();
-        assert!(c.handle_card_cross_monitor_drag_move(3, Some((-900, 300)), &runtime));
-        assert!(c.handle_card_cross_monitor_drag_end(3, Some((-900, 300)), false, &runtime));
+        assert!(c.handle_card_cross_monitor_drag_move(3, Some((-900, 300)), bridge.as_ref()));
+        assert!(c.handle_card_cross_monitor_drag_end(3, Some((-900, 300)), false, bridge.as_ref()));
         assert_eq!(c.card_monitor_id(3), Some(0x1002));
         let displays = c.active_displays();
         assert_eq!(c.cards_for_monitor(0x1001, &displays).len(), 3);
@@ -461,12 +493,12 @@ fn three_monitor_mixed_dpi_gallery_drag_cross_monitor_merge_and_hotplug_persiste
             .unwrap();
         let merge_sx = (b_card.x_dip + 82.0).round() as i32;
         let merge_sy = 1600 + (b_card.y_dip + 82.0).round() as i32;
-        assert!(c.handle_card_cross_monitor_drag_move(3, Some((merge_sx, merge_sy)), &runtime));
+        assert!(c.handle_card_cross_monitor_drag_move(3, Some((merge_sx, merge_sy)), bridge.as_ref()));
         assert!(c.handle_card_cross_monitor_drag_end(
             3,
             Some((merge_sx, merge_sy)),
             false,
-            &runtime,
+            bridge.as_ref(),
         ));
         let displays_after = c.active_displays();
         assert_eq!(c.cards_for_monitor(0x1002, &displays_after).len(), 1);
@@ -485,24 +517,21 @@ fn three_monitor_mixed_dpi_gallery_drag_cross_monitor_merge_and_hotplug_persiste
         assert!(c.handle_card_menu_action_on_monitor(
             &format!("wcard:{bottom_card_id}:edit_stack"),
             None,
-            &runtime,
-            &popovers,
+            &bridge,
         ));
         assert_eq!(popovers.lock().unwrap().active_monitor_id(), Some(0x1003));
 
         assert!(c.handle_card_menu_action_on_monitor(
             &format!("wcard:{left_card_id}:edit_settings"),
             None,
-            &runtime,
-            &popovers,
+            &bridge,
         ));
         assert_eq!(popovers.lock().unwrap().active_monitor_id(), Some(0x1002));
 
         assert!(c.handle_card_menu_action_on_monitor(
             &format!("wcard:{left_card_id}:size:large"),
             None,
-            &runtime,
-            &popovers,
+            &bridge,
         ));
         let displays = c.active_displays();
         assert_eq!(
@@ -590,23 +619,26 @@ fn make_worker_update(
 
 #[test]
 fn smart_stack_auto_rotation_disabled_guard_and_per_monitor_dirty_only_wakeup() {
+    use feat_widgets::host::layout_store::monitor_key_for_descriptor;
+    use feat_widgets::host::monitor_surfaces::SecondaryWidgetSurfaceEntry;
     use popovers::PopoverController;
     use shell_ui::StackEditorAction;
     use shell_widget_ir::WidgetSize;
-    use widgets::layout_store::monitor_key_for_descriptor;
-    use widgets::monitor_surfaces::SecondaryWidgetSurfaceEntry;
-    use widgets::window_wire::build_desktop_widgets_app;
 
     let (runtime, _guard) = build_headless_runtime();
     let popovers = Arc::new(Mutex::new(PopoverController::new("Alt+Space".to_string(), false)));
+    let bridge: Arc<dyn WidgetsHostBridge> = Arc::new(ShellRuntimeWidgetsBridge::new(
+        Arc::clone(&runtime),
+        Some(&popovers),
+    ));
     let primary_desc = make_display_desc(0x1001, true, 0, 0, 2560, 1600, 144);
     let left_desc = make_display_desc(0x1002, false, -1920, 0, 1920, 1080, 96);
     runtime.refresh_monitor_topology(vec![primary_desc, left_desc]);
 
     let primary_work = [0.0, 0.0, 2560.0 / 1.5, 1600.0 / 1.5];
     let left_work = [0.0, 0.0, 1920.0, 1080.0];
-    let (_p_app, p_handle) = build_desktop_widgets_app(false, primary_work, true, false);
-    let (_l_app, l_handle) = build_desktop_widgets_app(false, left_work, true, false);
+    let (_p_app, p_handle) = build_test_widgets_app(primary_work, true, false);
+    let (_l_app, l_handle) = build_test_widgets_app(left_work, true, false);
     let left_wake = DesktopWidgetsSurfaceWakeHandle::new(1.0);
 
     let mut ctrl = DesktopWidgetsController::new(true, false, primary_work, (0, 0), 1.5, true, false);
@@ -625,19 +657,19 @@ fn smart_stack_auto_rotation_disabled_guard_and_per_monitor_dirty_only_wakeup() 
 
     // Mount a card on Secondary Left and build a 2-entry Smart Stack on Primary card 0.
     // Note: `AddWidget` focuses the newly added entry (active_index == 1).
-    assert!(ctrl.handle_widgets_menu_action_on_monitor("widgets:gallery", Some(0x1002), &runtime, &popovers));
-    ctrl.mount_new_widget("clock_calendar", WidgetSize::Small, &runtime);
+    assert!(ctrl.handle_widgets_menu_action_on_monitor("widgets:gallery", Some(0x1002), &bridge));
+    ctrl.mount_new_widget("clock_calendar", WidgetSize::Small, bridge.as_ref());
     let stack_card_id = ctrl.cards_for_monitor(0x1001, &ctrl.active_displays())[0].card_id;
     ctrl.apply_stack_editor_action(
         StackEditorAction::AddWidget {
             card_id: stack_card_id,
             widget_id: "desk_hub".to_string(),
         },
-        &runtime,
+        bridge.as_ref(),
     );
     ctrl.apply_stack_editor_action(
         StackEditorAction::ToggleSmartRotate(stack_card_id, true),
-        &runtime,
+        bridge.as_ref(),
     );
     let (inst0, inst_last, last_idx, all_inst_ids) = {
         let card = ctrl.cards_for_monitor(0x1001, &ctrl.active_displays())
@@ -653,25 +685,25 @@ fn smart_stack_auto_rotation_disabled_guard_and_per_monitor_dirty_only_wakeup() 
     // Seed baseline trees (`inst_last` active @ 0.78, `inst0` background @ 0.75) and drain wake handles.
     let tree_last = sample_relevance_tree("desk_hub", "idle", 0.78);
     let tree0_low = sample_relevance_tree("w0", "paused", 0.75);
-    ctrl.apply_worker_update(make_worker_update(inst_last, tree_last.clone(), 100), &runtime);
-    ctrl.apply_worker_update(make_worker_update(inst0, tree0_low, 110), &runtime);
+    ctrl.apply_worker_update(make_worker_update(inst_last, tree_last.clone(), 100), &bridge);
+    ctrl.apply_worker_update(make_worker_update(inst0, tree0_low, 110), &bridge);
     let _ = ctrl.surface_wake().take_pending();
     let _ = left_wake.take_pending();
 
     // 1. Identical tree with different `render_us` produces ZERO wakeups on any monitor!
-    ctrl.apply_worker_update(make_worker_update(inst_last, tree_last, 185), &runtime);
+    ctrl.apply_worker_update(make_worker_update(inst_last, tree_last, 185), &bridge);
     assert!(ctrl.surface_wake().take_pending().0.is_none());
     assert!(left_wake.take_pending().0.is_none());
 
     // 2. Background Smart Stack page (`inst0`) updating WITHOUT winning relevance produces ZERO GPU wakeups!
     let tree0_mid = sample_relevance_tree("w0", "still low", 0.76);
-    ctrl.apply_worker_update(make_worker_update(inst0, tree0_mid, 120), &runtime);
+    ctrl.apply_worker_update(make_worker_update(inst0, tree0_mid, 120), &bridge);
     assert!(ctrl.surface_wake().take_pending().0.is_none());
     assert!(left_wake.take_pending().0.is_none());
 
     // 3. Background page (`inst0`) relevance jump (0.96 >= 0.78 + 0.08) auto-rotates stack to 0 & wakes ONLY Primary!
     let tree0_high = sample_relevance_tree("w0", "Alert", 0.96);
-    ctrl.apply_worker_update(make_worker_update(inst0, tree0_high, 125), &runtime);
+    ctrl.apply_worker_update(make_worker_update(inst0, tree0_high, 125), &bridge);
     let card_after = ctrl
         .cards_for_monitor(0x1001, &ctrl.active_displays())
         .into_iter()
@@ -687,11 +719,11 @@ fn smart_stack_auto_rotation_disabled_guard_and_per_monitor_dirty_only_wakeup() 
             card_id: stack_card_id,
             index: last_idx,
         },
-        &runtime,
+        bridge.as_ref(),
     );
     ctrl.apply_worker_update(
         make_worker_update(inst0, sample_relevance_tree("w0", "Alert2", 0.99), 130),
-        &runtime,
+        &bridge,
     );
     let held_card = ctrl
         .cards_for_monitor(0x1001, &ctrl.active_displays())
@@ -708,7 +740,7 @@ fn smart_stack_auto_rotation_disabled_guard_and_per_monitor_dirty_only_wakeup() 
                 instance_id: *id,
                 enabled: false,
             },
-            &runtime,
+            bridge.as_ref(),
         );
     }
     let guarded = ctrl
@@ -723,6 +755,8 @@ fn smart_stack_auto_rotation_disabled_guard_and_per_monitor_dirty_only_wakeup() 
 #[test]
 fn gallery_save_commits_both_targets_and_preserves_existing_settings() {
     let (runtime,mut guard)=build_headless_runtime();
+    let bridge: Arc<dyn WidgetsHostBridge> =
+        Arc::new(ShellRuntimeWidgetsBridge::new(Arc::clone(&runtime), None));
     let mut controller=DesktopWidgetsController::new(true,false,[0.,0.,1280.,720.],(0,0),1.,false,false);
     let path=std::env::temp_dir().join(format!("gallery-layout-{}.json",std::process::id()));
     controller.layout_path=path.clone();
@@ -730,8 +764,9 @@ fn gallery_save_commits_both_targets_and_preserves_existing_settings() {
     controller.layout.cards[1].entries[0].settings.insert("city".into(),"London".into());
     let previous=controller.layout.clone();
     let ctrl=Arc::new(Mutex::new(controller));
-    widgets::controller::register_widgets_controller(&runtime,&ctrl);
-    let mut gallery=ctrl.lock().unwrap().gallery_snapshot(&runtime,true);
+    let host_handle = WidgetsHostHandle::new(Arc::clone(&ctrl), Arc::clone(&bridge));
+    register_widgets_handle(&host_handle);
+    let mut gallery=ctrl.lock().unwrap().gallery_snapshot(&bridge,true);
     assert!(gallery.notifications);
     assert_eq!(gallery.draft.accessories.len(),4);
     gallery.draft.accessories.remove(0);
@@ -748,7 +783,7 @@ fn gallery_save_commits_both_targets_and_preserves_existing_settings() {
     assert_eq!(ctrl.lock().unwrap().layout,previous);
     ctrl.lock().unwrap().layout_path=path.clone();
     save(&gallery.draft).unwrap();
-    let persisted:widgets::layout_store::WidgetsLayoutFile=serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let persisted:feat_widgets::host::layout_store::WidgetsLayoutFile=serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(persisted.cards[0].entries[0].settings["city"],"London");
     assert_eq!(persisted.cards.len(),previous.cards.len());
     assert_eq!(persisted.accessory_slots.len(),3);
