@@ -623,3 +623,47 @@ fn mail_accounts_persistence_roundtrip_and_default_path() {
 
     let _ = fs::remove_file(&tmp_path);
 }
+
+#[test]
+fn imap_proxy_target_host_rejects_crlf_and_oversized_line_is_bounded() {
+    assert!(crate::imap_transport::validate_proxy_target_host("imap.qq.com").is_ok());
+    assert!(
+        crate::imap_transport::validate_proxy_target_host("imap.qq.com\r\nX-Injected: 1").is_err(),
+        "CRLF injection in CONNECT target_host must be rejected"
+    );
+    assert!(
+        crate::imap_transport::validate_proxy_target_host("imap.qq.com evil").is_err(),
+        "whitespace in CONNECT target_host must be rejected"
+    );
+
+    struct HugeLineStream {
+        remaining: usize,
+    }
+    impl std::io::Read for HugeLineStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.remaining == 0 {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.remaining);
+            buf[..n].fill(b'A');
+            self.remaining -= n;
+            Ok(n)
+        }
+    }
+    impl std::io::Write for HugeLineStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let res = crate::imap_client::ImapSession::from_stream(HugeLineStream {
+        remaining: 2 * 1024 * 1024,
+    });
+    assert!(
+        res.is_err(),
+        "unterminated >1 MiB IMAP line must fail safely without unbounded memory growth"
+    );
+}

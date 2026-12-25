@@ -351,9 +351,34 @@ fn updater_http_configs_explicitly_select_native_tls_and_https_only() {
     for cfg in [build_manifest_agent_config(), build_download_agent_config()] {
         assert!(cfg.https_only(), "updater client must enforce HTTPS-only");
         assert_eq!(
+            cfg.max_redirects(),
+            0,
+            "updater must disable automatic redirects and re-validate every hop"
+        );
+        assert_eq!(
             cfg.tls_config().provider(),
             ureq::tls::TlsProvider::NativeTls,
             "ureq 3.x defaults to Rustls (unenabled feature) and panics on HTTPS unless NativeTls is explicit"
         );
     }
+}
+
+#[test]
+fn updater_release_url_and_ipv4_mapped_ssrf_guards_hold() {
+    assert_eq!(
+        super::service::sanitize_github_release_url(
+            "https://github.com/DimoADE/NanoDock/releases/tag/v0.3.0"
+        ),
+        "https://github.com/DimoADE/NanoDock/releases/tag/v0.3.0"
+    );
+    assert_eq!(
+        super::service::sanitize_github_release_url("https://evil.example.com/phish"),
+        super::model::RELEASES_PAGE_URL
+    );
+    assert_eq!(
+        super::service::sanitize_github_release_url("file:///C:/Windows/System32/cmd.exe"),
+        super::model::RELEASES_PAGE_URL
+    );
+    assert!(validate_release_url("https://[::ffff:127.0.0.1]/release.zip").is_err());
+    assert!(validate_release_url("http://github.com/DimoADE/NanoDock").is_err());
 }

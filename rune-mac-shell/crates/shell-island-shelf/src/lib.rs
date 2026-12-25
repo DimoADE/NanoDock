@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), warn(clippy::too_many_lines))]
 //! Decoupled File Drop Shelf & Rich Clipboard History service crate for NanoIsland.
 
+mod clipboard_listener;
 pub mod clipboard_win;
 pub mod service;
 pub mod store;

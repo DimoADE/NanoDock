@@ -17,11 +17,11 @@ tar = { workspace = true }
 zip = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+shell-win32 = { workspace = true }
 windows-core = { workspace = true }
 windows-registry = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
-    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Memory",
     "Win32_System_Registry",

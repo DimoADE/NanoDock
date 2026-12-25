@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WinHttpCloseHandle, WinHttpConnect,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WinHttpConnect,
     WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpReadData,
     WinHttpReceiveResponse, WinHttpSendRequest,
 };
@@ -213,17 +213,7 @@ fn url_encode(input: &str) -> String {
     out
 }
 
-struct WinHttpHandle(*mut std::ffi::c_void);
-
-impl Drop for WinHttpHandle {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = WinHttpCloseHandle(self.0);
-            }
-        }
-    }
-}
+use shell_win32::foundation::WinHttpHandle;
 
 fn winhttp_get(host: &str, path: &str) -> Result<String, String> {
     unsafe {

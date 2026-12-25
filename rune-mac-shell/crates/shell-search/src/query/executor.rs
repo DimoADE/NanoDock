@@ -181,7 +181,7 @@ fn execute_filtered(
 
     // Phase A on-demand metadata hydration outside volume read locks.
     let mut needs_hydration = false;
-    let (mut metadata, total_matched_override) = if needs_meta {
+    let (mut metadata, mut total_matched_override) = if needs_meta {
         match hydrate_candidates_lock_free(
             volumes,
             &mut candidates,
@@ -237,8 +237,18 @@ fn execute_filtered(
         return empty_response(my_generation, started, cancelled, timed_out);
     }
 
-    // Apply frecency boost on top candidates when store is non-empty.
-    if !frecency.is_empty() && candidates.len() <= 50_000 {
+    // Apply frecency boost after narrowing large candidate pools to Top-4096 by base score
+    // so path reconstruction & frecency lookups remain O(1)-bounded even on broad queries.
+    const FRECENCY_PRE_TRUNCATE_CAP: usize = 4_096;
+    if !frecency.is_empty() && !candidates.is_empty() {
+        let total_before_frecency = total_matched_override.unwrap_or(candidates.len() + omitted);
+        if candidates.len() > FRECENCY_PRE_TRUNCATE_CAP {
+            candidates.select_nth_unstable_by(FRECENCY_PRE_TRUNCATE_CAP, |a, b| {
+                b.score.cmp(&a.score)
+            });
+            candidates.truncate(FRECENCY_PRE_TRUNCATE_CAP);
+            total_matched_override = Some(total_before_frecency);
+        }
         apply_frecency_boost(&vol_slices, &mut candidates, frecency);
     }
 

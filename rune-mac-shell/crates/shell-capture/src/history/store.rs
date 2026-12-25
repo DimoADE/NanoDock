@@ -524,25 +524,8 @@ fn current_unix_ms() -> u64 {
 }
 
 fn atomic_write(dest: &Path, data: &[u8]) -> Result<(), String> {
-    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        "{}.{}.tmp",
-        dest.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("history"),
-        seq
-    );
-    let tmp_path = dest.with_file_name(tmp_name);
-    fs::write(&tmp_path, data).map_err(|e| format!("failed to write temp file: {e}"))?;
-
-    if fs::rename(&tmp_path, dest).is_err() {
-        let _ = fs::remove_file(dest);
-        fs::rename(&tmp_path, dest).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            format!("failed to replace `{}`: {e}", dest.display())
-        })?;
-    }
-    Ok(())
+    shell_win32::foundation::atomic_write_bytes(dest, data)
+        .map_err(|e| format!("failed to replace `{}`: {e}", dest.display()))
 }
 
 fn downscale_thumbnail(src: &RgbaBuffer, max_edge: u32) -> RgbaBuffer {

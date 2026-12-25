@@ -254,13 +254,39 @@ pub const fn default_trash_mailbox(provider: MailProviderKind) -> &'static str {
     }
 }
 
+pub(crate) fn validate_proxy_target_host(target_host: &str) -> Result<(), ImapError> {
+    let trimmed = target_host.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == 0 || b.is_ascii_whitespace())
+    {
+        return Err(ImapError::ProxyError(
+            "目标主机名包含非法控制字符或空白".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, ImapError> {
-    let addr = (host, port)
+    let addrs: Vec<_> = (host, port)
         .to_socket_addrs()
         .map_err(classify_io_error)?
-        .next()
-        .ok_or_else(|| ImapError::IoError(format!("无法解析服务器地址 {host}:{port}")))?;
-    TcpStream::connect_timeout(&addr, timeout).map_err(classify_io_error)
+        .collect();
+    if addrs.is_empty() {
+        return Err(ImapError::IoError(format!("无法解析服务器地址 {host}:{port}")));
+    }
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.map_or_else(
+        || ImapError::IoError(format!("无法连接到 {host}:{port}")),
+        classify_io_error,
+    ))
 }
 
 pub(crate) fn connect_via_http_proxy(
@@ -269,6 +295,7 @@ pub(crate) fn connect_via_http_proxy(
     target_port: u16,
     timeout: Duration,
 ) -> Result<TcpStream, ImapError> {
+    validate_proxy_target_host(target_host)?;
     let mut stream = connect_tcp(&proxy.host, proxy.port, timeout)
         .map_err(|e| ImapError::ProxyError(e.user_message()))?;
     stream

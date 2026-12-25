@@ -64,6 +64,15 @@ where
             target_dir.display()
         )));
     }
+    if crate::uninstall::path_guard::is_protected_system_path(junction_dir)
+        || crate::uninstall::path_guard::is_protected_system_path(&target_dir)
+    {
+        return Err(AppMgrError::InvalidInput(format!(
+            "refusing to revert junction involving protected system path: {} -> {}",
+            junction_dir.display(),
+            target_dir.display()
+        )));
+    }
     if normalize_without_following_leaf(junction_dir) == normalize_for_compare(&target_dir) {
         return Err(AppMgrError::InvalidInput(
             "junction and target resolve to the same path".into(),

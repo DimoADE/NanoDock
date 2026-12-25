@@ -222,7 +222,13 @@ fn read_batch_manifest_with_recovery(batch_dir: &Path) -> Option<QuarantineBatch
     if let Ok(raw) = std::fs::read_to_string(&staging_path)
         && let Ok(batch) = serde_json::from_str::<QuarantineBatch>(&raw)
     {
-        let _ = std::fs::rename(&staging_path, &manifest_path);
+        if let Err(err) = std::fs::rename(&staging_path, &manifest_path) {
+            eprintln!(
+                "[shell-appmgr::quarantine] recover staging manifest {} -> {}: {err}",
+                staging_path.display(),
+                manifest_path.display()
+            );
+        }
         return Some(batch);
     }
     None
@@ -455,7 +461,13 @@ fn write_manifest_atomic(batch_dir: &Path, batch: &QuarantineBatch) -> AppMgrRes
                     let _ = std::fs::remove_file(&backup);
                 }
                 Err(rename_err) => {
-                    let _ = std::fs::rename(&backup, &final_path);
+                    if let Err(rollback_err) = std::fs::rename(&backup, &final_path) {
+                        eprintln!(
+                            "[shell-appmgr::quarantine] rollback manifest {} -> {}: {rollback_err}",
+                            backup.display(),
+                            final_path.display()
+                        );
+                    }
                     let _ = std::fs::remove_file(&staging);
                     return Err(rename_err.into());
                 }

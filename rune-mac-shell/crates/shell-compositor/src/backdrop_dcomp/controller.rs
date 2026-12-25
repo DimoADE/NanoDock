@@ -3,6 +3,7 @@
 use windows::Foundation::Numerics::Plane;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::ID2D1Factory;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
@@ -321,6 +322,7 @@ pub(super) fn update_sprite_visual_region(
 /// `Send + Sync` UI layout callbacks invoked on the window thread.
 pub struct HostBackdropController {
     hwnd: HWND,
+    owner_thread_id: u32,
     style: BackdropStyle,
     custom_color_matrix: Option<[f32; 20]>,
     compositor: Compositor,
@@ -330,6 +332,7 @@ pub struct HostBackdropController {
     pub(super) extra_visuals: Vec<ExtraBackdropSlot>,
     host_backdrop: CompositionBackdropBrush,
     active_brush: CompositionBrush,
+    feathered_brush: Option<CompositionBrush>,
     panel_feathered: bool,
     effect_factory: Option<CompositionEffectFactory>,
     blur_sigma_animatable: bool,
@@ -507,8 +510,10 @@ impl HostBackdropController {
         };
 
         let target = target_guard.0.take().expect("target live");
+        let owner_thread_id = unsafe { GetCurrentThreadId() };
         Ok(Self {
             hwnd: hwnd_win,
+            owner_thread_id,
             style,
             custom_color_matrix,
             compositor,
@@ -518,6 +523,7 @@ impl HostBackdropController {
             extra_visuals: Vec::new(),
             host_backdrop,
             active_brush,
+            feathered_brush: None,
             panel_feathered: false,
             effect_factory,
             blur_sigma_animatable,
@@ -585,17 +591,30 @@ impl HostBackdropController {
     /// Fade the system blur itself into the desktop. Relative coordinates keep
     /// the mask valid when DPI or the number of notifications changes.
     pub fn set_panel_feathered(&mut self, enabled: bool) -> Result<()> {
+        self.verify_owner_thread("HostBackdropController::set_panel_feathered")?;
         if self.panel_feathered == enabled {
             return Ok(());
         }
-        let brush = if enabled {
-            self.feathered_brush().map_err(|error|
-                CompositorError::win32("Create panel blur mask", error.to_string()))?
+        let new_feathered = if enabled {
+            Some(self.feathered_brush().map_err(|error| {
+                CompositorError::win32("Create panel blur mask", error.to_string())
+            })?)
         } else {
-            self.active_brush.clone()
+            None
         };
-        self.visual.SetBrush(&brush)
-            .map_err(|error| CompositorError::win32("Set panel blur mask", error.to_string()))?;
+        let brush_ref = new_feathered.as_ref().unwrap_or(&self.active_brush);
+        if let Err(error) = self.visual.SetBrush(brush_ref) {
+            if let Some(created) = new_feathered {
+                let _ = created.Close();
+            }
+            return Err(CompositorError::win32(
+                "Set panel blur mask",
+                error.to_string(),
+            ));
+        }
+        if let Some(old_feathered) = std::mem::replace(&mut self.feathered_brush, new_feathered) {
+            let _ = old_feathered.Close();
+        }
         self.panel_feathered = enabled;
         self.request_commit();
         Ok(())

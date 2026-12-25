@@ -22,15 +22,10 @@
 //!    restoration paths (panic hook, console control handler, RAII drop, `Ctrl+Alt+Shift+Q`) plus
 //!    startup self-check (`check_and_restore_stale_marker`) guarantee recovery.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Storage::FileSystem::{
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-};
-use windows::core::HSTRING;
 use windows_registry::{CURRENT_USER, Key};
 
 /// Registry subkey under `HKCU` holding global Windows notification banner presentation settings.
@@ -156,52 +151,8 @@ fn atomic_write_file(path: &Path, content: &str) -> Result<(), String> {
             path.display()
         ));
     }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create backup dir {}: {e}", parent.display()))?;
-    }
-
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("wpn_suppress.json");
-    let tmp_name = format!("{file_name}.tmp.{}", std::process::id());
-    let tmp_path = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => PathBuf::from(tmp_name),
-    };
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp_path)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("write temp backup {}: {e}", tmp_path.display()));
-    }
-
-    let wide_src = HSTRING::from(tmp_path.as_os_str());
-    let wide_dst = HSTRING::from(path.as_os_str());
-    if let Err(e) = unsafe {
-        MoveFileExW(
-            &wide_src,
-            &wide_dst,
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    } {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!(
-            "atomic replace backup {} -> {}: {e}",
-            tmp_path.display(),
-            path.display()
-        ));
-    }
-
-    Ok(())
+    shell_win32::foundation::atomic_write_bytes(path, content.as_bytes())
+        .map_err(|e| format!("atomic replace backup {}: {e}", path.display()))
 }
 
 /// Reads `NOC_GLOBAL_SETTING_TOASTS_ENABLED` under `(root, subkey)` via `windows-registry`.

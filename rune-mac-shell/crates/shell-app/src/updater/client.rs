@@ -64,24 +64,7 @@ pub(crate) fn is_allowed_release_host(host: &str) -> bool {
 }
 
 fn is_ssrf_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || ((v6.segments()[0] & 0xfe00) == 0xfc00)
-                || ((v6.segments()[0] & 0xffc0) == 0xfe80)
-        }
-    }
+    shell_win32::foundation::is_ssrf_blocked_ip(ip)
 }
 
 fn build_native_tls_config() -> TlsConfig {
@@ -96,7 +79,8 @@ pub(crate) fn build_manifest_agent_config() -> Config {
         .https_only(true)
         .tls_config(build_native_tls_config())
         .timeout_global(Some(Duration::from_secs(MANIFEST_TIMEOUT_SECS)))
-        .max_redirects(5)
+        .http_status_as_error(false)
+        .max_redirects(0)
         .build()
 }
 
@@ -105,8 +89,48 @@ pub(crate) fn build_download_agent_config() -> Config {
         .https_only(true)
         .tls_config(build_native_tls_config())
         .timeout_global(Some(Duration::from_secs(DOWNLOAD_TIMEOUT_SECS)))
-        .max_redirects(5)
+        .http_status_as_error(false)
+        .max_redirects(0)
         .build()
+}
+
+const MAX_UPDATE_REDIRECTS: usize = 5;
+
+fn get_with_checked_redirects(
+    agent: &ureq::Agent,
+    initial_url: &str,
+    accept: Option<&str>,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let mut current = validate_release_url(initial_url)?;
+    for hop in 0..=MAX_UPDATE_REDIRECTS {
+        let mut req = agent
+            .get(&current)
+            .header("User-Agent", concat!("NanoDock/", env!("CARGO_PKG_VERSION")));
+        if let Some(a) = accept {
+            req = req.header("Accept", a);
+        }
+        let resp = req
+            .call()
+            .map_err(|e| format!("HTTP request failed: {e}"))?;
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop >= MAX_UPDATE_REDIRECTS {
+                return Err("too many update redirects".into());
+            }
+            let loc = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "redirect response missing Location header".to_string())?;
+            current = validate_release_url(loc)?;
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP request failed with status {status}"));
+        }
+        return Ok(resp);
+    }
+    Err("too many update redirects".into())
 }
 
 /// Lazily initialized shared HTTPS agent for small manifest/API/checksum fetches so consecutive
@@ -117,13 +141,7 @@ fn shared_manifest_agent() -> &'static ureq::Agent {
 }
 
 fn fetch_small_https_text(url: &str, accept: &str) -> Result<String, String> {
-    let safe_url = validate_release_url(url)?;
-    let resp = shared_manifest_agent()
-        .get(&safe_url)
-        .header("User-Agent", concat!("NanoDock/", env!("CARGO_PKG_VERSION")))
-        .header("Accept", accept)
-        .call()
-        .map_err(|e| format!("HTTP request failed: {e}"))?;
+    let resp = get_with_checked_redirects(shared_manifest_agent(), url, Some(accept))?;
     let mut reader = resp
         .into_body()
         .into_reader()
@@ -250,12 +268,8 @@ where
         return Ok(final_path);
     }
 
-    let safe_url = validate_release_url(&asset.url)?;
     let agent: ureq::Agent = build_download_agent_config().into();
-    let resp = agent
-        .get(&safe_url)
-        .header("User-Agent", concat!("NanoDock/", env!("CARGO_PKG_VERSION")))
-        .call()
+    let resp = get_with_checked_redirects(&agent, &asset.url, None)
         .map_err(|e| format!("download failed: {e}"))?;
 
     let content_len = resp

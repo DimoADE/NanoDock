@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -76,6 +76,8 @@ pub struct ShelfService {
     bridge: Arc<RwLock<Arc<dyn ShelfEcosystemBridge>>>,
     on_change: Arc<RwLock<Option<ChangeCallback>>>,
     running: Arc<AtomicBool>,
+    use_os_listener: bool,
+    listener_tid: Arc<AtomicU32>,
     wake_mu: Arc<Mutex<()>>,
     wake_cv: Arc<Condvar>,
     poll_interval: Duration,
@@ -86,12 +88,14 @@ impl ShelfService {
     /// Creates a service persisted at `storage_path` (or purely in-memory when `None`).
     /// Starts with zero background threads until [`IslandServiceProvider::start`] is called.
     pub fn new(storage_path: Option<PathBuf>) -> Self {
-        Self::with_components(
+        let mut svc = Self::with_components(
             storage_path,
             Arc::new(Win32ClipboardBackend),
             Arc::new(NoopShelfBridge),
             DEFAULT_POLL_INTERVAL,
-        )
+        );
+        svc.use_os_listener = true;
+        svc
     }
 
     /// Creates a service persisted at `%APPDATA%\rune-mac-shell\island_shelf.json`.
@@ -167,6 +171,8 @@ impl ShelfService {
             bridge: Arc::new(RwLock::new(bridge)),
             on_change: Arc::new(RwLock::new(None)),
             running: Arc::new(AtomicBool::new(false)),
+            use_os_listener: false,
+            listener_tid: Arc::new(AtomicU32::new(0)),
             wake_mu: Arc::new(Mutex::new(())),
             wake_cv: Arc::new(Condvar::new()),
             poll_interval: poll_interval.max(Duration::from_millis(20)),
@@ -315,6 +321,7 @@ impl ShelfService {
             prepare_persist_locked(&mut inner)
         };
         self.enqueue_persist(persist_req);
+        crate::clipboard_listener::wake_listener_thread(&self.listener_tid);
         self.wake_cv.notify_all();
     }
 
@@ -668,6 +675,8 @@ impl IslandServiceProvider for ShelfService {
         let clipboard = Arc::clone(&self.clipboard);
         let on_change = Arc::clone(&self.on_change);
         let running = Arc::clone(&self.running);
+        let use_os_listener = self.use_os_listener;
+        let listener_tid = Arc::clone(&self.listener_tid);
         let wake_mu = Arc::clone(&self.wake_mu);
         let wake_cv = Arc::clone(&self.wake_cv);
         let interval = self.poll_interval;
@@ -675,6 +684,25 @@ impl IslandServiceProvider for ShelfService {
         let spawned = thread::Builder::new()
             .name("nanoisland-shelf-clip".to_owned())
             .spawn(move || {
+                if use_os_listener
+                    && crate::clipboard_listener::run_os_clipboard_listener(
+                        &running,
+                        &listener_tid,
+                        || {
+                            let enabled = inner
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .store
+                                .clipboard_enabled();
+                            if enabled {
+                                let _ =
+                                    poll_clipboard_step(&inner, &persister, &clipboard, &on_change);
+                            }
+                        },
+                    )
+                {
+                    return;
+                }
                 while running.load(Ordering::Acquire) {
                     let enabled = inner
                         .lock()
@@ -715,6 +743,7 @@ impl IslandServiceProvider for ShelfService {
 
     fn stop(&self) {
         self.running.store(false, Ordering::Release);
+        crate::clipboard_listener::stop_listener_thread(&self.listener_tid);
         self.wake_cv.notify_all();
         let maybe_handle = {
             let mut slot = self.worker.lock().unwrap_or_else(PoisonError::into_inner);

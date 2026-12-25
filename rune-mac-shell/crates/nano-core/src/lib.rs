@@ -2,10 +2,13 @@
 #![cfg_attr(not(test), warn(clippy::too_many_lines))]
 //! Layer 0 pure-Rust zero-Win32/zero-GPU contracts for NanoDock.
 
+pub mod err_guard;
 pub mod format;
 pub mod pinyin;
 mod pinyin_table;
 pub mod render_signals;
+
+pub use err_guard::{lock_or_recover, read_or_recover, write_or_recover};
 
 pub use format::{
     RelativeTimeLocale, format_bytes, format_rate_bps, format_relative_seconds,

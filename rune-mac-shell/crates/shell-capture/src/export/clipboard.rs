@@ -6,7 +6,7 @@ use std::time::Duration;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::Graphics::Gdi::{BI_BITFIELDS, BITMAPV5HEADER, LCS_GM_IMAGES};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    EmptyClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_DIBV5, CF_UNICODETEXT};
@@ -18,27 +18,21 @@ use crate::model::RgbaBuffer;
 const CLIPBOARD_BACKOFF_MS: [u64; 5] = [4, 8, 12, 20, 32];
 const LCS_SRGB: u32 = 0x7352_4742; // 'sRGB'
 
-struct ClipboardGuard;
+struct ClipboardGuard {
+    _inner: shell_win32::foundation::ClipboardGuard,
+}
 
 impl ClipboardGuard {
     fn open_with_retry() -> Result<Self, String> {
         for (attempt, &delay_ms) in CLIPBOARD_BACKOFF_MS.iter().enumerate() {
-            if unsafe { OpenClipboard(None) }.is_ok() {
-                return Ok(Self);
+            if let Some(guard) = shell_win32::foundation::ClipboardGuard::open(None) {
+                return Ok(Self { _inner: guard });
             }
             if attempt + 1 < CLIPBOARD_BACKOFF_MS.len() {
                 thread::sleep(Duration::from_millis(delay_ms));
             }
         }
         Err("OpenClipboard failed after 5 exponential-backoff retries".to_string())
-    }
-}
-
-impl Drop for ClipboardGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseClipboard();
-        }
     }
 }
 

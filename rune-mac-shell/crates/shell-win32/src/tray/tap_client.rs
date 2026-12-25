@@ -382,8 +382,10 @@ fn await_tap_hello_handshake(
 ) -> Result<(PipeFrameReader, TapHello), AttachAttemptResult> {
     let mut connected = already_connected;
     let mut pid_ok = false;
-    for _ in 0..4 {
+    let mut pending_overlapped = !already_connected;
+    for attempt in 0..4 {
         if !connected {
+            pending_overlapped = false;
             match wait_for_overlapped_connect(
                 io_handles.pipe,
                 io_handles.io_event,
@@ -430,12 +432,20 @@ fn await_tap_hello_handshake(
         crate::logger::log_warn(format!(
             "tray-tap: disconnected unauthorized pipe client pid={client_pid} (expected explorer_pid={explorer_pid}); re-arming"
         ));
-        match start_overlapped_connect(io_handles.pipe, io_handles.io_event, connect_ov) {
-            Ok(imm) => connected = imm,
-            Err(_) => break,
+        if attempt + 1 < 4 {
+            match start_overlapped_connect(io_handles.pipe, io_handles.io_event, connect_ov) {
+                Ok(imm) => {
+                    connected = imm;
+                    pending_overlapped = !imm;
+                }
+                Err(_) => break,
+            }
         }
     }
     if !pid_ok {
+        if pending_overlapped {
+            cancel_and_drain_overlapped(io_handles.pipe, connect_ov);
+        }
         drop(one_shot_hook);
         drop(host_hmod);
         return Err(AttachAttemptResult::HardDegrade(

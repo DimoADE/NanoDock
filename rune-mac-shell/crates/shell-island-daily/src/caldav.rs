@@ -528,13 +528,16 @@ impl CalendarSyncClient {
         opts: &IcsParseOptions,
     ) -> Result<Vec<CalendarEvent>, String> {
         let mut current = url.to_owned();
+        let mut send_auth = true;
         for attempt in 0..=3 {
             let mut builder = ureq::http::Request::builder()
                 .method("GET")
                 .uri(&current)
                 .header("Accept", "text/calendar, text/plain;q=0.9")
                 .header("User-Agent", "NanoIsland-Daily/3.0 (ReadOnly)");
-            if let Some(auth) = build_auth_header(&account.auth) {
+            if send_auth
+                && let Some(auth) = build_auth_header(&account.auth)
+            {
                 builder = builder.header("Authorization", auth);
             }
             let req = builder
@@ -551,7 +554,13 @@ impl CalendarSyncClient {
                     .get("location")
                     .and_then(|v| v.to_str().ok())
                     .ok_or_else(|| "ICS 订阅重定向缺少 Location".to_owned())?;
-                current = normalize_calendar_url(loc)?;
+                let next_url = normalize_calendar_url(loc)?;
+                let same_origin =
+                    shell_win32::foundation::validate_redirect_hop(&current, &next_url, false)?;
+                if !same_origin {
+                    send_auth = false;
+                }
+                current = next_url;
                 continue;
             }
             if status >= 300 {

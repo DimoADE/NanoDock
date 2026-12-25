@@ -432,13 +432,19 @@ fn tzid_to_offset_secs(tzid: &str) -> Option<i32> {
     let lower = tzid.trim().to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("etc/gmt") {
         let hours: i32 = rest.parse().ok()?;
-        return Some(-hours * 3600);
+        if !(-14..=14).contains(&hours) {
+            return None;
+        }
+        return hours.checked_neg()?.checked_mul(3600);
     }
     if let Some(rest) = lower.strip_prefix("utc").or_else(|| lower.strip_prefix("gmt"))
         && !rest.is_empty()
         && let Ok(hours) = rest.parse::<i32>()
     {
-        return Some(hours * 3600);
+        if !(-14..=14).contains(&hours) {
+            return None;
+        }
+        return hours.checked_mul(3600);
     }
     match lower.as_str() {
         "utc" | "etc/utc" | "gmt" | "europe/london" => Some(0),
@@ -481,4 +487,50 @@ fn parse_ics_duration(raw: &str) -> Option<i64> {
         num = 0;
     }
     (total > 0).then_some(total)
+}
+
+#[cfg(test)]
+mod tzid_and_redirect_tests {
+    use super::*;
+
+    #[test]
+    fn ics_tzid_overflow_and_cross_origin_redirect_guards_hold() {
+        let malformed_ics = "\
+BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:tzid-overflow-1
+DTSTART;TZID=Etc/GMT999999999:20261222T100000
+DTEND;TZID=UTC2147483647:20261222T110000
+SUMMARY:Malformed TZID
+END:VEVENT
+END:VCALENDAR";
+        let now = 1_797_904_800; // 2026-12-22
+        let events = parse_ics_events(
+            malformed_ics,
+            &IcsParseOptions::for_source(CalendarProviderKind::CalDav, "Test", 8 * 3600, now),
+        );
+        assert_eq!(
+            events.len(),
+            1,
+            "overflowing TZID must degrade safely without panicking"
+        );
+        assert_eq!(tzid_to_offset_secs("Etc/GMT999999999"), None);
+        assert_eq!(tzid_to_offset_secs("UTC2147483647"), None);
+        assert_eq!(
+            shell_win32::foundation::validate_redirect_hop(
+                "https://cal.alpha.example/feed.ics",
+                "https://cdn.beta.example/feed.ics",
+                false
+            ),
+            Ok(false)
+        );
+        assert!(
+            shell_win32::foundation::validate_redirect_hop(
+                "https://cal.alpha.example/feed.ics",
+                "http://cal.alpha.example/feed.ics",
+                false
+            )
+            .is_err()
+        );
+    }
 }

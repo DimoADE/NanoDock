@@ -536,7 +536,6 @@ fn tick_dock_and_overlay_surfaces(
         state.last_activity_ms = now_ms;
         if hi_fast_tick { 10 } else { CURSOR_ACTIVE_TICK_MS }
     } else if now_ms.saturating_sub(state.last_activity_ms) >= 500
-        && state.hitting_widget_monitors.is_empty()
         && now_ms >= state.display_burst_until_ms
     {
         CURSOR_QUIET_TICK_MS

@@ -173,13 +173,30 @@ impl HostBackdropController {
         let old_animatable = self.blur_sigma_animatable;
         self.blur_sigma_animatable = animatable;
 
-        let apply_res = if self.panel_feathered {
-            self.feathered_brush()
-                .and_then(|feathered| self.visual.SetBrush(&feathered))
+        let new_feathered = if self.panel_feathered {
+            match self.feathered_brush() {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    let new_brush = std::mem::replace(&mut self.active_brush, old_brush);
+                    let new_factory = std::mem::replace(&mut self.effect_factory, old_factory);
+                    self.blur_sigma_animatable = old_animatable;
+                    let _ = new_brush.Close();
+                    if let Some(f) = new_factory {
+                        let _ = f.Close();
+                    }
+                    return Err(CompositorError::win32("Update backdrop feathered brush", e.to_string()));
+                }
+            }
         } else {
-            self.visual.SetBrush(&self.active_brush)
+            None
         };
+        let apply_res = self
+            .visual
+            .SetBrush(new_feathered.as_ref().unwrap_or(&self.active_brush));
         if let Err(e) = apply_res {
+            if let Some(f) = new_feathered {
+                let _ = f.Close();
+            }
             let new_brush = std::mem::replace(&mut self.active_brush, old_brush);
             let new_factory = std::mem::replace(&mut self.effect_factory, old_factory);
             self.blur_sigma_animatable = old_animatable;
@@ -188,6 +205,9 @@ impl HostBackdropController {
                 let _ = f.Close();
             }
             return Err(CompositorError::win32("Update backdrop brush", e.to_string()));
+        }
+        if let Some(old_feathered) = std::mem::replace(&mut self.feathered_brush, new_feathered) {
+            let _ = old_feathered.Close();
         }
         for slot in &self.extra_visuals {
             let _ = slot.visual.SetBrush(&self.active_brush);
@@ -209,6 +229,26 @@ impl HostBackdropController {
     #[cfg(test)]
     pub(crate) fn is_blur_sigma_animatable(&self) -> bool {
         self.blur_sigma_animatable
+    }
+
+    /// Returns the Win32 thread ID that owns this `HostBackdropController`'s DispatcherQueue.
+    #[inline]
+    pub const fn owner_thread_id(&self) -> u32 {
+        self.owner_thread_id
+    }
+
+    pub(super) fn verify_owner_thread(&self, op: &'static str) -> Result<()> {
+        let current_tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        if current_tid != self.owner_thread_id {
+            return Err(CompositorError::win32(
+                op,
+                format!(
+                    "cross-thread HostBackdropController access (owner_tid={}, current_tid={current_tid})",
+                    self.owner_thread_id
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Returns the [`BackdropStyle`] (`blur_sigma`, `saturation`, `use_effect_brush`) bound to
@@ -266,6 +306,9 @@ impl Drop for HostBackdropController {
             slot.close();
         }
         let _ = self.visual.Close();
+        if let Some(feathered) = self.feathered_brush.take() {
+            let _ = feathered.Close();
+        }
         let _ = self.active_brush.Close();
         if let Some(factory) = self.effect_factory.take() {
             let _ = factory.Close();

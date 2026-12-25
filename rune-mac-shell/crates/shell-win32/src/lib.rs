@@ -16,6 +16,7 @@ pub mod drop_target;
 pub mod explorer_guard;
 pub mod folder_handler;
 pub mod folder_stack;
+pub mod foundation;
 pub mod genie_fsm;
 pub mod genie_guards;
 pub mod genie_hook;

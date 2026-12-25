@@ -33,8 +33,8 @@ use windows::Win32::System::Memory::{
     PAGE_WRITECOPY, VirtualQueryEx,
 };
 use windows::Win32::System::Services::{
-    CloseServiceHandle, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW,
-    SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_ACTIVE,
+    ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW,
+    SC_ENUM_PROCESS_INFO, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_ACTIVE,
     SERVICE_RUNNING, SERVICE_STOPPED, SERVICE_WIN32,
 };
 use windows::Win32::System::Threading::{
@@ -58,17 +58,7 @@ const MAX_HANDLES_PER_INSPECT: usize = 256;
 const MAX_MEMORY_REGIONS_PER_INSPECT: usize = 256;
 const MAX_WCT_THREADS: usize = 16;
 
-struct OwnedScHandle(SC_HANDLE);
-
-impl Drop for OwnedScHandle {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() && !self.0.0.is_null() {
-            unsafe {
-                let _ = CloseServiceHandle(self.0);
-            }
-        }
-    }
-}
+use shell_win32::foundation::OwnedScHandle;
 
 struct OwnedWctSession(*mut c_void);
 

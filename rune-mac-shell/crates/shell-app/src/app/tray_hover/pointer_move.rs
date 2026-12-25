@@ -300,7 +300,7 @@ fn spawn_enter_new_tray_hover_worker(
     prev_opt: Option<Box<(ActiveTrayHoverContext, bool, bool, bool)>>,
     args: EnterWorkerArgs,
 ) {
-    thread::spawn(move || {
+    crate::os_services::thread_pool::submit_mta(move || {
         dismiss_previous_tray_hover(prev_opt, &args.entry.id, args.pt);
 
         let Some((supports_nin_popup, reentered_opt)) =
@@ -673,7 +673,7 @@ fn spawn_tray_hover_leave_worker(
     sess_leave: Arc<Mutex<TrayHoverSessionState>>,
     rt_leave: Arc<ShellRuntime>,
 ) {
-    thread::spawn(move || {
+    crate::os_services::thread_pool::submit_mta(move || {
         let margin_px = (6.0 * prev_ctx.dpi_scale).round() as i32;
         let Some(mut known_synced) = run_leave_seam_grace_window(
             &prev_ctx,

@@ -36,6 +36,7 @@ const SMALL_MESSAGE_DIRECT_FETCH_BYTES: usize = 64 * 1024;
 
 /// Absolute safety cap for any single IMAP literal payload read into memory.
 const MAX_IMAP_LITERAL_BYTES: usize = 2 * 1024 * 1024;
+const MAX_IMAP_LINE_BYTES: usize = 1024 * 1024;
 
 /// Friendly categorized errors emitted by the IMAPS client.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,20 +173,45 @@ impl ImapClient {
         Ok(session)
     }
 
-    /// Runs a single RFC 2177 `IDLE` wait bounded by `wait_timeout`, then cleanly sends `DONE`.
+    /// Runs a single RFC 2177 `IDLE` wait bounded by `wait_timeout`, restoring the short default
+    /// timeout before sending `DONE` and reading the tagged completion response.
     pub fn idle_once(&mut self, wait_timeout: Duration) -> Result<IdleEvent, ImapError> {
+        let short_timeout = self.default_timeout;
+        let tag = self.next_tag();
+        self.write_command(&tag, "IDLE")?;
+        let cont = self.read_line_trimmed()?;
+        if !cont.starts_with('+') {
+            return Err(ImapError::ProtocolError(format!(
+                "server rejected IDLE: {cont}"
+            )));
+        }
+
         let _ = self
             .reader
             .get_ref()
             .get_ref()
             .set_read_timeout(Some(wait_timeout));
-        let res = self.idle_once_on_stream();
+        let event_res = match self.read_line_trimmed() {
+            Ok(line) => Ok(parse_idle_untagged(&line)),
+            Err(ImapError::NetworkTimeout(_)) => Ok(IdleEvent::Timeout),
+            Err(err) => Err(err),
+        };
         let _ = self
             .reader
             .get_ref()
             .get_ref()
-            .set_read_timeout(Some(self.default_timeout));
-        res
+            .set_read_timeout(Some(short_timeout));
+
+        let event = event_res?;
+        self.write_raw("DONE\r\n")?;
+        loop {
+            let line = self.read_line_trimmed()?;
+            if let Some(status) = strip_tag(&line, &tag) {
+                ensure_ok(status, "IDLE DONE")?;
+                break;
+            }
+        }
+        Ok(event)
     }
 }
 
@@ -652,12 +678,17 @@ impl<S: Read + Write> ImapSession<S> {
 
     fn read_line_trimmed(&mut self) -> Result<String, ImapError> {
         let mut buf = Vec::new();
-        let n = self
-            .reader
+        let n = (&mut self.reader)
+            .take((MAX_IMAP_LINE_BYTES + 1) as u64)
             .read_until(b'\n', &mut buf)
             .map_err(classify_io_error)?;
         if n == 0 {
             return Err(ImapError::IoError("服务器提前关闭了 IMAP 连接".to_owned()));
+        }
+        if buf.len() > MAX_IMAP_LINE_BYTES {
+            return Err(ImapError::ProtocolError(
+                "IMAP 响应单行长度超过 1 MiB 安全上限".to_owned(),
+            ));
         }
         let s = String::from_utf8_lossy(&buf);
         Ok(s.trim_end_matches(['\r', '\n']).to_owned())

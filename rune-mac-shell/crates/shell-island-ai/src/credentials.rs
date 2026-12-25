@@ -10,15 +10,11 @@ use std::sync::RwLock;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{ERROR_NOT_FOUND, HLOCAL, LocalFree};
-use windows::Win32::Security::Credentials::{
-    CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW,
-    CredDeleteW, CredFree, CredReadW, CredWriteW,
+use shell_win32::foundation::{
+    MAX_CREDENTIAL_BLOB_BYTES, WindowsCredentialVault, atomic_write_bytes,
+    dpapi_protect as foundation_dpapi_protect, dpapi_unprotect as foundation_dpapi_unprotect,
+    zeroize_bytes,
 };
-use windows::Win32::Security::Cryptography::{
-    CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-};
-use windows::core::{PCWSTR, PWSTR};
 
 /// Target name prefix for entries stored in Windows Credential Manager.
 pub const CREDENTIAL_TARGET_PREFIX: &str = "NanoDock:IslandAI:";
@@ -114,10 +110,6 @@ pub fn credential_target_name(account_id: &str) -> String {
     format!("{CREDENTIAL_TARGET_PREFIX}{}", account_id.trim())
 }
 
-fn to_wide_null(input: &str) -> Vec<u16> {
-    input.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 fn account_entropy(account_id: &str) -> Vec<u8> {
     format!("{DPAPI_SCOPE_TAG}:{}", account_id.trim()).into_bytes()
 }
@@ -141,134 +133,15 @@ fn sanitize_account_filename(account_id: &str) -> String {
     }
 }
 
-struct LocalMemGuard(*mut u8);
-
-impl Drop for LocalMemGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = LocalFree(Some(HLOCAL(self.0.cast())));
-            }
-        }
-    }
-}
-
-struct CredPointerGuard(*mut CREDENTIALW);
-
-impl Drop for CredPointerGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                CredFree(self.0.cast());
-            }
-        }
-    }
-}
-
 /// Encrypts bytes using Windows DPAPI (`CryptProtectData`, current-user scope, no UI prompt).
 pub fn dpapi_protect(plaintext: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
-    let mut in_buf = plaintext.to_vec();
-    let in_len = u32::try_from(in_buf.len())
-        .map_err(|_| "DPAPI plaintext exceeds maximum supported length".to_owned())?;
-    let data_in = CRYPT_INTEGER_BLOB {
-        cbData: in_len,
-        pbData: in_buf.as_mut_ptr(),
-    };
-
-    let mut entropy_buf = entropy.map(<[u8]>::to_vec);
-    let entropy_blob = match entropy_buf.as_mut() {
-        Some(buf) => {
-            let len = u32::try_from(buf.len())
-                .map_err(|_| "DPAPI entropy exceeds maximum supported length".to_owned())?;
-            Some(CRYPT_INTEGER_BLOB {
-                cbData: len,
-                pbData: buf.as_mut_ptr(),
-            })
-        }
-        None => None,
-    };
-
-    let mut data_out = CRYPT_INTEGER_BLOB::default();
-    let res = unsafe {
-        CryptProtectData(
-            &data_in,
-            PCWSTR::null(),
-            entropy_blob
-                .as_ref()
-                .map(|blob| blob as *const CRYPT_INTEGER_BLOB),
-            None,
-            None,
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut data_out,
-        )
-    };
-    in_buf.fill(0);
-    if let Some(buf) = entropy_buf.as_mut() {
-        buf.fill(0);
-    }
-    res.map_err(|e| format!("DPAPI protect failed: {e}"))?;
-
-    let _guard = LocalMemGuard(data_out.pbData);
-    if data_out.pbData.is_null() || data_out.cbData == 0 {
-        return Ok(Vec::new());
-    }
-    let out_bytes =
-        unsafe { std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize) }.to_vec();
-    Ok(out_bytes)
+    foundation_dpapi_protect(plaintext, entropy).map_err(|e| format!("DPAPI protect failed: {e}"))
 }
 
 /// Decrypts bytes previously protected by [`dpapi_protect`].
 pub fn dpapi_unprotect(ciphertext: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
-    let mut in_buf = ciphertext.to_vec();
-    let in_len = u32::try_from(in_buf.len())
-        .map_err(|_| "DPAPI ciphertext exceeds maximum supported length".to_owned())?;
-    let data_in = CRYPT_INTEGER_BLOB {
-        cbData: in_len,
-        pbData: in_buf.as_mut_ptr(),
-    };
-
-    let mut entropy_buf = entropy.map(<[u8]>::to_vec);
-    let entropy_blob = match entropy_buf.as_mut() {
-        Some(buf) => {
-            let len = u32::try_from(buf.len())
-                .map_err(|_| "DPAPI entropy exceeds maximum supported length".to_owned())?;
-            Some(CRYPT_INTEGER_BLOB {
-                cbData: len,
-                pbData: buf.as_mut_ptr(),
-            })
-        }
-        None => None,
-    };
-
-    let mut data_out = CRYPT_INTEGER_BLOB::default();
-    let res = unsafe {
-        CryptUnprotectData(
-            &data_in,
-            None,
-            entropy_blob
-                .as_ref()
-                .map(|blob| blob as *const CRYPT_INTEGER_BLOB),
-            None,
-            None,
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut data_out,
-        )
-    };
-    if let Some(buf) = entropy_buf.as_mut() {
-        buf.fill(0);
-    }
-    res.map_err(|e| format!("DPAPI unprotect failed: {e}"))?;
-
-    let _guard = LocalMemGuard(data_out.pbData);
-    if data_out.pbData.is_null() || data_out.cbData == 0 {
-        return Ok(Vec::new());
-    }
-    let slice = unsafe { std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize) };
-    let out_bytes = slice.to_vec();
-    unsafe {
-        std::ptr::write_bytes(data_out.pbData, 0, data_out.cbData as usize);
-    }
-    Ok(out_bytes)
+    foundation_dpapi_unprotect(ciphertext, entropy)
+        .map_err(|e| format!("DPAPI unprotect failed: {e}"))
 }
 
 /// Stores a secret string in Windows Credential Manager (`CRED_TYPE_GENERIC`).
@@ -277,80 +150,20 @@ pub fn write_windows_credential(
     username: &str,
     secret: &str,
 ) -> Result<(), String> {
-    let mut secret_bytes = secret.as_bytes().to_vec();
-    if secret_bytes.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
-        secret_bytes.fill(0);
-        return Err(format!(
-            "secret exceeds Windows Credential Manager {} byte limit",
-            CRED_MAX_CREDENTIAL_BLOB_SIZE
-        ));
-    }
-    let mut target_wide = to_wide_null(&credential_target_name(account_id));
-    let mut user_wide = to_wide_null(username);
-    let cred = CREDENTIALW {
-        Type: CRED_TYPE_GENERIC,
-        TargetName: PWSTR::from_raw(target_wide.as_mut_ptr()),
-        UserName: PWSTR::from_raw(user_wide.as_mut_ptr()),
-        CredentialBlobSize: secret_bytes.len() as u32,
-        CredentialBlob: secret_bytes.as_mut_ptr(),
-        Persist: CRED_PERSIST_LOCAL_MACHINE,
-        ..Default::default()
-    };
-
-    let res = unsafe { CredWriteW(&cred, 0) };
-    secret_bytes.fill(0);
-    res.map_err(|e| format!("CredWriteW failed: {e}"))
+    WindowsCredentialVault::write_generic(&credential_target_name(account_id), username, secret)
+        .map_err(|e| e.to_string())
 }
 
 /// Reads a generic secret string from Windows Credential Manager (`Ok(None)` when absent).
 pub fn read_windows_credential(account_id: &str) -> Result<Option<String>, String> {
-    let target_wide = to_wide_null(&credential_target_name(account_id));
-    let mut cred_ptr: *mut CREDENTIALW = std::ptr::null_mut();
-    let res = unsafe {
-        CredReadW(
-            PCWSTR::from_raw(target_wide.as_ptr()),
-            CRED_TYPE_GENERIC,
-            None,
-            &mut cred_ptr,
-        )
-    };
-    if let Err(err) = res {
-        if err.code() == ERROR_NOT_FOUND.to_hresult() {
-            return Ok(None);
-        }
-        return Err(format!("CredReadW failed: {err}"));
-    }
-    let _guard = CredPointerGuard(cred_ptr);
-    if cred_ptr.is_null() {
-        return Ok(None);
-    }
-    let cred = unsafe { &*cred_ptr };
-    if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
-        return Ok(Some(String::new()));
-    }
-    let raw = unsafe {
-        std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize)
-    };
-    let secret = String::from_utf8(raw.to_vec())
-        .map_err(|_| "stored Windows credential is not valid UTF-8".to_owned())?;
-    Ok(Some(secret))
+    WindowsCredentialVault::read_generic(&credential_target_name(account_id))
+        .map_err(|e| e.to_string())
 }
 
 /// Deletes a stored entry from Windows Credential Manager (idempotent when missing).
 pub fn delete_windows_credential(account_id: &str) -> Result<(), String> {
-    let target_wide = to_wide_null(&credential_target_name(account_id));
-    let res = unsafe {
-        CredDeleteW(
-            PCWSTR::from_raw(target_wide.as_ptr()),
-            CRED_TYPE_GENERIC,
-            None,
-        )
-    };
-    match res {
-        Ok(()) => Ok(()),
-        Err(err) if err.code() == ERROR_NOT_FOUND.to_hresult() => Ok(()),
-        Err(err) => Err(format!("CredDeleteW failed: {err}")),
-    }
+    WindowsCredentialVault::delete_generic(&credential_target_name(account_id))
+        .map_err(|e| e.to_string())
 }
 
 /// Encrypts `payload` with DPAPI and writes only the Base64 ciphertext envelope to `path`.
@@ -359,15 +172,11 @@ pub fn write_encrypted_session_file(
     account_id: &str,
     payload: &AiSecretPayload,
 ) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create encrypted session directory: {e}"))?;
-    }
     let mut json_bytes = serde_json::to_vec(payload)
         .map_err(|e| format!("failed to serialize secret payload: {e}"))?;
     let entropy = account_entropy(account_id);
     let cipher = dpapi_protect(&json_bytes, Some(&entropy));
-    json_bytes.fill(0);
+    zeroize_bytes(&mut json_bytes);
     let cipher = cipher?;
 
     let envelope = EncryptedSessionEnvelope {
@@ -378,17 +187,8 @@ pub fn write_encrypted_session_file(
     let encoded = serde_json::to_vec_pretty(&envelope)
         .map_err(|e| format!("failed to encode encrypted session envelope: {e}"))?;
 
-    let tmp_path = path.with_extension("dpapi.tmp");
-    fs::write(&tmp_path, &encoded)
-        .map_err(|e| format!("failed writing staging session file: {e}"))?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("failed finalizing encrypted session file: {err}"));
-    }
-    Ok(())
+    atomic_write_bytes(path, &encoded)
+        .map_err(|e| format!("failed finalizing encrypted session file: {e}"))
 }
 
 /// Reads and decrypts a DPAPI session file created by [`write_encrypted_session_file`].
@@ -485,7 +285,7 @@ impl CredentialStore for WindowsCredentialStore {
         let session_path = self.session_file_path(account_id);
         write_encrypted_session_file(&session_path, account_id, payload)?;
         if let Some(api_key) = payload.api_key.as_deref().filter(|k| !k.trim().is_empty())
-            && api_key.len() <= CRED_MAX_CREDENTIAL_BLOB_SIZE as usize
+            && api_key.len() <= MAX_CREDENTIAL_BLOB_BYTES
         {
             let _ = write_windows_credential(account_id, "NanoDockAI", api_key);
         }

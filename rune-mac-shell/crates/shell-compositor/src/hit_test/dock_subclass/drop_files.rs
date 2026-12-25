@@ -2,8 +2,9 @@
 
 use std::path::PathBuf;
 
+use shell_win32::foundation::{HdropFinishGuard, decode_utf16_nul};
 use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragQueryFileW, DragQueryPoint, HDROP};
 
 use crate::Result;
 use crate::window_style::{get_hwnd_dpi_scale, validate_hwnd};
@@ -20,24 +21,10 @@ pub fn set_drag_accept_files(hwnd: isize, accept: bool) -> Result<()> {
     Ok(())
 }
 
-struct HdropFinishGuard(HDROP);
-
-impl Drop for HdropFinishGuard {
-    fn drop(&mut self) {
-        if !self.0.0.is_null() {
-            // SAFETY: `self.0` is a valid `HDROP` from `WM_DROPFILES` owned until `DragFinish`.
-            unsafe {
-                DragFinish(self.0);
-            }
-        }
-    }
-}
-
 /// Decodes a UTF-16 slice up to the first NUL (`0`) code unit, avoiding embedded NULs from
 /// fixed-size or oversized Win32 output buffers.
 pub(in crate::hit_test) fn decode_utf16_nul_truncated(buf: &[u16]) -> String {
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..end])
+    decode_utf16_nul(buf)
 }
 
 /// Decodes a bounded NUL-terminated UTF-16 string pointer into a `String`, returning `None` for

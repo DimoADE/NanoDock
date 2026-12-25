@@ -3,27 +3,10 @@
 //! Guarantees zero handle leaks via an RAII [`HdropFinishGuard`] that unconditionally invokes
 //! `DragFinish` on scope exit (including early returns or panics).
 
-use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+use shell_win32::foundation::{HdropFinishGuard, decode_utf16_nul as decode_utf16_nul_truncated};
+use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
 use crate::hit_test::DockDropFilesEvent;
-
-struct HdropFinishGuard(HDROP);
-
-impl Drop for HdropFinishGuard {
-    fn drop(&mut self) {
-        if !self.0.0.is_null() {
-            // SAFETY: `self.0` is an owned `HDROP` handle from `WM_DROPFILES` until `DragFinish`.
-            unsafe {
-                DragFinish(self.0);
-            }
-        }
-    }
-}
-
-fn decode_utf16_nul_truncated(buf: &[u16]) -> String {
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..end])
-}
 
 /// Safely extracts all dropped file and directory paths from a Win32 `WM_DROPFILES` `HDROP`
 /// handle and unconditionally calls `DragFinish` via RAII guard before returning.

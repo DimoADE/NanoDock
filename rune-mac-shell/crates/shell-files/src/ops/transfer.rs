@@ -8,13 +8,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use crate::model::{
-    BatchRenameItem, BatchRenameRule, ConflictPolicy, CreatedFileIdentity, OverwrittenBackup,
-    TransferKind, TransferProgress, UndoRecord,
+    ConflictPolicy, CreatedFileIdentity, OverwrittenBackup, TransferKind, TransferProgress,
+    UndoRecord,
 };
 
 use super::cancel::{
-    CancelToken, resolve_conflict_path, split_stem_and_ext, unique_keep_both_path,
-    validate_file_name,
+    CancelToken, resolve_conflict_path, unique_keep_both_path, validate_file_name,
 };
 
 /// Streaming I/O copy buffer size (256 KiB) for high-throughput disk transfers.
@@ -319,108 +318,6 @@ where
     Ok(removed)
 }
 
-/// Computes non-destructive batch rename targets for previewing before applying.
-#[must_use]
-pub fn preview_batch_rename(paths: &[PathBuf], rule: &BatchRenameRule) -> Vec<BatchRenameItem> {
-    let start = if rule.start_index == 0 { 1 } else { rule.start_index };
-    paths
-        .iter()
-        .enumerate()
-        .map(|(idx, original)| {
-            let file_name = original
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let (stem, ext) = split_stem_and_ext(&file_name);
-
-            let mut new_stem = if let Some(template) = rule.sequence_template.as_deref()
-                && !template.is_empty()
-            {
-                let seq = format!("{:0width$}", start + idx, width = rule.zero_pad_width);
-                template.replace("{n}", &seq).replace("{name}", stem)
-            } else {
-                stem.to_string()
-            };
-
-            if !rule.find.is_empty() {
-                new_stem = replace_text(&new_stem, &rule.find, &rule.replace, rule.case_sensitive);
-            }
-            new_stem = format!("{}{new_stem}{}", rule.prefix, rule.suffix);
-
-            let new_name = if ext.is_empty() {
-                new_stem
-            } else {
-                format!("{new_stem}.{ext}")
-            };
-            let target = original
-                .parent()
-                .map_or_else(|| PathBuf::from(&new_name), |p| p.join(&new_name));
-            let changed = target != *original;
-
-            BatchRenameItem {
-                original: original.clone(),
-                target,
-                new_name,
-                changed,
-            }
-        })
-        .collect()
-}
-
-/// Applies a batch rename rule atomically (two-phase staging to avoid intra-batch collisions).
-pub fn apply_batch_rename(
-    paths: &[PathBuf],
-    rule: &BatchRenameRule,
-) -> io::Result<(Vec<BatchRenameItem>, UndoRecord)> {
-    let plan = preview_batch_rename(paths, rule);
-    let mut seen_targets = HashSet::new();
-    let sources_lower: HashSet<String> = paths
-        .iter()
-        .map(|p| p.to_string_lossy().to_ascii_lowercase())
-        .collect();
-
-    for item in &plan {
-        if !item.changed {
-            continue;
-        }
-        validate_file_name(&item.new_name)?;
-        let key = item.target.to_string_lossy().to_ascii_lowercase();
-        if !seen_targets.insert(key.clone()) {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("batch rename collision on {}", item.new_name),
-            ));
-        }
-        if item.target.exists() && !sources_lower.contains(&key) {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("target already exists: {}", item.target.display()),
-            ));
-        }
-    }
-
-    // Two-phase rename via unique temporary names to handle swaps/shifts cleanly.
-    let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
-    let pid = std::process::id();
-    for (idx, item) in plan.iter().enumerate() {
-        if !item.changed {
-            continue;
-        }
-        let parent = item.original.parent().unwrap_or_else(|| Path::new(""));
-        let tmp = parent.join(format!(".nanofiles-rename-{pid}-{idx}.tmp"));
-        fs::rename(&item.original, &tmp)?;
-        staged.push((item.original.clone(), tmp, item.target.clone()));
-    }
-
-    let mut pairs = Vec::with_capacity(staged.len());
-    for (orig, tmp, target) in staged {
-        fs::rename(&tmp, &target)?;
-        pairs.push((orig, target));
-    }
-
-    Ok((plan, UndoRecord::BatchRename { pairs }))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn move_single_item<F>(
     src: &Path,
@@ -454,7 +351,13 @@ where
             }
             Err(err) => {
                 // Immediately restore the original destination before inspecting the error.
-                let _ = fs::rename(&staged_old, dest);
+                if let Err(rb_err) = fs::rename(&staged_old, dest) {
+                    eprintln!(
+                        "[shell-files::transfer] rollback staged_old {} -> {}: {rb_err}",
+                        staged_old.display(),
+                        dest.display()
+                    );
+                }
                 if !is_cross_device_error(&err) {
                     return Err(err);
                 }
@@ -532,8 +435,14 @@ where
     };
 
     if let Err(err) = fs::rename(&staged_new, dest) {
-        if let Some(old) = staged_old {
-            let _ = fs::rename(&old, dest);
+        if let Some(old) = staged_old
+            && let Err(rb_err) = fs::rename(&old, dest)
+        {
+            eprintln!(
+                "[shell-files::transfer] rollback staged_old {} -> {}: {rb_err}",
+                old.display(),
+                dest.display()
+            );
         }
         let _ = remove_path(&staged_new);
         return Err(err);
@@ -543,8 +452,14 @@ where
     // (e.g. locked source file), roll back the target so neither source nor original dest is lost.
     if let Err(err) = remove_path(src) {
         let _ = remove_path(dest);
-        if let Some(old) = staged_old {
-            let _ = fs::rename(&old, dest);
+        if let Some(old) = staged_old
+            && let Err(rb_err) = fs::rename(&old, dest)
+        {
+            eprintln!(
+                "[shell-files::transfer] rollback after source removal fail {} -> {}: {rb_err}",
+                old.display(),
+                dest.display()
+            );
         }
         return Err(err);
     }
@@ -571,11 +486,84 @@ fn copy_dir_recursive<F>(
     buf: &mut [u8],
     progress: &mut TransferProgress,
     on_progress: &mut F,
-    mut journal: Option<&mut CopyJournal>,
+    journal: Option<&mut CopyJournal>,
 ) -> io::Result<()>
 where
     F: FnMut(TransferProgress),
 {
+    copy_dir_recursive_depth(
+        src,
+        dest,
+        policy,
+        cancel,
+        buf,
+        progress,
+        on_progress,
+        journal,
+        0,
+    )
+}
+
+const MAX_DIR_COPY_DEPTH: usize = 64;
+
+fn is_symlink_or_reparse_dir(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_dir_recursive_depth<F>(
+    src: &Path,
+    dest: &Path,
+    policy: ConflictPolicy,
+    cancel: &CancelToken,
+    buf: &mut [u8],
+    progress: &mut TransferProgress,
+    on_progress: &mut F,
+    mut journal: Option<&mut CopyJournal>,
+    depth: usize,
+) -> io::Result<()>
+where
+    F: FnMut(TransferProgress),
+{
+    if depth > MAX_DIR_COPY_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("directory copy exceeded max depth ({MAX_DIR_COPY_DEPTH}): {}", src.display()),
+        ));
+    }
+    if is_symlink_or_reparse_dir(src) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to recursively copy directory symlink/junction: {}", src.display()),
+        ));
+    }
+    if let (Ok(canon_src), Some(parent)) = (fs::canonicalize(src), dest.parent())
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+        && canon_parent.starts_with(&canon_src)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing cyclic copy of `{}` into descendant `{}`",
+                src.display(),
+                dest.display()
+            ),
+        ));
+    }
     if let Ok(meta) = fs::symlink_metadata(dest) {
         if !meta.is_dir() {
             if policy != ConflictPolicy::Overwrite {
@@ -617,7 +605,7 @@ where
             continue;
         };
         if child_src.is_dir() {
-            copy_dir_recursive(
+            copy_dir_recursive_depth(
                 &child_src,
                 &child_dest,
                 policy,
@@ -626,6 +614,7 @@ where
                 progress,
                 on_progress,
                 journal.as_deref_mut(),
+                depth + 1,
             )?;
         } else {
             copy_file_stream(
@@ -938,25 +927,4 @@ fn remove_path(path: &Path) -> io::Result<()> {
     } else {
         fs::remove_file(path)
     }
-}
-
-fn replace_text(input: &str, find: &str, replace: &str, case_sensitive: bool) -> String {
-    if case_sensitive {
-        return input.replace(find, replace);
-    }
-    let lower_input = input.to_lowercase();
-    let lower_find = find.to_lowercase();
-    if lower_find.is_empty() || lower_input.len() != input.len() {
-        return input.replace(find, replace);
-    }
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0usize;
-    while let Some(rel) = lower_input[cursor..].find(&lower_find) {
-        let start = cursor + rel;
-        out.push_str(&input[cursor..start]);
-        out.push_str(replace);
-        cursor = start + lower_find.len();
-    }
-    out.push_str(&input[cursor..]);
-    out
 }

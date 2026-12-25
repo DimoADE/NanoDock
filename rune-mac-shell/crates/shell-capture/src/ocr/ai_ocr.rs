@@ -7,7 +7,7 @@ use windows::Win32::Foundation::GetLastError;
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_FLAG_SECURE,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders,
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+    WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
     WinHttpSetTimeouts,
 };
@@ -370,17 +370,7 @@ fn parse_url(url: &str) -> Result<(bool, String, u16, String), OcrError> {
     Ok((https, host, port, path.to_owned()))
 }
 
-struct WinHttpHandle(*mut std::ffi::c_void);
-
-impl Drop for WinHttpHandle {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = WinHttpCloseHandle(self.0);
-            }
-        }
-    }
-}
+use shell_win32::foundation::WinHttpHandle;
 
 pub(crate) fn winhttp_post_json(
     protocol: AiApiProtocol,

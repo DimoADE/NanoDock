@@ -4436,6 +4436,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sevenz-rust2",
+ "shell-win32",
  "tar",
  "windows",
  "windows-core 0.62.2",
@@ -4461,6 +4462,7 @@ dependencies = [
 name = "shell-compositor"
 version = "0.3.0"
 dependencies = [
+ "shell-win32",
  "windows",
  "windows-collections",
  "windows-core 0.62.2",
@@ -4501,6 +4503,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shell-island-core",
+ "shell-win32",
  "time",
  "ureq",
  "uuid",
@@ -4525,10 +4528,10 @@ dependencies = [
  "serde_json",
  "sha2",
  "shell-island-core",
+ "shell-win32",
  "time",
  "ureq",
  "uuid",
- "windows",
 ]
 
 [[package]]
@@ -4538,8 +4541,8 @@ dependencies = [
  "base64 0.22.1",
  "native-tls",
  "shell-island-core",
+ "shell-win32",
  "time",
- "windows",
  "windows-registry",
 ]
 
@@ -4644,6 +4647,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "ureq",
  "windows",
  "windows-core 0.62.2",
  "windows-link 0.2.1",

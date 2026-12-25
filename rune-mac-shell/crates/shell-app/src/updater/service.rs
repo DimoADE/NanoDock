@@ -533,7 +533,7 @@ pub fn download_and_install_update(runtime: &Arc<ShellRuntime>) -> Result<(), St
             return Err("no available update to download".into());
         };
         if !avail.has_verified_package() {
-            let url = avail.release_url.clone();
+            let url = sanitize_github_release_url(&avail.release_url);
             drop(guard);
             let _ = shell_win32::open_settings_uri(&url);
             return Ok(());
@@ -681,6 +681,17 @@ pub fn skip_available_version(runtime: &ShellRuntime) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn sanitize_github_release_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("https://github.com/")
+        && !trimmed.bytes().any(|b| b <= 0x20 || b == b'"' || b == b'\'')
+    {
+        trimmed.to_owned()
+    } else {
+        RELEASES_PAGE_URL.to_owned()
+    }
+}
+
 /// Opens either the available release's tag page or the general GitHub Releases page.
 pub fn open_release_page() {
     let url = {
@@ -688,8 +699,7 @@ pub fn open_release_page() {
         guard
             .status
             .available_update()
-            .map(|u| u.release_url.clone())
-            .filter(|u| !u.is_empty())
+            .map(|u| sanitize_github_release_url(&u.release_url))
             .unwrap_or_else(|| RELEASES_PAGE_URL.to_owned())
     };
     let _ = shell_win32::open_settings_uri(&url);

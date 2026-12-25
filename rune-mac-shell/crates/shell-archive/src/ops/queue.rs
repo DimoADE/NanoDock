@@ -209,12 +209,19 @@ impl ArchiveTaskQueue {
             state: Mutex::new(QueueState { pending: VecDeque::new(), records: HashMap::new(), observer: None, shutdown: false }),
             work_cv: Condvar::new(), done_cv: Condvar::new(), next_id: AtomicU64::new(1),
         });
-        let workers = (0..clamped)
-            .map(|idx| {
-                let shared = Arc::clone(&inner);
-                thread::Builder::new().name(format!("nanoarchive-worker-{idx}")).spawn(move || worker_loop(shared)).expect("spawn archive queue worker")
-            })
-            .collect();
+        let mut workers = Vec::with_capacity(clamped);
+        for idx in 0..clamped {
+            let shared = Arc::clone(&inner);
+            match thread::Builder::new()
+                .name(format!("nanoarchive-worker-{idx}"))
+                .spawn(move || worker_loop(shared))
+            {
+                Ok(handle) => workers.push(handle),
+                Err(err) => {
+                    eprintln!("[shell-archive::queue] spawn archive worker {idx} failed: {err}");
+                }
+            }
+        }
         Self { inner, workers, max_parallel: clamped }
     }
 
@@ -247,7 +254,11 @@ impl ArchiveTaskQueue {
         let snap = empty_snapshot(task_id, kind, title_str.clone(), subtitle_str.clone(), TaskState::Queued);
 
         let obs = {
-            let mut st = self.inner.state.lock().expect("queue lock");
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.records.insert(task_id, TaskRecord { snapshot: snap.clone(), cancel: cancel.clone(), pause: pause.clone() });
             st.pending.push_back(QueuedJob { task_id, kind, title: title_str, subtitle: subtitle_str, cancel, pause, run: Box::new(job) });
             self.inner.work_cv.notify_one();
@@ -325,7 +336,11 @@ impl ArchiveTaskQueue {
 
     fn mutate_task_state(&self, task_id: u64, f: impl FnOnce(&mut TaskRecord) -> bool) -> bool {
         let notify = {
-            let mut st = self.inner.state.lock().expect("queue lock");
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(rec) = st.records.get_mut(&task_id) else {
                 return false;
             };

@@ -569,3 +569,49 @@ fn redline_no_fixed_byte_prefix_slice_ascii_ci() {
     );
 }
 
+/// Wave 2 Gate (T2.4): Forbid silent `let _ =` error swallowing on file write/rename/save calls
+/// inside critical persistence, quarantine, rollback, and transfer modules.
+#[test]
+fn redline_no_silent_persistence_error_drops() {
+    let crates_dir = workspace_crates_dir();
+    let critical_dirs = [
+        crates_dir.join("shell-win32").join("src").join("dock_store"),
+        crates_dir.join("shell-appmgr").join("src").join("uninstall"),
+        crates_dir.join("shell-appmgr").join("src").join("data_mgr"),
+        crates_dir.join("shell-files").join("src").join("ops"),
+        crates_dir.join("shell-archive").join("src"),
+    ];
+    let forbidden_patterns = [
+        "let _ = std::fs::write(",
+        "let _ = fs::write(",
+        "let _ = std::fs::rename(",
+        "let _ = fs::rename(",
+        "let _ = std::fs::copy(",
+        "let _ = fs::copy(",
+        "let _ = store.save(",
+        "let _ = self.save(",
+    ];
+    let mut violations = Vec::new();
+    for dir in critical_dirs {
+        let mut files = Vec::new();
+        collect_prod_rs_files(&dir, &mut files);
+        for file in files {
+            let src = fs::read_to_string(&file).expect("read critical persistence source");
+            let prod = strip_comments_and_inline_tests(&src);
+            for pat in forbidden_patterns {
+                if prod.contains(pat) {
+                    violations.push(format!(
+                        "{}: silent error drop `{pat}` forbidden in persistence/rollback paths; use nano_core::log_if_err! or log the Err",
+                        crates_rel(&file)
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "Wave 2 T2.4 silent persistence error drop redline violated:\n{}",
+        violations.join("\n")
+    );
+}
+

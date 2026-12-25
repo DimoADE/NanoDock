@@ -2,51 +2,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
-use windows::core::HSTRING;
-
 use crate::{Result, ShellWin32Error};
 
-pub(crate) fn atomic_write_json_file(path: &Path, json: &str, fallback_name: &str) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            ShellWin32Error::InvalidState(format!(
-                "create store dir {}: {e}",
-                parent.display()
-            ))
-        })?;
-    }
-
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(fallback_name);
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_name = format!("{file_name}.tmp.{}.{seq}", std::process::id());
-    let tmp_path = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => PathBuf::from(tmp_name),
-    };
-
-    if let Err(e) = std::fs::write(&tmp_path, json) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(ShellWin32Error::InvalidState(format!(
-            "write temp {}: {e}",
-            tmp_path.display()
-        )));
-    }
-
-    let wide_src = HSTRING::from(tmp_path.as_os_str());
-    let wide_dst = HSTRING::from(path.as_os_str());
-    if let Err(e) = unsafe { MoveFileExW(&wide_src, &wide_dst, MOVEFILE_REPLACE_EXISTING) } {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(ShellWin32Error::win32("MoveFileExW(atomic_write_json_file)", e));
-    }
-
-    Ok(())
+pub(crate) fn atomic_write_json_file(path: &Path, json: &str, _fallback_name: &str) -> Result<()> {
+    crate::foundation::atomic_write_bytes(path, json.as_bytes())
 }
 
 #[derive(Debug, Default)]

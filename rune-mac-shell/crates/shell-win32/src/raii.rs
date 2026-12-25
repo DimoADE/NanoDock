@@ -27,7 +27,9 @@ use windows::Win32::Storage::FileSystem::{
     FindFirstChangeNotificationW, FindNextChangeNotification, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::{CoTaskMemFree, STGMEDIUM};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
+};
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
 };
@@ -631,6 +633,24 @@ impl OwnedLibrary {
     pub fn load(name: &str) -> Option<Self> {
         let wide = HSTRING::from(name);
         let hmod = unsafe { LoadLibraryW(&wide) }.ok()?;
+        if hmod.is_invalid() || hmod.0.is_null() {
+            None
+        } else {
+            Some(Self(hmod))
+        }
+    }
+
+    /// Loads a trusted Windows system DLL strictly from `%SystemRoot%\System32`
+    /// (`LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`) to prevent DLL search-order hijacking.
+    pub fn load_system(name: &str) -> Option<Self> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.contains('\\') || trimmed.contains('/') {
+            return None;
+        }
+        let wide = HSTRING::from(trimmed);
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 DLL filename with no directory traversal.
+        let hmod =
+            unsafe { LoadLibraryExW(&wide, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()?;
         if hmod.is_invalid() || hmod.0.is_null() {
             None
         } else {

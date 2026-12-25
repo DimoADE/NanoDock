@@ -169,6 +169,13 @@ fn next_entry_id() -> String {
     format!("vault-{nanos:x}-{seq:x}")
 }
 
+#[cfg(windows)]
+fn atomic_write_bytes(path: &Path, data: &[u8]) -> ArchiveResult<()> {
+    shell_win32::foundation::atomic_write_bytes(path, data)
+        .map_err(|err| ArchiveError::Other(format!("atomic write failed: {err}")))
+}
+
+#[cfg(not(windows))]
 fn atomic_write_bytes(path: &Path, data: &[u8]) -> ArchiveResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -189,106 +196,15 @@ fn atomic_write_bytes(path: &Path, data: &[u8]) -> ArchiveResult<()> {
 }
 
 #[cfg(windows)]
-struct LocalAllocGuard(*mut u8);
-
-#[cfg(windows)]
-impl Drop for LocalAllocGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = windows::Win32::Foundation::LocalFree(Some(
-                    windows::Win32::Foundation::HLOCAL(self.0.cast()),
-                ));
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
 fn protect_bytes(plain: &[u8]) -> ArchiveResult<Vec<u8>> {
-    use windows::Win32::Security::Cryptography::{
-        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
-    };
-    use windows_core::PCWSTR;
-
-    let in_len = u32::try_from(plain.len())
-        .map_err(|_| ArchiveError::Other("vault payload exceeds 4 GiB".to_string()))?;
-    let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: in_len,
-        pbData: if in_len == 0 {
-            std::ptr::null_mut()
-        } else {
-            plain.as_ptr().cast_mut()
-        },
-    };
-    let entropy_blob = CRYPT_INTEGER_BLOB {
-        cbData: DPAPI_ENTROPY.len() as u32,
-        pbData: DPAPI_ENTROPY.as_ptr().cast_mut(),
-    };
-    let mut out_blob = CRYPT_INTEGER_BLOB::default();
-
-    unsafe {
-        CryptProtectData(
-            &in_blob,
-            PCWSTR::null(),
-            Some(&entropy_blob),
-            None,
-            None,
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
-        )
-    }
-    .map_err(|err| ArchiveError::Other(format!("DPAPI CryptProtectData failed: {err}")))?;
-
-    let _guard = LocalAllocGuard(out_blob.pbData);
-    if out_blob.pbData.is_null() || out_blob.cbData == 0 {
-        return Ok(Vec::new());
-    }
-    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
-    Ok(slice.to_vec())
+    shell_win32::foundation::dpapi_protect(plain, Some(DPAPI_ENTROPY))
+        .map_err(|err| ArchiveError::Other(format!("DPAPI CryptProtectData failed: {err}")))
 }
 
 #[cfg(windows)]
 fn unprotect_bytes(cipher: &[u8]) -> ArchiveResult<Vec<u8>> {
-    use windows::Win32::Security::Cryptography::{
-        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
-    };
-
-    let in_len = u32::try_from(cipher.len())
-        .map_err(|_| ArchiveError::CorruptArchive("vault ciphertext exceeds 4 GiB".to_string()))?;
-    let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: in_len,
-        pbData: if in_len == 0 {
-            std::ptr::null_mut()
-        } else {
-            cipher.as_ptr().cast_mut()
-        },
-    };
-    let entropy_blob = CRYPT_INTEGER_BLOB {
-        cbData: DPAPI_ENTROPY.len() as u32,
-        pbData: DPAPI_ENTROPY.as_ptr().cast_mut(),
-    };
-    let mut out_blob = CRYPT_INTEGER_BLOB::default();
-
-    unsafe {
-        CryptUnprotectData(
-            &in_blob,
-            None,
-            Some(&entropy_blob),
-            None,
-            None,
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
-        )
-    }
-    .map_err(|err| ArchiveError::Other(format!("DPAPI CryptUnprotectData failed: {err}")))?;
-
-    let _guard = LocalAllocGuard(out_blob.pbData);
-    if out_blob.pbData.is_null() || out_blob.cbData == 0 {
-        return Ok(Vec::new());
-    }
-    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
-    Ok(slice.to_vec())
+    shell_win32::foundation::dpapi_unprotect(cipher, Some(DPAPI_ENTROPY))
+        .map_err(|err| ArchiveError::Other(format!("DPAPI CryptUnprotectData failed: {err}")))
 }
 
 #[cfg(not(windows))]

@@ -1,17 +1,19 @@
+use std::collections::VecDeque;
+
 const MAX_UNDO_DEPTH: usize = 128;
 
-/// Bounded undo/redo snapshot stack for non-destructive document editing.
+/// Bounded O(1) undo/redo snapshot stack for non-destructive document editing.
 #[derive(Debug, Clone)]
 pub(crate) struct UndoRedoStack<T> {
-    undo: Vec<T>,
-    redo: Vec<T>,
+    undo: VecDeque<T>,
+    redo: VecDeque<T>,
 }
 
 impl<T> Default for UndoRedoStack<T> {
     fn default() -> Self {
         Self {
-            undo: Vec::new(),
-            redo: Vec::new(),
+            undo: VecDeque::new(),
+            redo: VecDeque::new(),
         }
     }
 }
@@ -19,27 +21,27 @@ impl<T> Default for UndoRedoStack<T> {
 impl<T: Clone> UndoRedoStack<T> {
     pub(crate) fn record_before_mutation(&mut self, current: T) {
         if self.undo.len() >= MAX_UNDO_DEPTH {
-            self.undo.remove(0);
+            self.undo.pop_front();
         }
-        self.undo.push(current);
+        self.undo.push_back(current);
         self.redo.clear();
     }
 
     pub(crate) fn undo(&mut self, current: T) -> Option<T> {
-        let prev = self.undo.pop()?;
+        let prev = self.undo.pop_back()?;
         if self.redo.len() >= MAX_UNDO_DEPTH {
-            self.redo.remove(0);
+            self.redo.pop_front();
         }
-        self.redo.push(current);
+        self.redo.push_back(current);
         Some(prev)
     }
 
     pub(crate) fn redo(&mut self, current: T) -> Option<T> {
-        let next = self.redo.pop()?;
+        let next = self.redo.pop_back()?;
         if self.undo.len() >= MAX_UNDO_DEPTH {
-            self.undo.remove(0);
+            self.undo.pop_front();
         }
-        self.undo.push(current);
+        self.undo.push_back(current);
         Some(next)
     }
 

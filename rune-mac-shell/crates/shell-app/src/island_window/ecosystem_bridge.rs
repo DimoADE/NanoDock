@@ -7,10 +7,9 @@
 //!   `DailyService::ingest_mail_ics_invite(...)`, plus local clock & lunar label helpers.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use nano_i18n::{AppUserError, UiLocale};
 use shell_archive::ops::{CancelToken, PauseFlag, ProgressReporter, run_compress};
@@ -838,15 +837,6 @@ pub(crate) fn default_daily_storage_path() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join("rune-mac-shell").join("island_daily.json")
-}
-
-pub(crate) fn sleep_interruptible(total: Duration, slice: Duration, running: &AtomicBool) {
-    let mut remaining = total;
-    while !remaining.is_zero() && running.load(Ordering::Acquire) {
-        let step = remaining.min(slice);
-        thread::sleep(step);
-        remaining = remaining.saturating_sub(step);
-    }
 }
 
 #[cfg(test)]

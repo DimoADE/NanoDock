@@ -627,6 +627,11 @@ fn backup_corrupt_settings_file(path: &Path, raw: &str) {
     backup_name.push(".corrupt");
     let backup_path = path.with_file_name(backup_name);
     if !backup_path.exists() {
-        let _ = std::fs::write(&backup_path, raw);
+        nano_core::log_if_err!(
+            std::fs::write(&backup_path, raw),
+            "shell-win32::dock_store::settings",
+            "write corrupt settings backup {}",
+            backup_path.display()
+        );
     }
 }

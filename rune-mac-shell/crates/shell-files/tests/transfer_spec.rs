@@ -424,3 +424,41 @@ fn transfer_error_boundaries_same_dir_move_missing_source_and_batch_rename_swaps
     assert_eq!(removed, 2);
     assert!(!dst_dir.join("folder_a").exists() && !dst_dir.join("stay.txt").exists());
 }
+
+#[test]
+fn copy_dir_recursive_blocks_cyclic_descendant_and_batch_rename_rolls_back_on_error() {
+    let tmp = TempDir::new("cycle-and-rollback");
+
+    // 1. Cyclic copy: attempting to copy `parent` into `parent/child` must be rejected.
+    let parent_dir = tmp.path().join("parent");
+    let child_dir = parent_dir.join("child");
+    fs::create_dir_all(&child_dir).unwrap();
+    fs::write(parent_dir.join("a.txt"), b"hello").unwrap();
+    let cyclic_err = copy_items(
+        40,
+        std::slice::from_ref(&parent_dir),
+        &child_dir,
+        ConflictPolicy::Overwrite,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .expect_err("cyclic directory copy into descendant must fail");
+    assert_eq!(cyclic_err.kind(), ErrorKind::InvalidInput);
+
+    // 2. Batch rename mid-batch failure (second item missing) must roll back the first item cleanly.
+    let rb_dir = tmp.path().join("rb");
+    fs::create_dir_all(&rb_dir).unwrap();
+    let existing = rb_dir.join("first.txt");
+    let missing = rb_dir.join("missing.txt");
+    fs::write(&existing, b"keep-me").unwrap();
+    let rule = BatchRenameRule {
+        prefix: "renamed_".into(),
+        ..BatchRenameRule::default()
+    };
+    let err = apply_batch_rename(&[existing.clone(), missing], &rule)
+        .expect_err("mid-batch missing file must fail");
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+    assert!(existing.is_file(), "first file must be rolled back to its original name");
+    assert_eq!(fs::read(&existing).unwrap(), b"keep-me");
+    assert!(!rb_dir.join("renamed_first.txt").exists());
+}

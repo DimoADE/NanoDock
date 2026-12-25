@@ -478,6 +478,7 @@ fn build_dock_app(
             let presented_bounds = rt.state.current_animated_bounds();
             let presented_hit_rect = rt.state.current_pill_hit_rect();
             let presented_hide_progress = rt.state.hide_progress();
+            let mut runtime_sync: Option<(Arc<ShellRuntime>, bool, bool)> = None;
             if let Ok(mut guard) = dock_comp_for_frame.lock() {
                 guard.sync_presented_optical_state(
                     rt.state.frosted,
@@ -486,28 +487,27 @@ fn build_dock_app(
                     rt.state.max_scale(),
                     rt.state.is_animating(),
                 );
-                // Hover-only fisheye motion can move slots without changing the item list.
                 if let Some(runtime) = guard.runtime.as_ref().and_then(Weak::upgrade) {
-                    runtime.sync_dock_live_hit_snapshot(&rt.state);
                     let want_igpu = guard.is_low_cost_igpu();
                     let want_bd_unavail = !is_headless && guard.is_host_backdrop_unavailable();
-                    if runtime.set_low_cost_igpu(want_igpu) {
-                        runtime.windows.popover_handle.update(move |st, _| {
-                            st.set_low_cost_igpu(want_igpu);
-                        });
-                    }
-                    if rt.state.low_cost_igpu != want_igpu
-                        || rt.state.host_backdrop_unavailable != want_bd_unavail
-                    {
-                        runtime.windows.dock_handle.update(move |st, _| {
-                            st.low_cost_igpu = want_igpu;
-                            st.host_backdrop_unavailable = want_bd_unavail;
-                        });
-                    }
+                    runtime_sync = Some((runtime, want_igpu, want_bd_unavail));
                 }
                 guard.sync_presented_hide_progress(presented_hide_progress);
                 guard.set_blur_percent(rt.state.blur_percent);
                 guard.sync_presented_frame(presented_bounds, presented_hit_rect, presented_rt);
+            }
+            // Sync hover hit snapshot & optical state outside `dock_compositor.lock()`.
+            if let Some((runtime, want_igpu, want_bd_unavail)) = runtime_sync {
+                runtime.sync_dock_live_hit_snapshot(&rt.state);
+                if runtime.set_low_cost_igpu(want_igpu) {
+                    runtime.windows.popover_handle.update(move |st, _| st.set_low_cost_igpu(want_igpu));
+                }
+                if rt.state.low_cost_igpu != want_igpu || rt.state.host_backdrop_unavailable != want_bd_unavail {
+                    runtime.windows.dock_handle.update(move |st, _| {
+                        st.low_cost_igpu = want_igpu;
+                        st.host_backdrop_unavailable = want_bd_unavail;
+                    });
+                }
             }
             if startup_metrics::global().on_dock_frame_presented()
                 == startup_metrics::StartupHandoffAction::TriggerDeferredHideAndBootstrap

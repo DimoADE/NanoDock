@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -38,14 +38,13 @@ use super::bridge_server::IslandBridgeServer;
 pub(crate) use super::ecosystem_bridge::NanoDockShelfBridge;
 use super::ecosystem_bridge::{
     current_unix_secs, default_daily_storage_path, format_builtin_page_summary,
-    local_clock_and_lunar, reconcile_service, should_offload_ui_action, sleep_interruptible,
+    local_clock_and_lunar, reconcile_service, should_offload_ui_action,
 };
 use super::live_activity::LiveActivityBus;
 use super::module_hub_media::{HubMediaState, NetworkRttProbe};
 use super::perf_bridge::PerfDiskHistory;
 
 const COORDINATOR_TICK_INTERVAL: Duration = Duration::from_secs(2);
-const COORDINATOR_SLEEP_SLICE: Duration = Duration::from_millis(80);
 const MAX_PENDING_STARTUP_IM: usize = 32;
 
 #[derive(Clone, Copy, Default)]
@@ -141,6 +140,7 @@ pub(crate) struct IslandModuleHub {
     prefs_tx: Mutex<Option<mpsc::Sender<NanoIslandPreferences>>>,
     prefs_worker: Mutex<Option<JoinHandle<()>>>,
     ticker_running: Arc<AtomicBool>,
+    ticker_wake: Arc<(Mutex<()>, Condvar)>,
     ticker_worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -212,6 +212,7 @@ impl IslandModuleHub {
             prefs_tx: Mutex::new(None),
             prefs_worker: Mutex::new(None),
             ticker_running: Arc::new(AtomicBool::new(false)),
+            ticker_wake: Arc::new((Mutex::new(()), Condvar::new())),
             ticker_worker: Mutex::new(None),
         }
     }
@@ -448,12 +449,10 @@ impl IslandModuleHub {
         } else if visible && !was_visible {
             let hub = Arc::clone(self);
             if !self.is_headless {
-                let _ = thread::Builder::new()
-                    .name("island-hub-wake-sync".into())
-                    .spawn(move || {
-                        hub.push_snapshot_to_ui();
-                        hub.push_live_media_to_runtime();
-                    });
+                crate::os_services::thread_pool::submit_mta(move || {
+                    hub.push_snapshot_to_ui();
+                    hub.push_live_media_to_runtime();
+                });
             }
         }
     }
@@ -480,16 +479,11 @@ impl IslandModuleHub {
         }
         let hub = Arc::clone(self);
         let in_flight = Arc::clone(&self.perf_refresh_in_flight);
-        let spawned = thread::Builder::new()
-            .name("island-perf-hydrate".into())
-            .spawn(move || {
-                hub.sample_perf_if_due(true);
-                hub.push_snapshot_to_ui();
-                in_flight.store(false, Ordering::Release);
-            });
-        if spawned.is_err() {
-            self.perf_refresh_in_flight.store(false, Ordering::Release);
-        }
+        crate::os_services::thread_pool::submit_mta(move || {
+            hub.sample_perf_if_due(true);
+            hub.push_snapshot_to_ui();
+            in_flight.store(false, Ordering::Release);
+        });
     }
 
     /// Returns `true` when an unexpired alert banner is currently active for compact display.
@@ -524,12 +518,10 @@ impl IslandModuleHub {
     pub(crate) fn dispatch_action_for_ui(self: &Arc<Self>, action: IslandAction) {
         if !self.is_headless && should_offload_ui_action(&action) {
             let hub = Arc::clone(self);
-            let _ = thread::Builder::new()
-                .name("island-hub-action".into())
-                .spawn(move || {
-                    hub.dispatch_action(action);
-                    hub.push_snapshot_to_ui();
-                });
+            crate::os_services::thread_pool::submit_mta(move || {
+                hub.dispatch_action(action);
+                hub.push_snapshot_to_ui();
+            });
             return;
         }
         self.dispatch_action(action);
@@ -897,6 +889,7 @@ impl IslandModuleHub {
         }
         let weak_hub = Arc::downgrade(self);
         let running = Arc::clone(&self.ticker_running);
+        let wake = Arc::clone(&self.ticker_wake);
         let spawned = thread::Builder::new()
             .name("nanoisland-module-hub".to_owned())
             .spawn(move || {
@@ -905,11 +898,12 @@ impl IslandModuleHub {
                         break;
                     };
                     hub.coordinator_tick_once();
-                    sleep_interruptible(
-                        COORDINATOR_TICK_INTERVAL,
-                        COORDINATOR_SLEEP_SLICE,
-                        &running,
-                    );
+                    let (lock, cv) = &*wake;
+                    let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !running.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = cv.wait_timeout(guard, COORDINATOR_TICK_INTERVAL);
                 }
             });
         match spawned {
@@ -925,6 +919,10 @@ impl IslandModuleHub {
 
     fn stop_coordinator_ticker(&self) {
         self.ticker_running.store(false, Ordering::Release);
+        let (lock, cv) = &*self.ticker_wake;
+        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        cv.notify_all();
+        drop(guard);
         let maybe_handle = self
             .ticker_worker
             .lock()

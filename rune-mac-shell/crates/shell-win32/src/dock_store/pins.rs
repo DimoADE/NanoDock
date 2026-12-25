@@ -129,7 +129,7 @@ impl PinStore {
             let cleaned = deduplicate_pins_in_place(&mut pins);
             let store = Self { path, pins };
             if cleaned {
-                let _ = store.save();
+                nano_core::log_if_err!(store.save(), "shell-win32::dock_store::pins", "persist deduplicated pins");
             }
             return store;
         }
@@ -137,7 +137,7 @@ impl PinStore {
         let mut pins = seed_fn();
         let _ = deduplicate_pins_in_place(&mut pins);
         let store = Self { path, pins };
-        let _ = store.save();
+        nano_core::log_if_err!(store.save(), "shell-win32::dock_store::pins", "persist seeded pins");
         store
     }
 

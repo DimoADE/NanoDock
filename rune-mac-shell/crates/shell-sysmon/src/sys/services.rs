@@ -13,9 +13,9 @@ use windows::Win32::Foundation::{
     ERROR_SERVICE_NOT_ACTIVE,
 };
 use windows::Win32::System::Services::{
-    CloseServiceHandle, ControlService, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW,
+    ControlService, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW,
     OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW, SC_ENUM_PROCESS_INFO,
-    SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_ACCEPT_STOP,
+    SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_ACCEPT_STOP,
     SERVICE_AUTO_START, SERVICE_BOOT_START, SERVICE_CONTINUE_PENDING, SERVICE_CONTROL_STOP,
     SERVICE_DEMAND_START, SERVICE_DISABLED, SERVICE_PAUSE_PENDING, SERVICE_PAUSED,
     SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
@@ -28,17 +28,7 @@ use crate::model::{SystemServiceRow, WindowsServiceStatus};
 
 const START_TYPE_CACHE_TTL: Duration = Duration::from_secs(60);
 
-struct OwnedScHandle(SC_HANDLE);
-
-impl Drop for OwnedScHandle {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() && !self.0.0.is_null() {
-            unsafe {
-                let _ = CloseServiceHandle(self.0);
-            }
-        }
-    }
-}
+use shell_win32::foundation::OwnedScHandle;
 
 #[derive(Default)]
 struct ServiceStartTypeCache {

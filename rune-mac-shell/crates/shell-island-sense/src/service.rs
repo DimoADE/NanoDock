@@ -5,7 +5,7 @@
 //! perform **zero** OS polling.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -30,6 +30,7 @@ use crate::wireless::{
 
 const DEFAULT_POLL_INTERVAL_MS: u64 = 1_000;
 const WIRELESS_POLL_EVERY_MS: u64 = 30_000;
+const ENUM_WINDOWS_IDLE_FALLBACK_MS: u64 = 5_000;
 const MAX_PENDING_ALERTS: usize = 32;
 
 const fn default_true() -> bool {
@@ -109,6 +110,8 @@ struct SenseState {
     pending_alerts: Vec<IslandAlertBanner>,
     last_wireless_poll: Option<Instant>,
     force_wireless_refresh: bool,
+    last_enum_windows_rev: u64,
+    last_enum_windows_at: Option<Instant>,
 }
 
 impl SenseState {
@@ -140,6 +143,8 @@ impl SenseState {
             pending_alerts: Vec::new(),
             last_wireless_poll: None,
             force_wireless_refresh: true,
+            last_enum_windows_rev: 0,
+            last_enum_windows_at: None,
         }
     }
 
@@ -205,7 +210,7 @@ impl SenseState {
         }
     }
 
-    fn take_poll_plan(&mut self, force_wireless: bool) -> SensorPollPlan {
+    fn take_poll_plan(&mut self, force_wireless: bool, window_rev: u64) -> SensorPollPlan {
         let any_enabled = self.config.any_polling_enabled();
         let poll_wireless = if self.config.enable_wireless_monitor {
             let due = force_wireless
@@ -221,17 +226,30 @@ impl SenseState {
         } else {
             false
         };
+        let flash_pinned_hwnds = if self.config.enable_im_monitor {
+            self.im.flash_pinned_hwnds()
+        } else {
+            Vec::new()
+        };
+        let need_window_enum = (self.config.enable_im_monitor || self.config.enable_privacy_monitor)
+            && (self.last_enum_windows_at.is_none()
+                || window_rev != self.last_enum_windows_rev
+                || !flash_pinned_hwnds.is_empty()
+                || self.last_enum_windows_at.is_some_and(|t| {
+                    t.elapsed() >= Duration::from_millis(ENUM_WINDOWS_IDLE_FALLBACK_MS)
+                }));
+        if need_window_enum {
+            self.last_enum_windows_rev = window_rev;
+            self.last_enum_windows_at = Some(Instant::now());
+        }
         SensorPollPlan {
             any_enabled,
-            poll_im: self.config.enable_im_monitor,
+            poll_im: self.config.enable_im_monitor && need_window_enum,
             poll_privacy: self.config.enable_privacy_monitor,
+            poll_screen_share: self.config.enable_privacy_monitor && need_window_enum,
             poll_input_hud: self.config.enable_input_hud,
             poll_wireless,
-            flash_pinned_hwnds: if self.config.enable_im_monitor {
-                self.im.flash_pinned_hwnds()
-            } else {
-                Vec::new()
-            },
+            flash_pinned_hwnds,
             interval_ms: self.config.poll_interval_ms.clamp(150, 10_000),
         }
     }
@@ -241,6 +259,7 @@ struct SensorPollPlan {
     any_enabled: bool,
     poll_im: bool,
     poll_privacy: bool,
+    poll_screen_share: bool,
     poll_input_hud: bool,
     poll_wireless: bool,
     flash_pinned_hwnds: Vec<isize>,
@@ -253,6 +272,7 @@ type OnChangeCallback = Arc<dyn Fn() + Send + Sync>;
 pub struct SenseService {
     state: Arc<Mutex<SenseState>>,
     wake: Arc<(Mutex<u64>, Condvar)>,
+    window_topology_rev: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
     on_change: Arc<RwLock<Option<OnChangeCallback>>>,
@@ -271,11 +291,19 @@ impl SenseService {
         Self {
             state: Arc::new(Mutex::new(SenseState::new(config))),
             wake: Arc::new((Mutex::new(0), Condvar::new())),
+            window_topology_rev: Arc::new(AtomicU64::new(1)),
             running: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
             on_change: Arc::new(RwLock::new(None)),
             lyrics,
         }
+    }
+
+    /// Signals from `WindowTracker` WinEvents that top-level window topology or titles changed,
+    /// triggering an immediate `EnumWindows` pass instead of busy-polling while idle.
+    pub fn notify_window_topology_changed(&self) {
+        self.window_topology_rev.fetch_add(1, Ordering::AcqRel);
+        self.notify_worker();
     }
 
     pub fn with_defaults() -> Self {
@@ -315,7 +343,8 @@ impl SenseService {
     /// Executes one polling pass across enabled sensors only (zero OS calls for disabled items,
     /// and never holds the internal state mutex during Win32/Registry/Bluetooth calls).
     pub fn poll_once(&self) {
-        let (_, _, changed) = poll_enabled_sensors_unlocked(&self.state, true);
+        let rev = self.window_topology_rev.fetch_add(1, Ordering::AcqRel) + 1;
+        let (_, _, changed) = poll_enabled_sensors_unlocked(&self.state, true, rev);
         if changed {
             fire_on_change(&self.on_change);
         }
@@ -532,13 +561,14 @@ impl IslandServiceProvider for SenseService {
         }
         let state = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake);
+        let window_topology_rev = Arc::clone(&self.window_topology_rev);
         let running = Arc::clone(&self.running);
         let on_change = Arc::clone(&self.on_change);
 
         let spawned = std::thread::Builder::new()
             .name("island-sense".to_owned())
             .spawn(move || {
-                sense_worker_loop(&state, &wake, &running, &on_change);
+                sense_worker_loop(&state, &wake, &window_topology_rev, &running, &on_change);
             });
 
         if let Ok(handle) = spawned {
@@ -720,11 +750,12 @@ fn fire_on_change(slot: &Arc<RwLock<Option<OnChangeCallback>>>) {
 fn poll_enabled_sensors_unlocked(
     state: &Arc<Mutex<SenseState>>,
     force_wireless: bool,
+    window_rev: u64,
 ) -> (bool, u64, bool) {
     // Step 1 (short lock): snapshot sensor enable flags & wireless schedule, then release lock.
     let plan = {
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        st.take_poll_plan(force_wireless)
+        st.take_poll_plan(force_wireless, window_rev)
     };
     if !plan.any_enabled {
         return (false, plan.interval_ms, false);
@@ -732,9 +763,10 @@ fn poll_enabled_sensors_unlocked(
 
     // Step 2 (UNLOCKED): perform all Win32/Registry/Bluetooth OS probes without holding `state`.
     // Share a single `EnumWindows` pass across IM window tracking and Privacy screen-share
-    // detection, and read webcam/mic ConsentStore via event-driven `RegNotifyChangeKeyValue`.
-    let (im_samples, screen_share) = if plan.poll_im || plan.poll_privacy {
-        let (im, share) = enumerate_im_and_screen_share(plan.poll_im, plan.poll_privacy);
+    // detection only when WinEvent topology changed (skipping idle `EnumWindows`), and read
+    // webcam/mic ConsentStore via event-driven `RegNotifyChangeKeyValue`.
+    let (im_samples, screen_share) = if plan.poll_im || plan.poll_screen_share {
+        let (im, share) = enumerate_im_and_screen_share(plan.poll_im, plan.poll_screen_share);
         (plan.poll_im.then_some(im), share)
     } else {
         (None, None)
@@ -810,14 +842,17 @@ fn poll_enabled_sensors_unlocked(
 fn sense_worker_loop(
     state: &Arc<Mutex<SenseState>>,
     wake: &Arc<(Mutex<u64>, Condvar)>,
+    window_topology_rev: &Arc<AtomicU64>,
     running: &Arc<AtomicBool>,
     on_change: &Arc<RwLock<Option<OnChangeCallback>>>,
 ) {
     while running.load(Ordering::Acquire) {
         let (lock, cv) = &**wake;
         let gen_before = *lock.lock().unwrap_or_else(|e| e.into_inner());
+        let rev_now = window_topology_rev.load(Ordering::Acquire);
 
-        let (any_enabled, interval_ms, changed) = poll_enabled_sensors_unlocked(state, false);
+        let (any_enabled, interval_ms, changed) =
+            poll_enabled_sensors_unlocked(state, false, rev_now);
         if changed {
             fire_on_change(on_change);
         }

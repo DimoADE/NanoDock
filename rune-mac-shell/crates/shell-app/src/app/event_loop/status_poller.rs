@@ -234,14 +234,7 @@ fn poll_control_center_telemetry(
     popovers: &Arc<Mutex<PopoverController>>,
     locale: UiLocale,
 ) {
-    if !runtime
-        .stores.settings_store
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .settings()
-        .preferences
-        .hardware
-    {
+    if !runtime.settings_arc().preferences.hardware {
         return;
     }
     let telemetry = get_system_status_for_locale(ui_to_system_locale(locale));
@@ -259,14 +252,7 @@ fn poll_control_center_telemetry(
 }
 
 fn sync_desktop_apps(runtime: &ShellRuntime, previous: &mut Vec<Option<std::time::SystemTime>>) {
-    let uses_desktop = runtime
-        .stores.settings_store
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .settings()
-        .preferences
-        .dock_source
-        == 1;
+    let uses_desktop = runtime.settings_arc().preferences.dock_source == 1;
     if !uses_desktop {
         previous.clear();
         return;

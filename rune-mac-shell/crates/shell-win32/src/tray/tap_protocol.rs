@@ -559,20 +559,22 @@ pub fn decode_tap_frame_header(header_bytes: &[u8]) -> Result<TapFrameHeader, Ta
     if header_bytes.len() != TAP_FRAME_HEADER_LEN {
         return Err(TapCodecError::InvalidHeaderLength(header_bytes.len()));
     }
-    let magic = u32::from_le_bytes(header_bytes[0..4].try_into().unwrap());
+    let magic = read_u32_le(header_bytes, 0).ok_or(TapCodecError::UnexpectedEof)?;
     if magic != TRAY_TAP_IPC_MAGIC {
         return Err(TapCodecError::BadMagic(magic));
     }
-    let version = u16::from_le_bytes(header_bytes[4..6].try_into().unwrap());
+    let version = read_u16_le(header_bytes, 4).ok_or(TapCodecError::UnexpectedEof)?;
     if version != TRAY_TAP_PROTOCOL_VERSION {
         return Err(TapCodecError::UnsupportedVersion(version));
     }
-    let kind = TapFrameKind::from_u16(u16::from_le_bytes(header_bytes[6..8].try_into().unwrap()))?;
-    let payload_len = u32::from_le_bytes(header_bytes[8..12].try_into().unwrap());
+    let kind = TapFrameKind::from_u16(
+        read_u16_le(header_bytes, 6).ok_or(TapCodecError::UnexpectedEof)?,
+    )?;
+    let payload_len = read_u32_le(header_bytes, 8).ok_or(TapCodecError::UnexpectedEof)?;
     if payload_len > MAX_IPC_PAYLOAD_LEN {
         return Err(TapCodecError::PayloadTooLarge(payload_len));
     }
-    let seq = u32::from_le_bytes(header_bytes[12..16].try_into().unwrap());
+    let seq = read_u32_le(header_bytes, 12).ok_or(TapCodecError::UnexpectedEof)?;
     Ok(TapFrameHeader {
         version,
         kind,
@@ -655,10 +657,10 @@ fn decode_hello_payload(payload: &[u8]) -> Result<TapHello, TapCodecError> {
         });
     }
     Ok(TapHello {
-        explorer_pid: u32::from_le_bytes(payload[0..4].try_into().unwrap()),
-        tray_tid: u32::from_le_bytes(payload[4..8].try_into().unwrap()),
-        tray_hwnd: i64::from_le_bytes(payload[8..16].try_into().unwrap()),
-        dll_abi_flags: u32::from_le_bytes(payload[16..20].try_into().unwrap()),
+        explorer_pid: read_u32_le(payload, 0).ok_or(TapCodecError::UnexpectedEof)?,
+        tray_tid: read_u32_le(payload, 4).ok_or(TapCodecError::UnexpectedEof)?,
+        tray_hwnd: read_i64_le(payload, 8).ok_or(TapCodecError::UnexpectedEof)?,
+        dll_abi_flags: read_u32_le(payload, 16).ok_or(TapCodecError::UnexpectedEof)?,
     })
 }
 
@@ -669,7 +671,7 @@ fn decode_detached_payload(payload: &[u8]) -> Result<TapDetachReason, TapCodecEr
             actual: payload.len(),
         });
     }
-    let raw = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+    let raw = read_u32_le(payload, 0).ok_or(TapCodecError::UnexpectedEof)?;
     TapDetachReason::from_u32(raw)
 }
 
@@ -769,15 +771,15 @@ fn decode_notify_icon_payload(payload: &[u8]) -> Result<TapNotifyIcon, TapCodecE
         return Err(TapCodecError::UnexpectedEof);
     }
 
-    let dw_message = u32::from_le_bytes(payload[0..4].try_into().unwrap());
-    let uid = u32::from_le_bytes(payload[4..8].try_into().unwrap());
-    let owner_hwnd = i64::from_le_bytes(payload[8..16].try_into().unwrap());
-    let u_flags = u32::from_le_bytes(payload[16..20].try_into().unwrap());
-    let u_callback_message = u32::from_le_bytes(payload[20..24].try_into().unwrap());
-    let dw_state = u32::from_le_bytes(payload[24..28].try_into().unwrap());
-    let dw_state_mask = u32::from_le_bytes(payload[28..32].try_into().unwrap());
-    let u_timeout_or_version = u32::from_le_bytes(payload[32..36].try_into().unwrap());
-    let dw_info_flags = u32::from_le_bytes(payload[36..40].try_into().unwrap());
+    let dw_message = read_u32_le(payload, 0).ok_or(TapCodecError::UnexpectedEof)?;
+    let uid = read_u32_le(payload, 4).ok_or(TapCodecError::UnexpectedEof)?;
+    let owner_hwnd = read_i64_le(payload, 8).ok_or(TapCodecError::UnexpectedEof)?;
+    let u_flags = read_u32_le(payload, 16).ok_or(TapCodecError::UnexpectedEof)?;
+    let u_callback_message = read_u32_le(payload, 20).ok_or(TapCodecError::UnexpectedEof)?;
+    let dw_state = read_u32_le(payload, 24).ok_or(TapCodecError::UnexpectedEof)?;
+    let dw_state_mask = read_u32_le(payload, 28).ok_or(TapCodecError::UnexpectedEof)?;
+    let u_timeout_or_version = read_u32_le(payload, 32).ok_or(TapCodecError::UnexpectedEof)?;
+    let dw_info_flags = read_u32_le(payload, 36).ok_or(TapCodecError::UnexpectedEof)?;
 
     let has_guid = payload[40];
     if has_guid > 1 {
@@ -793,7 +795,7 @@ fn decode_notify_icon_payload(payload: &[u8]) -> Result<TapNotifyIcon, TapCodecE
             value: has_icon_rgba,
         });
     }
-    let reserved = u16::from_le_bytes(payload[42..44].try_into().unwrap());
+    let reserved = read_u16_le(payload, 42).ok_or(TapCodecError::UnexpectedEof)?;
     if reserved != 0 {
         return Err(TapCodecError::NonZeroReserved(reserved));
     }
@@ -802,8 +804,8 @@ fn decode_notify_icon_payload(payload: &[u8]) -> Result<TapNotifyIcon, TapCodecE
     raw_guid.copy_from_slice(&payload[44..60]);
     let guid_bytes = if has_guid == 1 { Some(raw_guid) } else { None };
 
-    let icon_width = u16::from_le_bytes(payload[60..62].try_into().unwrap());
-    let icon_height = u16::from_le_bytes(payload[62..64].try_into().unwrap());
+    let icon_width = read_u16_le(payload, 60).ok_or(TapCodecError::UnexpectedEof)?;
+    let icon_height = read_u16_le(payload, 62).ok_or(TapCodecError::UnexpectedEof)?;
 
     let mut cursor = TAP_NOTIFY_ICON_FIXED_LEN;
     let tip = read_utf8_u16_len(payload, &mut cursor, "tip", MAX_TIP_UTF8_LEN)?;
@@ -922,10 +924,26 @@ fn decode_utf16le_bytes_nul(bytes: &[u8]) -> String {
 }
 
 #[inline]
+fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
+    let end = offset.checked_add(2)?;
+    let slice = bytes.get(offset..end)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+#[inline]
 fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
     let end = offset.checked_add(4)?;
     let slice = bytes.get(offset..end)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+#[inline]
+fn read_i64_le(bytes: &[u8], offset: usize) -> Option<i64> {
+    let end = offset.checked_add(8)?;
+    let slice = bytes.get(offset..end)?;
+    Some(i64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
 }
 
 #[inline]

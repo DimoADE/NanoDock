@@ -136,6 +136,12 @@ opt-level = 3
 [profile.release.package.shell-capture]
 opt-level = 3
 
+[profile.release.package.shell-search]
+opt-level = 3
+
+[profile.release.package.shell-ui]
+opt-level = 3
+
 [profile.release.package.rune]
 opt-level = 3
 
