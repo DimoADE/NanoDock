@@ -222,7 +222,7 @@
 
 ## 工作区架构
 
-全部 38 个 Rust crate 位于 `rune-mac-shell/crates/`，采用严格无环的 **Tier 0..4 微内核 + 9 个可选垂直功能箱** 架构（由 `architecture_lints` 自动红线门禁强制校验）：
+全部 40 个 Rust crate 位于 `rune-mac-shell/crates/`，采用严格无环的 **Tier 0..4 微内核 + 9 个可选垂直功能箱** 架构（由 `architecture_lints` 自动红线门禁强制校验）：
 
 ### Tier 0 & Tier 2 — 纯微内核契约层（`#![forbid(unsafe_code)]`，零 Win32/GPU 依赖）
 
@@ -232,6 +232,7 @@
 | `nano-config` | Tier 0 | 纯数据配置 Schema 单一真相源（SSOT），统一桌面壳与全部功能箱设置 |
 | `nano-i18n` | Tier 0 | 四语国际化内核（简 / 台 / 港 / EN）与结构化用户错误翻译 |
 | `nano-shell-api` | Tier 2 | 微内核扩展 Trait 契约、强类型 `AppCommand` 指令总线与 `FeatureRegistry` 注册表 |
+| `nano-shell-core` | Tier 2 | 纯 Rust 微内核运行时核心（有界 `AppCommandBus`、`ShellBuildProfile` 与 `ShellKernel` 生命周期编排） |
 
 ### Tier 1 — 平台基础设施、光学引擎、纯声明式 UI、小组件、灵动岛与领域引擎
 
@@ -276,7 +277,8 @@
 
 | Crate | 职责 |
 |---|---|
-| `shell-app` | 主程序薄装配层（`shell-app.exe`）、多窗口事件循环、系统服务总线与 Full / Lite 双形态装配 |
+| `nanodock-app` | 极薄双形态可执行入口（`<300` 行），原生支持 **NanoDock Lite**（`--no-default-features`）与 **Full**（`--features full`） |
+| `shell-app` | 桌面壳核心宿主库与兼容二进制（`shell-app.exe`）、多窗口事件循环、系统服务总线与功能箱装配 |
 | `tray-tap-dll` | 极简单线程严格只读 `Shell_TrayWnd` 托盘监听 DLL（`tray_tap.dll`） |
 | `nanosearch-svc` | 可选极简只读提权 Windows 服务，通过带严格 ACL 的本地 Named Pipe 流式推送 USN 变更 |
 | `nanodock-bridge` | 轻量 CLI 桥接工具，将 Claude Code / Codex / OpenCode 钩子与长命令实时活动推送至 NanoIsland |

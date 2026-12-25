@@ -2539,6 +2539,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "nano-shell-core"
+version = "0.3.0"
+dependencies = [
+ "crossbeam-channel",
+ "nano-config",
+ "nano-core",
+ "nano-i18n",
+ "nano-shell-api",
+]
+
+[[package]]
+name = "nanodock-app"
+version = "0.3.0"
+dependencies = [
+ "mimalloc",
+ "nano-shell-core",
+ "shell-app",
+ "shell-compositor",
+ "shell-win32",
+ "windows",
+]
+
+[[package]]
 name = "nanodock-bridge"
 version = "0.3.0"
 dependencies = [
@@ -4414,6 +4437,7 @@ dependencies = [
  "nano-core",
  "nano-i18n",
  "nano-shell-api",
+ "nano-shell-core",
  "notify",
  "rune 0.0.1",
  "serde",

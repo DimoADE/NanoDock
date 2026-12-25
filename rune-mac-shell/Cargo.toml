@@ -23,6 +23,8 @@ nano-core = { path = "crates/nano-core" }
 nano-config = { path = "crates/nano-config" }
 nano-i18n = { path = "crates/nano-i18n" }
 nano-shell-api = { path = "crates/nano-shell-api" }
+nano-shell-core = { path = "crates/nano-shell-core" }
+shell-app = { path = "crates/shell-app" }
 feat-archive = { path = "crates/feat-archive" }
 feat-appmgr = { path = "crates/feat-appmgr" }
 feat-capture = { path = "crates/feat-capture" }

@@ -59,6 +59,11 @@ fn hide_native_taskbars_on_frame0(guard: &ExplorerGuard) -> bool {
     guard.hide_taskbars_now()
 }
 
+/// Dispatches the isolated short-lived elevated worker subcommand (`--elevated-worker`) if requested.
+pub fn dispatch_elevated_worker_cli(args: &[String]) -> Option<i32> {
+    shell_appmgr::elevated::dispatch_elevated_worker_cli(args)
+}
+
 /// Dispatches the elevated NanoMonitor inspection helper subcommand if requested on CLI.
 pub fn dispatch_monitor_inspection_helper() -> Option<i32> {
     features::sysmon_bridge::dispatch_inspection_helper()

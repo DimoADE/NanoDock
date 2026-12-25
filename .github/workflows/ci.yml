@@ -78,6 +78,8 @@ jobs:
           cargo test -p nano-config
           cargo test -p nano-i18n
           cargo test -p nano-shell-api
+          cargo test -p nano-shell-core
+          cargo test -p nanodock-app
           cargo test -p feat-archive
           cargo test -p feat-appmgr
           cargo test -p feat-capture
@@ -110,6 +112,8 @@ jobs:
           cargo test -p shell-app --lib updater::
           cargo test -p shell-app --lib state::tests::runtime::
           cargo check -p shell-app --no-default-features
+          cargo check -p nanodock-app --no-default-features
+          cargo check -p nanodock-app --no-default-features --features full
 
       - name: Run macos-optical CPU/layout tests
         run: |

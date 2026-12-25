@@ -224,7 +224,7 @@ Every Nano utility shares NanoDock's pure-Rust `Rune` + `macos-kit` Liquid Glass
 
 ## Workspace Architecture
 
-All 38 Rust crates live under `rune-mac-shell/crates/`, organized as a strictly acyclic **Tier 0..4 microkernel + 9 optional vertical feature crates** architecture (enforced by `architecture_lints`):
+All 40 Rust crates live under `rune-mac-shell/crates/`, organized as a strictly acyclic **Tier 0..4 microkernel + 9 optional vertical feature crates** architecture (enforced by `architecture_lints`):
 
 ### Tier 0 & Tier 2 — Pure Microkernel Contracts (`#![forbid(unsafe_code)]`, zero Win32/GPU)
 
@@ -234,6 +234,7 @@ All 38 Rust crates live under `rune-mac-shell/crates/`, organized as a strictly 
 | `nano-config` | Tier 0 | Pure-data configuration schema Single Source of Truth (SSOT) across shell and features |
 | `nano-i18n` | Tier 0 | Four-locale i18n kernel (`zh-CN` / `zh-TW` / `zh-HK` / `en`) and structured user-error translation |
 | `nano-shell-api` | Tier 2 | Microkernel extension trait contracts, typed `AppCommand` bus, and `FeatureRegistry` |
+| `nano-shell-core` | Tier 2 | Pure-Rust microkernel runtime core (bounded `AppCommandBus`, `ShellBuildProfile`, and `ShellKernel`) |
 
 ### Tier 1 — Platform Foundation, Optical Engine, Pure UI, Widgets, Island & Domain Engines
 
@@ -278,7 +279,8 @@ All 38 Rust crates live under `rune-mac-shell/crates/`, organized as a strictly 
 
 | Crate | Responsibility |
 |---|---|
-| `shell-app` | Main thin assembly executable (`shell-app.exe`), multi-window event loop, OS service hub, and Full/Lite feature wiring |
+| `nanodock-app` | Ultra-thin dual-mode executable entrypoint (`<300` lines) supporting **NanoDock Lite** (`--no-default-features`) and **Full** (`--features full`) |
+| `shell-app` | Core desktop shell library and compatible binary (`shell-app.exe`), multi-window event loop, OS service hub, and feature wiring |
 | `tray-tap-dll` | Minimal single-thread strictly read-only `Shell_TrayWnd` tap DLL (`tray_tap.dll`) |
 | `nanosearch-svc` | Optional lightweight read-only Windows Service for elevated NTFS/ReFS USN streaming over ACL-protected Named Pipes |
 | `nanodock-bridge` | Lightweight CLI bridge streaming Claude Code / Codex / OpenCode hooks and long-command live activities to NanoIsland |

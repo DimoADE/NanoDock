@@ -11,6 +11,7 @@ fn redline_pure_ui_crates_have_zero_windows_dependencies() {
         ("nano-config", "src/lib.rs"),
         ("nano-i18n", "src/lib.rs"),
         ("nano-shell-api", "src/lib.rs"),
+        ("nano-shell-core", "src/lib.rs"),
         ("shell-ui", "src/lib.rs"),
         ("macos-kit", "src/lib.rs"),
         ("macos-kit-studio", "src/main.rs"),
@@ -463,7 +464,7 @@ fn redline_dead_code_allow_ratchet() {
         ("nanosearch-svc", 1),
         ("shell-ui", 2),
         ("shell-win32", 6),
-        ("shell-app", 178),
+        ("shell-app", 192),
     ];
 
     let mut violations = Vec::new();

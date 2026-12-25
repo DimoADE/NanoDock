@@ -65,6 +65,7 @@ nano-config = { workspace = true }
 nano-core = { workspace = true }
 nano-i18n = { workspace = true }
 nano-shell-api = { workspace = true }
+nano-shell-core = { workspace = true }
 notify = { workspace = true }
 rune = { workspace = true }
 serde = { workspace = true }

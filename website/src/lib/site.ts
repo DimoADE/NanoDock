@@ -51,11 +51,23 @@ export const WORKSPACE_CRATES: readonly CrateItem[] = [
     roleEn: "Tier 2 microkernel extension traits, typed AppCommand bus, and FeatureRegistry contracts",
     category: "microkernel",
   },
+  {
+    name: "nano-shell-core",
+    roleZh: "Tier 2 纯 Rust 微内核运行时核心（有界 AppCommandBus、ShellBuildProfile 与 ShellKernel 生命周期编排）",
+    roleEn: "Tier 2 pure-Rust microkernel runtime core (bounded AppCommandBus, ShellBuildProfile & ShellKernel)",
+    category: "microkernel",
+  },
   // Tier 1 & Tier 4: Core Liquid Glass Shell, Optical Engine & Platform Layer
   {
+    name: "nanodock-app",
+    roleZh: "Tier 4 极薄可执行入口（<300 行），原生支持 NanoDock Lite（--no-default-features）与 Full 双形态一键构建",
+    roleEn: "Tier 4 ultra-thin executable entrypoint (<300 lines) supporting NanoDock Lite and Full profiles",
+    category: "shell",
+  },
+  {
     name: "shell-app",
-    roleZh: "Tier 4 主程序薄装配层（shell-app.exe），支持 Full / Lite 双形态与可插拔功能箱装配",
-    roleEn: "Tier 4 thin assembly binary (shell-app.exe) supporting Full/Lite builds and modular feature wiring",
+    roleZh: "Tier 4 桌面壳核心宿主库与兼容二进制（shell-app.exe），装配多窗口事件循环与 9 个可选垂直功能箱",
+    roleEn: "Tier 4 desktop shell host library and binary (shell-app.exe) wiring event loops and 9 optional features",
     category: "shell",
   },
   {

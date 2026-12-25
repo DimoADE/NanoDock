@@ -1,0 +1,17 @@
+[package]
+name = "nano-shell-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Layer 2 pure-Rust microkernel runtime core (bounded AppCommandBus, ShellBuildProfile, and deterministic ShellKernel lifecycle orchestration)."
+
+[dependencies]
+crossbeam-channel = "0.5"
+nano-config = { workspace = true }
+nano-core = { workspace = true }
+nano-i18n = { workspace = true }
+nano-shell-api = { workspace = true }
+
+[lints]
+workspace = true

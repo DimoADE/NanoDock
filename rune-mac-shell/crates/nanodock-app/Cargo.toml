@@ -1,0 +1,54 @@
+[package]
+name = "nanodock-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Thin Layer 4 NanoDock executable entrypoint supporting Lite (--no-default-features) and Full (--features full / default) product profiles."
+
+[features]
+default = [
+    "dev-tooling",
+    "feat-archive",
+    "feat-appmgr",
+    "feat-capture",
+    "feat-sysmon",
+    "feat-search",
+    "feat-files",
+    "feat-widgets",
+    "feat-stage-manager",
+    "feat-island",
+]
+# Production Full Suite profile without offline dev-tooling scenes/samples.
+full = [
+    "feat-archive",
+    "feat-appmgr",
+    "feat-capture",
+    "feat-sysmon",
+    "feat-search",
+    "feat-files",
+    "feat-widgets",
+    "feat-stage-manager",
+    "feat-island",
+]
+dev-tooling = ["shell-app/dev-tooling"]
+feat-archive = ["shell-app/feat-archive"]
+feat-appmgr = ["shell-app/feat-appmgr"]
+feat-capture = ["shell-app/feat-capture"]
+feat-sysmon = ["shell-app/feat-sysmon"]
+feat-search = ["shell-app/feat-search"]
+feat-files = ["shell-app/feat-files"]
+feat-widgets = ["shell-app/feat-widgets"]
+feat-stage-manager = ["shell-app/feat-stage-manager"]
+feat-island = ["shell-app/feat-island"]
+
+[dependencies]
+mimalloc = { workspace = true }
+nano-shell-core = { workspace = true }
+shell-app = { workspace = true, default-features = false }
+shell-compositor = { workspace = true }
+shell-win32 = { workspace = true }
+windows = { workspace = true, features = ["Win32_System_Console"] }
+
+[lints]
+workspace = true
