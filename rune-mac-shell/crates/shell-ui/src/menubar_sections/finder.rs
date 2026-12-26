@@ -1,4 +1,4 @@
-use rune::{Color, El, Spring, TextStyle, Transition, Tx, row, text};
+use rune::{Color, El, Spring, TextStyle, Transition, Tx, el, row, text};
 
 use super::clusters::MenuBarClusterTheme;
 use super::trigger_rects::{
@@ -125,13 +125,13 @@ fn capsule_width_for(key: &str, value: &str, remaining_budget: f32) -> Option<f3
     (width <= remaining_budget).then_some(width)
 }
 
-pub(super) fn capsules(
+pub(super) fn capsule_items(
     state: &MenuBarState,
     theme: &MenuBarClusterTheme,
     budget: f32,
-) -> (Option<El>, f32) {
+) -> (Vec<(f32, El)>, f32) {
     let values = &state.status_capsules;
-    let mut strip = row().key("menubar-status").center_y();
+    let mut items = Vec::new();
     let mut width = 0.0;
     let mut ime_rendered = false;
     let temperature_text = values
@@ -154,7 +154,7 @@ pub(super) fn capsules(
         };
         if key == "ime" {
             ime_rendered = true;
-            strip = strip.child(build_ime_capsule_button(state, theme, value, w));
+            items.push((w, build_ime_capsule_button(state, theme, value, w)));
             width += w;
             continue;
         }
@@ -203,13 +203,54 @@ pub(super) fn capsules(
                     }
                 });
         }
-        strip = strip.child(capsule);
+        items.push((w, capsule));
         width += w;
     }
     if !ime_rendered {
         record_trigger_rect_for(state.monitor_id, |r| r.ime = [0.0; 4]);
     }
-    ((width > 0.0).then_some(strip), width)
+    (items, width)
+}
+
+/// Lays out right-cluster prefix elements (`capsules + quick launchers`) right-to-left starting
+/// from `right_anchor_x`, inserting a transparent skip spacer whenever an item would intersect
+/// `active_island_span = Some([il, ir])` so zero MenuBar controls ever overlap NanoIsland.
+pub(super) fn layout_prefix_avoiding_island(
+    items: Vec<(f32, El)>,
+    right_anchor_x: f32,
+    active_island_span: Option<[f32; 2]>,
+) -> (Vec<El>, f32) {
+    if items.is_empty() {
+        return (Vec::new(), 0.0);
+    }
+    let island = active_island_span
+        .filter(|&[il, ir]| il.is_finite() && ir.is_finite() && ir - il > 0.5);
+    let mut rev_out = Vec::with_capacity(items.len() + 1);
+    let mut cursor = right_anchor_x;
+    for (w, elem) in items.into_iter().rev() {
+        if let Some([il, ir]) = island
+            && cursor - w < ir
+            && cursor > il
+        {
+            let gap_w = (cursor - il).max(0.0);
+            if gap_w > 0.5 {
+                rev_out.push(
+                    el().key("menubar-prefix-island-skip")
+                        .size(gap_w, 1.0)
+                        .shrink_by(0.0)
+                        .motion(Spring::NONE)
+                        .transition(Transition::none())
+                        .inert(),
+                );
+            }
+            cursor = il;
+        }
+        rev_out.push(elem);
+        cursor -= w;
+    }
+    rev_out.reverse();
+    let total_w = (right_anchor_x - cursor).max(0.0);
+    (rev_out, total_w)
 }
 
 fn button_layout(labels: &[String], mut budget: f32) -> Vec<(f32, bool)> {

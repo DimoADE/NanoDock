@@ -614,11 +614,11 @@ fn configure_windowless_overlays(
     let apps_drawn = Arc::clone(&hosts.apps_launcher_controller);
     let apps_released = Arc::clone(&hosts.apps_launcher_controller);
     let rt_apps_released = Arc::clone(runtime);
-    // Keep the hidden Apps Launcher / Floating Start Menu HWND warm at 0 FPS / 0% CPU once created
-    // (stopping BackdropCapture + hiding HostBackdrop + shrinking fullscreen buffers on close) so
-    // `Win`-key wakeups avoid per-open HWND + DX12 SwapChain recreation latency.
+    // Release the Apps Launcher / Floating Start Menu HWND + DX12 SwapChain when closed so idle
+    // VRAM and GPU surfaces drop to 0 while closed (recreated seamlessly on demand).
     let apps_launcher_app = apps_launcher_app
         .windowless()
+        .release_gpu_when_closed()
         .on_window(move |handle| {
             if let Some(hwnd) = extract_win32_hwnd(handle)
                 && let Ok(mut ctrl) = apps_created.lock()

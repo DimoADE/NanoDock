@@ -36,7 +36,8 @@ pub use host::{
     MockIslandHostBridge, NanoIslandController, NoopIslandAudioBackend,
     NoopIslandOpticalLensProbe, build_island_app, build_island_window_spec, extract_win32_hwnd,
     format_volume_hud_payload, island_overlay_window_options, island_widget_instance_id,
-    matches_im_app_text, resolve_headless_island_size_dip, wire_callbacks_and_hooks,
+    matches_im_app_entry, matches_im_app_text, resolve_headless_island_size_dip,
+    wire_callbacks_and_hooks,
 };
 pub use plugin_registry::{
     GalleryPluginEntry, IslandPluginRegistry, IslandPollSnapshot, IslandSnapshotCache,

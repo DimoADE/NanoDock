@@ -10,4 +10,5 @@ pub mod island_bridge;
 pub mod search_bridge;
 pub mod stage_manager_bridge;
 pub mod sysmon_bridge;
+pub mod tool_launcher;
 pub mod widgets_bridge;

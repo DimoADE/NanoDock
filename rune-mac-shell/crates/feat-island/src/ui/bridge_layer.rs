@@ -16,7 +16,9 @@ use super::capsule::{
 };
 use super::copy::{island_copy, island_v2_page_title};
 use super::expanded::{page_meta, render_expanded_inner, render_page_body};
-use super::host_handlers::{island_hover, island_key, island_main_drag, island_press, island_wheel};
+use super::host_handlers::{
+    island_hover, island_key, island_main_drag, island_pointer_move, island_press, island_wheel,
+};
 use super::im_wing::render_im_side_wing;
 use super::motion_effects::render_edge_sweep_light;
 use super::overlays::render_alert_banner_sized;
@@ -396,34 +398,6 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 }
 
 #[inline]
-fn morph_origin_for_dock(dock_mode: super::state::IslandDockMode) -> (f32, f32) {
-    match dock_mode {
-        super::state::IslandDockMode::TopMenubarFusion
-        | super::state::IslandDockMode::TopFloating => (0.5, 0.0),
-        super::state::IslandDockMode::BottomEdge => (0.5, 1.0),
-        super::state::IslandDockMode::LeftVertical => (0.0, 0.5),
-        super::state::IslandDockMode::RightVertical => (1.0, 0.5),
-    }
-}
-
-#[inline]
-fn anchored_layer_pos(
-    dock_mode: super::state::IslandDockMode,
-    shell_w: f32,
-    shell_h: f32,
-    layer_w: f32,
-    layer_h: f32,
-) -> (f32, f32) {
-    match dock_mode {
-        super::state::IslandDockMode::TopMenubarFusion
-        | super::state::IslandDockMode::TopFloating => ((shell_w - layer_w) * 0.5, 0.0),
-        super::state::IslandDockMode::BottomEdge => ((shell_w - layer_w) * 0.5, shell_h - layer_h),
-        super::state::IslandDockMode::LeftVertical => (0.0, (shell_h - layer_h) * 0.5),
-        super::state::IslandDockMode::RightVertical => (shell_w - layer_w, (shell_h - layer_h) * 0.5),
-    }
-}
-
-#[inline]
 pub(super) fn is_hidden_edge_strip_active(s: &NanoIslandState) -> bool {
     s.phase == IslandPhase::HiddenEdge
         && !s.edge_reveal.is_animating()
@@ -436,31 +410,26 @@ pub(super) struct MorphTopology {
     pub show_expanded: bool,
     pub expanded_interactive: bool,
     pub show_strip_veil: bool,
-    pub compact_uses_shell_size: bool,
-    pub expanded_uses_shell_size: bool,
 }
 
 impl MorphTopology {
-    pub(super) fn of(s: &NanoIslandState, w: f32, h: f32) -> Self {
-        let m = MorphFrame::compute(s, w, h);
+    pub(super) fn of(s: &NanoIslandState, shell_rect: [f32; 4]) -> Self {
+        let m = MorphFrame::compute(s, shell_rect);
         Self {
             show_compact: m.show_compact,
             show_expanded: m.show_expanded,
             expanded_interactive: m.expanded_interactive,
             show_strip_veil: m.strip_blend_opacity > 0.01,
-            compact_uses_shell_size: s.reduce_motion
-                || (m.reveal_t >= 0.995 && m.expand_t <= 0.005),
-            expanded_uses_shell_size: s.reduce_motion || m.expand_t >= 0.995,
         }
     }
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct MorphFrame {
-    pub w: f32,
-    pub h: f32,
+    pub shell_rect: [f32; 4],
     pub reveal_t: f32,
     pub expand_t: f32,
+    pub content_t: f32,
     pub compact_opacity: f32,
     pub expanded_opacity: f32,
     pub strip_blend_opacity: f32,
@@ -470,8 +439,10 @@ pub(super) struct MorphFrame {
 }
 
 impl MorphFrame {
-    pub(super) fn compute(s: &NanoIslandState, w: f32, h: f32) -> Self {
+    pub(super) fn compute(s: &NanoIslandState, shell_rect: [f32; 4]) -> Self {
         let expand_t = s.expand_progress.value().clamp(0.0, 1.0);
+        let expand_h_t = s.effective_expand_height_t().clamp(0.0, 1.0);
+        let content_t = expand_t.min(expand_h_t);
         let reveal_t = s.edge_reveal.value().clamp(0.0, 1.0);
         let reveal_opacity = if s.reduce_motion {
             if reveal_t > 0.15 { 1.0 } else { 0.0 }
@@ -484,32 +455,34 @@ impl MorphFrame {
             smoothstep(0.32, 0.0, reveal_t)
         };
         let expanded_interactive =
-            expand_t > 0.35 || (s.phase == IslandPhase::Expanded && s.reduce_motion);
+            content_t > 0.35 || (s.phase == IslandPhase::Expanded && s.reduce_motion);
         let show_expanded = if s.reduce_motion {
             s.phase == IslandPhase::Expanded
         } else {
-            expand_t > 0.24
+            content_t > 0.24
         };
         let show_compact = if s.reduce_motion {
             s.phase != IslandPhase::Expanded
         } else {
-            expand_t < 0.48 && reveal_t > 0.16
+            expand_t < 0.36 && reveal_t > 0.16
         };
         let compact_opacity = if s.reduce_motion {
             reveal_opacity
         } else {
-            reveal_opacity.min(smoothstep(0.48, 0.16, expand_t))
+            reveal_opacity.min(smoothstep(0.36, 0.08, expand_t))
         };
         let expanded_opacity = if s.reduce_motion {
             1.0
         } else {
-            smoothstep(0.24, 0.70, expand_t)
+            // Reaches 1.0 before the elastic shell enters its overshoot window so content opacity
+            // stays rock-steady while the outer capsule finishes its organic spring settle.
+            smoothstep(0.24, 0.76, content_t)
         };
         Self {
-            w,
-            h,
+            shell_rect,
             reveal_t,
             expand_t,
+            content_t,
             compact_opacity,
             expanded_opacity,
             strip_blend_opacity,
@@ -524,30 +497,27 @@ pub(super) fn compute_compact_layer_geom(
     s: &NanoIslandState,
     m: MorphFrame,
 ) -> ([f32; 4], f32) {
+    let [sx, sy, sw, sh] = m.shell_rect;
+    if s.bridge_drag.is_some() {
+        return ([0.0, 0.0, sw, sh], 1.0);
+    }
     let (canvas_w, canvas_h) = (
         s.canvas_size_dip.0.max(1.0),
         s.canvas_size_dip.1.max(1.0),
     );
-    let (raw_cw, raw_ch) = s.compact_size_dip();
-    let (target_cw, target_ch) = (raw_cw.min(canvas_w), raw_ch.min(canvas_h));
-    let (cw, ch) = if s.reduce_motion || (m.reveal_t >= 0.995 && m.expand_t <= 0.005) {
-        (m.w, m.h)
+    let settled = s.settled_compact_rect_dip(canvas_w, canvas_h);
+    let (cw, ch) = (settled[2], settled[3]);
+    let (cx, cy) = if m.expand_t > 0.005 || m.content_t > 0.005 {
+        // Keep compact content pinned to its exact settled canvas position while fading out
+        // during expansion so glyphs never jump or jitter with the elastic shell.
+        (settled[0] - sx, settled[1] - sy)
     } else {
-        (target_cw, target_ch)
+        ((sw - cw) * 0.5, (sh - ch) * 0.5)
     };
-    let (cx, cy) = if (cw - m.w).abs() < 0.25 && (ch - m.h).abs() < 0.25 {
-        (0.0, 0.0)
-    } else if m.expand_t > 0.01 {
-        anchored_layer_pos(s.config.dock_mode, m.w, m.h, cw, ch)
-    } else {
-        ((m.w - cw) * 0.5, (m.h - ch) * 0.5)
-    };
-    let compact_scale = if s.reduce_motion {
+    let compact_scale = if s.reduce_motion || m.reveal_t >= 0.995 {
         1.0
     } else {
-        let reveal_scale = 0.88 + 0.12 * smoothstep(0.18, 0.92, m.reveal_t);
-        let exit_scale = 1.0 - 0.05 * smoothstep(0.05, 0.48, m.expand_t);
-        reveal_scale * exit_scale
+        0.88 + 0.12 * smoothstep(0.18, 0.92, m.reveal_t)
     };
     ([cx, cy, cw, ch], compact_scale)
 }
@@ -560,27 +530,14 @@ pub(super) fn compute_expanded_layer_geom(
         s.canvas_size_dip.0.max(1.0),
         s.canvas_size_dip.1.max(1.0),
     );
-    let (raw_ew, raw_eh) = s.expanded_size_dip();
-    // Clamp the expanded content target to the same canvas ceiling as `current_capsule_rect_dip`
-    // so narrow preview hosts (e.g. Widget Gallery) never lay out a wider inner card during
-    // morphing and jump into place at `expand_t >= 0.995`.
-    let (target_ew, target_eh) = (raw_ew.min(canvas_w), raw_eh.min(canvas_h));
-    let (ew, eh) = if s.reduce_motion || m.expand_t >= 0.995 {
-        (m.w, m.h)
-    } else {
-        (target_ew, target_eh)
-    };
-    let (ex, ey) = if (ew - m.w).abs() < 0.25 && (eh - m.h).abs() < 0.25 {
-        (0.0, 0.0)
-    } else {
-        anchored_layer_pos(s.config.dock_mode, m.w, m.h, ew, eh)
-    };
-    let expanded_scale = if s.reduce_motion {
-        1.0
-    } else {
-        0.92 + 0.08 * smoothstep(0.15, 0.88, m.expand_t)
-    };
-    ([ex, ey, ew, eh], expanded_scale)
+    // Decouple expanded inner content from the outer shell's underdamped spring overshoot:
+    // keep the inner card at its exact settled canvas rect and 1.0x scale throughout the entire
+    // expansion so text, buttons, and pagination dots stay completely rock-steady while the
+    // rounded outer shell reveals them like a curtain.
+    let settled = s.settled_expanded_rect_dip(canvas_w, canvas_h);
+    let ex = settled[0] - m.shell_rect[0];
+    let ey = settled[1] - m.shell_rect[1];
+    ([ex, ey, settled[2], settled[3]], 1.0)
 }
 
 fn render_morph_compact_layer(s: &NanoIslandState, palette: &IslandPalette, m: MorphFrame) -> El {
@@ -608,15 +565,12 @@ fn render_morph_compact_layer(s: &NanoIslandState, palette: &IslandPalette, m: M
 
 fn render_morph_expanded_layer(s: &NanoIslandState, palette: &IslandPalette, m: MorphFrame) -> El {
     let ([ex, ey, ew, eh], _expanded_scale) = compute_expanded_layer_geom(s, m);
-    let (origin_x, origin_y) = morph_origin_for_dock(s.config.dock_mode);
     let mut layer = el()
         .key("island-expanded-layer")
         .absolute(ex, ey)
         .size(ew, eh)
         .live_rect(&s.live_motion.expanded_rect)
         .live_opacity(&s.live_motion.expanded_opacity)
-        .origin(origin_x, origin_y)
-        .live_scale(&s.live_motion.expanded_scale)
         .motion(Spring::NONE)
         .child(render_expanded_inner(s, palette, ew));
     if !m.expanded_interactive {
@@ -628,7 +582,7 @@ fn render_morph_expanded_layer(s: &NanoIslandState, palette: &IslandPalette, m: 
 /// Renders a single persistent primary shell (`island-primary-shell`) across
 /// `HiddenEdge <-> Compact <-> Expanded` transitions so outer surface chrome, backdrop material,
 /// and `EdgeNotch` concave ears never remount or flash while fixed-layout compact and expanded
-/// inner layers crossfade with gentle scale morphing and zero per-frame reflow thrashing.
+/// inner layers stay rock-steady in canvas space and crossfade cleanly behind the rounded clip.
 fn render_unified_primary_shell(
     s: &NanoIslandState,
     palette: &IslandPalette,
@@ -639,7 +593,7 @@ fn render_unified_primary_shell(
     let dark = s.effective_dark();
     let effective_notch = s.is_effective_edge_notch();
     let corner_r = s.capsule_corner_radius_dip(rect);
-    let m = MorphFrame::compute(s, w, h);
+    let m = MorphFrame::compute(s, rect);
     let expanded_interactive = m.expanded_interactive;
 
     let mut base = el()
@@ -658,6 +612,12 @@ fn render_unified_primary_shell(
                 state.on_pointer_leave();
             }
             tx.wake_after(std::time::Duration::ZERO);
+        }))
+        .on_pointer_move_local_handler(island_pointer_move(move |state, ev, tx| {
+            if state.phase == IslandPhase::Compact {
+                state.set_pet_pointer_local(ev.x, ev.y, w, h);
+                tx.wake_after(std::time::Duration::ZERO);
+            }
         }))
         .on_wheel_handler(island_wheel(move |state, ev, tx| {
             let handled = if expanded_interactive {

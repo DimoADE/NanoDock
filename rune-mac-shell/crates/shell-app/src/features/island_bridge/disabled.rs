@@ -104,6 +104,7 @@ pub fn ingest_im_notification_ex(
 ) {
 }
 pub fn ingest_im_window_flash(_hwnd: isize, _app_id_or_exe: &str, _title: &str) {}
+pub fn notify_im_window_topology_changed() {}
 pub fn sync_wireless_devices(_devices: Vec<RawWirelessDevice>) {}
 pub fn mail_account_summaries() -> Vec<MailAccountSummary> {
     Vec::new()

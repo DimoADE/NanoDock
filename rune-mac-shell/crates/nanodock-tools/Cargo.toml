@@ -1,0 +1,47 @@
+[package]
+name = "nanodock-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Standalone on-demand Tier 4 multi-tool executable (NanoFiles, NanoArchive, NanoMonitor, NanoAppManager, NanoSearch, NanoShot) for process and memory isolation."
+
+[dependencies]
+feat-appmgr = { workspace = true }
+feat-archive = { workspace = true }
+feat-capture = { workspace = true }
+feat-files = { workspace = true }
+feat-search = { workspace = true }
+feat-sysmon = { workspace = true }
+libmimalloc-sys = { version = "0.1", features = ["extended"] }
+macos-optical = { workspace = true }
+mimalloc = { workspace = true }
+nano-config = { workspace = true }
+nano-i18n = { workspace = true }
+nano-shell-api = { workspace = true }
+rune = { workspace = true }
+serde_json = { workspace = true }
+shell-archive = { workspace = true }
+shell-compositor = { workspace = true }
+shell-files = { workspace = true }
+shell-search = { workspace = true, features = ["engine"] }
+shell-ui = { workspace = true }
+shell-win32 = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

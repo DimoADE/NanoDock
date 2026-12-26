@@ -28,9 +28,9 @@ pub(crate) use workers::{detected_low_cost_igpu, record_detected_low_cost_igpu};
 #[allow(unused_imports)]
 pub(super) use types::{
     AppsLauncherToggleFn, DockAttentionState, DockClickGuardState, DockDragRuntimeState,
-    DockSurfaceMetricsState, HomeIndicatorRuntimeState, MonitorTrackingState, MotionRuntimeState,
-    PendingDockUiItems, RuntimeCoreCallbacks, RuntimeCoreFlags, SecondaryMenuBarHandleEntry,
-    WindowFanRuntimeState, WorkareaRuntimeState,
+    DockSurfaceMetricsState, FlashBounceRecord, HomeIndicatorRuntimeState, MonitorTrackingState,
+    MotionRuntimeState, PendingDockUiItems, RuntimeCoreCallbacks, RuntimeCoreFlags,
+    SecondaryMenuBarHandleEntry, WindowFanRuntimeState, WorkareaRuntimeState,
 };
 #[allow(unused_imports)]
 pub use types::{

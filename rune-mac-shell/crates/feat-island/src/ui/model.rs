@@ -51,6 +51,11 @@ pub const ISLAND_LEAVE_DELAY_SECS: f32 = 0.12;
 pub const ISLAND_DETACH_HANDOFF_TIMEOUT_SECS: f32 = 0.40;
 /// Generous transparent shadow & concave-ear canvas padding (DIP) around the main NanoIsland.
 pub const ISLAND_MAIN_CANVAS_PAD_DIP: f32 = 36.0;
+/// Continuous settled `Compact` idle duration (seconds) before silently shrinking the main HWND
+/// canvas to tight parked bounds to cut SwapChain VRAM by 4×–6×.
+pub const ISLAND_COMPACT_IDLE_SHRINK_SECS: f32 = 30.0;
+/// Transparent shadow & hover-swell padding (DIP) around the compact capsule when idle-parked.
+pub const ISLAND_COMPACT_PARK_PAD_DIP: f32 = 24.0;
 /// Transparent shadow padding (DIP) on each side of a standalone detached island window.
 pub const ISLAND_DETACHED_SHADOW_PAD_DIP: f32 = 24.0;
 /// Corner radius (DIP) for standalone detached island cards (matches main Expanded card radius).
@@ -408,6 +413,7 @@ pub struct IslandCallbacks {
     pub on_drag_main_island: Option<IslandPointCallback>,
     pub on_drag_main_island_phase: Option<IslandMainDragCallback>,
     pub on_open_settings: Option<IslandSimpleCallback>,
+    pub on_open_module_config: Option<IslandStringCallback>,
     pub on_open_workshop: Option<IslandSimpleCallback>,
     pub on_recall_all_detached: Option<IslandSimpleCallback>,
     pub on_hit_rects_changed: Option<IslandHitRectsCallback>,
@@ -428,6 +434,7 @@ impl fmt::Debug for IslandCallbacks {
             .field("on_drag_main_island", &self.on_drag_main_island.is_some())
             .field("on_drag_main_island_phase", &self.on_drag_main_island_phase.is_some())
             .field("on_open_settings", &self.on_open_settings.is_some())
+            .field("on_open_module_config", &self.on_open_module_config.is_some())
             .field("on_open_workshop", &self.on_open_workshop.is_some())
             .field("on_recall_all_detached", &self.on_recall_all_detached.is_some())
             .field("on_hit_rects_changed", &self.on_hit_rects_changed.is_some())

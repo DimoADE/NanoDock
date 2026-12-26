@@ -8,6 +8,7 @@ pub mod app_actions;
 pub mod appbar;
 pub mod badges;
 pub mod controls;
+pub mod d3d11_shared;
 pub mod dock_click;
 pub mod dock_store;
 pub mod autostart;
@@ -87,6 +88,13 @@ pub use controls::{
     sign_out_user, sleep_system, terminate_pid_safely, terminate_pid_verified,
     terminate_process_tree_safely, tile_window_left_half, tile_window_right_half,
     toggle_show_desktop, toggle_window_topmost,
+};
+pub use d3d11_shared::{
+    SharedD3d11Device, cached_shared_bgra_d3d11_device, create_bgra_d3d11_device_for_luid,
+    enable_d3d11_multithread, find_dxgi_adapter_by_luid, invalidate_shared_bgra_d3d11_device,
+    pack_adapter_luid, query_device_adapter_luid, shared_bgra_d3d11_device_for_luid,
+    should_reuse_shared_device, should_reuse_shared_device_for_adapter,
+    trim_shared_bgra_d3d11_device,
 };
 pub use dock_click::{
     AtomicRestoreOps, AtomicRestoreOutcome, DockClickAction, DockClickInput, DockClickOutcome,

@@ -118,6 +118,8 @@ pub(super) struct HubMutableState {
 }
 
 type MediaActivityPushCallback = Arc<dyn Fn(IslandMediaActivity) + Send + Sync>;
+type CompactIdleTickCallback = Arc<dyn Fn(f32) + Send + Sync>;
+type CompactIdleUnshrinkCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// Central NanoIsland modular hub managing lazy service lifecycle, [`IslandPluginRegistry`],
 /// revision-diff [`IslandSnapshotCache`], ecosystem bridges, and snapshots.
@@ -139,6 +141,8 @@ pub struct IslandModuleHub {
     host: Arc<RwLock<Option<Arc<dyn IslandHostBridge>>>>,
     pub(super) island_handle: Arc<RwLock<Option<AppHandle<NanoIslandState>>>>,
     pub(super) on_media_activity: RwLock<Option<MediaActivityPushCallback>>,
+    pub(super) on_compact_idle_tick: RwLock<Option<CompactIdleTickCallback>>,
+    pub(super) on_compact_idle_unshrink: RwLock<Option<CompactIdleUnshrinkCallback>>,
     pub(super) state: Arc<Mutex<HubMutableState>>,
     pub(super) media_state: Mutex<HubMediaState>,
     pub(super) network_rtt: Arc<NetworkRttProbe>,
@@ -265,6 +269,8 @@ impl IslandModuleHub {
             host,
             island_handle,
             on_media_activity: RwLock::new(None),
+            on_compact_idle_tick: RwLock::new(None),
+            on_compact_idle_unshrink: RwLock::new(None),
             state: Arc::new(Mutex::new(HubMutableState::default())),
             media_state: Mutex::new(HubMediaState::new()),
             network_rtt: Arc::new(NetworkRttProbe::default()),
@@ -294,6 +300,23 @@ impl IslandModuleHub {
     #[must_use]
     pub fn snapshot_cache(&self) -> Arc<IslandSnapshotCache> {
         Arc::clone(&self.snapshot_cache)
+    }
+
+    /// Registers low-frequency compact-idle shrink tick and pre-alert unshrink callbacks wired
+    /// from [`super::host_wire::wire_callbacks_and_hooks`].
+    pub(crate) fn set_compact_idle_hooks(
+        &self,
+        on_tick: Option<CompactIdleTickCallback>,
+        on_unshrink: Option<CompactIdleUnshrinkCallback>,
+    ) {
+        *self
+            .on_compact_idle_tick
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = on_tick;
+        *self
+            .on_compact_idle_unshrink
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = on_unshrink;
     }
 
     /// Binds [`IslandHostBridge`], `AppHandle<NanoIslandState>`, and an optional callback for
@@ -702,14 +725,23 @@ impl IslandModuleHub {
             if st.flags.messages {
                 true
             } else if st.pending_flags.is_some_and(|f| f.messages) {
-                if st.pending_im_flashes.len() >= MAX_PENDING_STARTUP_IM {
-                    st.pending_im_flashes.pop_front();
+                if let Some(existing) = st
+                    .pending_im_flashes
+                    .iter_mut()
+                    .find(|(h, _, _)| hwnd != 0 && *h == hwnd)
+                {
+                    existing.1 = app_id_or_exe.to_owned();
+                    existing.2 = title.to_owned();
+                } else {
+                    if st.pending_im_flashes.len() >= MAX_PENDING_STARTUP_IM {
+                        st.pending_im_flashes.pop_front();
+                    }
+                    st.pending_im_flashes.push_back((
+                        hwnd,
+                        app_id_or_exe.to_owned(),
+                        title.to_owned(),
+                    ));
                 }
-                st.pending_im_flashes.push_back((
-                    hwnd,
-                    app_id_or_exe.to_owned(),
-                    title.to_owned(),
-                ));
                 false
             } else {
                 false
@@ -721,6 +753,14 @@ impl IslandModuleHub {
         if self.sense.ingest_im_window_flash(hwnd, app_id_or_exe, title) {
             let _ = self.builtin_plugins.sense.notify_changed();
             self.push_snapshot_to_ui();
+        }
+    }
+
+    /// Wakes `SenseService` immediately when top-level foreground window focus changes so
+    /// focusing an IM client clears its unread badge without waiting for the idle fallback timer.
+    pub fn notify_im_window_topology_changed(&self) {
+        if self.lock_state().flags.messages {
+            self.sense.notify_window_topology_changed();
         }
     }
 

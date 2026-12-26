@@ -279,7 +279,7 @@ impl SecondaryDesktopWidgetsHost {
             );
         });
 
-        if let Ok(mut ctrl) = controller.lock() {
+        let (init_origin_px, init_size_px) = if let Ok(mut ctrl) = controller.lock() {
             ctrl.register_secondary_surface(SecondaryWidgetSurfaceEntry {
                 monitor_id: hmon,
                 descriptor: desc,
@@ -290,7 +290,17 @@ impl SecondaryDesktopWidgetsHost {
                 app_handle: sec_handle.clone(),
                 surface_wake: surface_wake.clone(),
             });
-        }
+            ctrl.secondary_initial_window_rect_px(hmon)
+                .map(|r| {
+                    (
+                        (r.left, r.top),
+                        (r.width().max(1) as u32, r.height().max(1) as u32),
+                    )
+                })
+                .unwrap_or((origin_px, size_px))
+        } else {
+            (origin_px, size_px)
+        };
 
         let gen_id = SECONDARY_WIDGETS_WINDOW_GEN.fetch_add(1, Ordering::Relaxed);
         let win_key = format!("desktop_widgets_sec_{:x}_{}", hmon as usize, gen_id);
@@ -301,8 +311,8 @@ impl SecondaryDesktopWidgetsHost {
         let handle_created = sec_handle;
         let win_spec = WindowSpec::from_app(win_key, sec_app)
             .options(shell_desktop_widgets_window_options(
-                origin_px,
-                Some(size_px),
+                init_origin_px,
+                Some(init_size_px),
             ))
             .on_created(move |wh| {
                 if let Some(hwnd) = extract_hwnd(&wh) {
@@ -376,6 +386,7 @@ impl DesktopWidgetsController {
         let slot_sync = Arc::clone(surface_slot);
         let wake_sync = wake.clone();
         let bridge_sync = Arc::clone(bridge);
+        let app_sync = app_handle.clone();
         let on_sync: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _stage = bridge_sync.enter_ui_stage(WidgetUiStage::WindowLifecycle);
             let (target, zorder_dirty) = wake_sync.take_pending();
@@ -385,7 +396,11 @@ impl DesktopWidgetsController {
             match slot_sync.try_lock() {
                 Ok(mut guard) => {
                     if let Some(surf) = guard.as_mut() {
+                        let prev_rect = surf.last_rect_px();
                         let _ = surf.apply_pending_on_ui_thread(target, zorder_dirty);
+                        if surf.last_rect_px() != prev_rect {
+                            app_sync.wake();
+                        }
                     }
                 }
                 Err(_) => {

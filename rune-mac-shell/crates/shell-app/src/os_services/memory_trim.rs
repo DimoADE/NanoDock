@@ -1,7 +1,7 @@
 //! Safe, low-frequency idle working-set trimming and `mimalloc` decommit tuning.
 //!
 //! Configures `mimalloc` at startup so freed heap pages aggressively decommit (`MEM_DECOMMIT`)
-//! back to Windows within 1 second instead of lingering in Private Commit, and pairs forced
+//! back to Windows within 250 ms instead of lingering in Private Commit, and pairs forced
 //! `mi_collect(true)` with `SetProcessWorkingSetSizeEx(..., usize::MAX, usize::MAX, 0)` strictly
 //! when the shell is settled and completely idle:
 //! 1. Once ~15 seconds after startup settles (when no overlay or drag is active), and
@@ -35,7 +35,7 @@ const _: () = {
 };
 
 /// Delay (milliseconds) before `mimalloc` purges/decommits idle arena pages back to the OS.
-pub const MIMALLOC_PURGE_DELAY_MS: c_long = 1_000;
+pub const MIMALLOC_PURGE_DELAY_MS: c_long = 250;
 
 /// Arena purge delay multiplier (`1` keeps arena purge aligned with [`MIMALLOC_PURGE_DELAY_MS`]).
 const MIMALLOC_ARENA_PURGE_MULT: c_long = 1;
@@ -221,6 +221,7 @@ mod tests {
 
     #[test]
     fn configure_mimalloc_and_collect_heap_run_safely() {
+        assert_eq!(MIMALLOC_PURGE_DELAY_MS, 250);
         configure_mimalloc_for_desktop_shell();
         // Repeated invocation must remain an idempotent no-op.
         configure_mimalloc_for_desktop_shell();

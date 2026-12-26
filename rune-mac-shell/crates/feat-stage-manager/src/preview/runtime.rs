@@ -3,12 +3,24 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use macos_optical::{
     OPTICAL_FLAG_LOW_COST_IGPU, OpticalQualityTier, detect_quality_tier, evict_device_cache,
 };
 use nano_core::{OpticalQualityLevel, RenderRuntimeSignals};
 use rune::render::Gpu;
+
+/// Default idle duration (seconds) after which [`StagePreviewRuntime`] releases its standalone
+/// offscreen `wgpu::Device` and `wgpu::Queue` back to the GPU driver (~25–45 MB).
+pub const STAGE_PREVIEW_IDLE_RELEASE_SECS: u64 = 30;
+
+/// Pure decision helper returning `true` when `elapsed` idle time has reached `threshold`.
+#[inline]
+#[must_use]
+pub fn should_release_idle_device(elapsed: Duration, threshold: Duration) -> bool {
+    elapsed >= threshold
+}
 
 /// Deterministic rendering budget resolved from [`OpticalQualityTier`] for offscreen Stage
 /// Manager 3D previews.
@@ -75,6 +87,7 @@ struct CachedPreviewDevice {
     queue: wgpu::Queue,
     detected_tier: OpticalQualityTier,
     epoch: u64,
+    last_used_at: Instant,
 }
 
 /// Thread-safe GPU lifecycle coordinator for Stage Manager's 3D offscreen preview pipeline.
@@ -199,7 +212,8 @@ impl StagePreviewRuntime {
         self.device_lost_epoch.load(Ordering::Acquire)
     }
 
-    /// Number of cached GPU devices evicted via [`macos_optical::evict_device_cache`] on TDR.
+    /// Number of cached GPU devices evicted via [`macos_optical::evict_device_cache`] on TDR
+    /// or idle/explicit release.
     #[inline]
     #[must_use]
     pub fn evictions_performed(&self) -> u64 {
@@ -215,15 +229,60 @@ impl StagePreviewRuntime {
             .is_some()
     }
 
+    /// Releases the cached offscreen `wgpu::Device` (and evicts its `macos-optical` device cache)
+    /// when it has remained idle for at least `idle_for`.
+    ///
+    /// Clean idle release does **not** bump [`Self::device_lost_epoch`]; the next
+    /// [`Self::acquire_device`] call lazily recreates the device on demand.
+    pub fn release_idle_device(&self, idle_for: Duration) -> bool {
+        let stale = {
+            let mut guard = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
+            match guard.as_ref() {
+                Some(cached)
+                    if should_release_idle_device(cached.last_used_at.elapsed(), idle_for) =>
+                {
+                    guard.take()
+                }
+                _ => None,
+            }
+        };
+        if let Some(cached) = stale {
+            evict_device_cache(&cached.device);
+            self.evictions_performed.fetch_add(1, Ordering::AcqRel);
+            return true;
+        }
+        false
+    }
+
+    /// Immediately releases the cached offscreen `wgpu::Device` (and evicts its `macos-optical`
+    /// device cache) if present, e.g. when Stage Manager is disabled or shutting down.
+    ///
+    /// Clean release does **not** bump [`Self::device_lost_epoch`]; subsequent
+    /// [`Self::acquire_device`] calls lazily recreate the device on demand.
+    pub fn release_device_now(&self) -> bool {
+        let stale = self
+            .cached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(cached) = stale {
+            evict_device_cache(&cached.device);
+            self.evictions_performed.fetch_add(1, Ordering::AcqRel);
+            return true;
+        }
+        false
+    }
+
     /// Acquires a cached or freshly created offscreen `(wgpu::Device, wgpu::Queue, OpticalQualityTier)`
     /// pair aligned with the current TDR epoch and [`RenderRuntimeSignals`].
     pub fn acquire_device(&self) -> Option<(wgpu::Device, wgpu::Queue, OpticalQualityTier)> {
         let epoch = self.device_lost_epoch();
         {
-            let guard = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(cached) = guard.as_ref()
+            let mut guard = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(cached) = guard.as_mut()
                 && cached.epoch == epoch
             {
+                cached.last_used_at = Instant::now();
                 let device = cached.device.clone();
                 let queue = cached.queue.clone();
                 let detected_tier = cached.detected_tier;
@@ -244,6 +303,7 @@ impl StagePreviewRuntime {
                     queue: queue.clone(),
                     detected_tier,
                     epoch: current_epoch,
+                    last_used_at: Instant::now(),
                 });
             }
         }
@@ -291,4 +351,121 @@ pub fn global_preview_runtime() -> &'static Arc<StagePreviewRuntime> {
 #[must_use]
 pub fn notify_preview_device_lost() -> u64 {
     global_preview_runtime().on_device_lost()
+}
+
+/// Releases [`global_preview_runtime`]'s cached offscreen `wgpu::Device` when it has been idle
+/// for at least [`STAGE_PREVIEW_IDLE_RELEASE_SECS`] seconds.
+pub fn release_idle_preview_device() -> bool {
+    global_preview_runtime()
+        .release_idle_device(Duration::from_secs(STAGE_PREVIEW_IDLE_RELEASE_SECS))
+}
+
+/// Immediately releases [`global_preview_runtime`]'s cached offscreen `wgpu::Device`, if any
+/// (for example when Stage Manager is disabled or shutting down).
+pub fn release_preview_device_now() -> bool {
+    global_preview_runtime().release_device_now()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl StagePreviewRuntime {
+        fn backdate_last_used_at(&self, delta: Duration) -> bool {
+            let mut guard = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(cached) = guard.as_mut()
+                && let Some(backdated) = Instant::now().checked_sub(delta)
+            {
+                cached.last_used_at = backdated;
+                return true;
+            }
+            false
+        }
+    }
+
+    #[test]
+    fn should_release_idle_device_boundary_cases() {
+        let threshold = Duration::from_secs(STAGE_PREVIEW_IDLE_RELEASE_SECS);
+        assert_eq!(STAGE_PREVIEW_IDLE_RELEASE_SECS, 30);
+
+        assert!(!should_release_idle_device(Duration::ZERO, threshold));
+        assert!(!should_release_idle_device(Duration::from_secs(29), threshold));
+        assert!(!should_release_idle_device(
+            Duration::from_millis(29_999),
+            threshold
+        ));
+        assert!(should_release_idle_device(Duration::from_secs(30), threshold));
+        assert!(should_release_idle_device(Duration::from_secs(31), threshold));
+        assert!(should_release_idle_device(Duration::ZERO, Duration::ZERO));
+    }
+
+    #[test]
+    fn empty_runtime_release_is_noop_and_preserves_epoch() {
+        let runtime = StagePreviewRuntime::new(None);
+        assert!(!runtime.has_cached_device());
+        assert_eq!(runtime.device_lost_epoch(), 0);
+        assert_eq!(runtime.evictions_performed(), 0);
+
+        assert!(!runtime.release_idle_device(Duration::ZERO));
+        assert!(!runtime.release_idle_device(Duration::from_secs(STAGE_PREVIEW_IDLE_RELEASE_SECS)));
+        assert!(!runtime.release_device_now());
+        assert_eq!(runtime.device_lost_epoch(), 0);
+        assert_eq!(runtime.evictions_performed(), 0);
+    }
+
+    #[test]
+    fn idle_and_immediate_release_lifecycle_without_bumping_tdr_epoch() {
+        let runtime = StagePreviewRuntime::new(None);
+        let Some((_dev1, _q1, _tier1)) = runtime.acquire_device() else {
+            // Headless environment without a compatible GPU adapter: empty-path test above covers
+            // deterministic logic without failing CI on adapterless runners.
+            return;
+        };
+
+        assert!(runtime.has_cached_device());
+        assert_eq!(runtime.device_lost_epoch(), 0);
+
+        // Freshly acquired device must not be evicted before the idle threshold.
+        assert!(!runtime.release_idle_device(Duration::from_secs(STAGE_PREVIEW_IDLE_RELEASE_SECS)));
+        assert!(runtime.has_cached_device());
+        assert_eq!(runtime.device_lost_epoch(), 0);
+
+        // 29s idle is still below the 30s threshold, and a cached `acquire_device` refreshes
+        // `last_used_at` back to now.
+        if runtime.backdate_last_used_at(Duration::from_secs(29)) {
+            assert!(!runtime.release_idle_device(Duration::from_secs(STAGE_PREVIEW_IDLE_RELEASE_SECS)));
+            assert!(runtime.has_cached_device());
+            assert!(runtime.acquire_device().is_some());
+            assert!(!runtime.release_idle_device(Duration::from_secs(10)));
+            assert!(runtime.has_cached_device());
+        }
+
+        // Releasing once idle threshold is met drops the cached device without bumping TDR epoch.
+        let released = if runtime.backdate_last_used_at(Duration::from_secs(31)) {
+            runtime.release_idle_device(Duration::from_secs(STAGE_PREVIEW_IDLE_RELEASE_SECS))
+        } else {
+            runtime.release_idle_device(Duration::ZERO)
+        };
+        assert!(released);
+        assert!(!runtime.has_cached_device());
+        assert_eq!(runtime.device_lost_epoch(), 0);
+        assert_eq!(runtime.evictions_performed(), 1);
+
+        // Repeated idle/immediate release calls are idempotent no-ops.
+        assert!(!runtime.release_idle_device(Duration::ZERO));
+        assert!(!runtime.release_device_now());
+        assert_eq!(runtime.device_lost_epoch(), 0);
+
+        // Next `acquire_device` seamlessly recreates a fresh device lazily.
+        assert!(runtime.acquire_device().is_some());
+        assert!(runtime.has_cached_device());
+        assert_eq!(runtime.device_lost_epoch(), 0);
+
+        // Immediate release (e.g. Stage Manager disabled) drops it without bumping TDR epoch.
+        assert!(runtime.release_device_now());
+        assert!(!runtime.has_cached_device());
+        assert_eq!(runtime.device_lost_epoch(), 0);
+        assert_eq!(runtime.evictions_performed(), 2);
+        assert!(!runtime.release_device_now());
+    }
 }

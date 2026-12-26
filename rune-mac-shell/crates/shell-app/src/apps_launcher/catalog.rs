@@ -17,8 +17,9 @@ use super::hydration::LauncherIconMiss;
 pub(super) type SessionIconHandles = std::sync::Arc<Mutex<HashMap<String, MipmapIconHandle>>>;
 
 /// Maximum number of highest-priority GPU icon handles kept warm across close/reopen so
-/// Page 1 tiles hit `SharedOpticalCache` in O(1) without synchronous DX12 texture uploads on Frame 0.
-pub(super) const APPS_LAUNCHER_WARM_GPU_ICONS: usize = 96;
+/// Page 1 tiles (35 tiles + 1 buffer) hit `SharedOpticalCache` in O(1) without synchronous DX12
+/// texture uploads on Frame 0.
+pub(super) const APPS_LAUNCHER_WARM_GPU_ICONS: usize = 36;
 
 /// Returns the session GPU icon handle for `app_id`, wrapping the cached mip payload on first use.
 pub(super) fn session_icon_handle(

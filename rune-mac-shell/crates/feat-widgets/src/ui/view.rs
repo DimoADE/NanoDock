@@ -329,8 +329,8 @@ pub fn desktop_widgets_view(
 ) -> El {
     let mut root = el()
         .key("desktop-widgets-root")
-        .w(state.work_area[2].max(1.0))
-        .h(state.work_area[3].max(1.0));
+        .w(state.canvas_size_dip[0].max(1.0))
+        .h(state.canvas_size_dip[1].max(1.0));
     for card in &state.cards {
         root = root.child(render_desktop_widget_card(state, card));
     }

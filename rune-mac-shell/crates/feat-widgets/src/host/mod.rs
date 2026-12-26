@@ -18,6 +18,7 @@ pub mod island_bridge;
 pub mod layout_store;
 pub mod monitor_surfaces;
 pub mod multi_monitor_host;
+pub mod occlusion_park;
 pub mod popover_routing;
 pub mod scenes;
 #[cfg(any(test, feature = "dev-tooling"))]

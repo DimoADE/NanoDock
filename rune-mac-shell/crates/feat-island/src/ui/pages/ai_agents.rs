@@ -23,7 +23,8 @@ use nano_i18n::UiLocale;
 use nano_i18n::island::loc4;
 use crate::ui::state::NanoIslandState;
 
-use super::{press_hub_action, wheel_scroll_list};
+use super::{press_hub_action, render_quick_config_cta, wheel_scroll_list};
+use crate::ui::model::ISLAND_PAGE_AI_AGENTS;
 
 const MAX_VISIBLE_AGENTS: usize = 10;
 const MAX_VISIBLE_APPROVALS: usize = 4;
@@ -711,14 +712,21 @@ pub fn render_ai_agents_page(s: &NanoIslandState, palette: &IslandPalette) -> El
             .child(
                 text(loc4(
                     locale,
-                    "点击右上角「Hook 接入」开启全双工审批与长命令提醒",
-                    "點擊右上角「Hook 接入」開啟全雙工核准與長命令提醒",
-                    "點擊右上角「Hook 接入」開啟全雙工審批與長命令提醒",
-                    "Open Hooks above for full-duplex approvals & long-command alerts",
+                    "点击下方快捷配置开启全双工审批与长命令提醒",
+                    "點擊下方快捷設定開啟全雙工核准與長命令提醒",
+                    "點擊下方快捷設定開啟全雙工審批與長命令提醒",
+                    "Configure full-duplex approvals & long-command hooks below",
                 ))
                 .font(TextStyle::new(10.0, 480.0))
                 .color(palette.text_muted),
             )
+            .child(render_quick_config_cta(
+                "island-ai-agents-setup-btn",
+                loc4(locale, "去配置 Agent", "前往設定 Agent", "去設定 Agent", "Configure Agents"),
+                ISLAND_PAGE_AI_AGENTS,
+                palette.accent_ai,
+                palette,
+            ))
     } else {
         let mut list = col().key("island-ai-agents-list").w_full().gap(5.0);
         for (idx, card) in approvals.iter().take(MAX_VISIBLE_APPROVALS).enumerate() {

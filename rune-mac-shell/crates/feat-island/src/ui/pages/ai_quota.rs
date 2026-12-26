@@ -13,7 +13,8 @@ use nano_i18n::UiLocale;
 use nano_i18n::island::loc4;
 use crate::ui::state::NanoIslandState;
 
-use super::{press_hub_action, wheel_scroll_list};
+use super::{press_hub_action, render_quick_config_cta, wheel_scroll_list};
+use crate::ui::model::ISLAND_PAGE_AI_QUOTA;
 
 #[inline]
 fn unit_ratio(value: f32) -> f32 {
@@ -505,6 +506,19 @@ pub fn render_ai_quota_page(s: &NanoIslandState, palette: &IslandPalette) -> El 
                 .font(TextStyle::new(10.5, 480.0))
                 .color(palette.text_muted),
             )
+            .child(render_quick_config_cta(
+                "island-ai-quota-setup-btn",
+                loc4(
+                    locale,
+                    "去接入 AI 平台",
+                    "前往接入 AI 平台",
+                    "去接入 AI 平台",
+                    "Connect AI Accounts",
+                ),
+                ISLAND_PAGE_AI_QUOTA,
+                palette.accent_ai,
+                palette,
+            ))
     } else {
         let mut list = col().key("island-ai-quota-list").w_full().gap(2.0);
         for (idx, entry) in quotas.iter().enumerate() {

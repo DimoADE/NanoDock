@@ -35,6 +35,7 @@ use super::{DesktopWidgetCardView, DesktopWidgetsState, StackRelayTransition, Wi
 /// Renders one standalone card or Smart Stack on the desktop layer (plus optional floating dots).
 pub fn render_desktop_widget_card(state: &DesktopWidgetsState, card: &DesktopWidgetCardView) -> El {
     let rect = state.card_rect_dip(card);
+    let surface_rect = state.card_rect_surface_dip(card);
     let mode = card
         .mode_override
         .unwrap_or_else(|| state.appearance_policy.resolve(state.desktop_focused));
@@ -48,7 +49,7 @@ pub fn render_desktop_widget_card(state: &DesktopWidgetsState, card: &DesktopWid
         .as_ref()
         .is_some_and(|d| d.card_id == card.card_id && d.cross_monitor_hidden);
     if is_cross_monitor_hidden {
-        return render_cross_monitor_hidden_drag_slot(card.card_id, rect);
+        return render_cross_monitor_hidden_drag_slot(card.card_id, surface_rect);
     }
     let is_merge_target = is_card_merge_target(state, card.card_id);
     let drag_shrinking = is_dragging
@@ -105,13 +106,13 @@ pub fn render_desktop_widget_card(state: &DesktopWidgetsState, card: &DesktopWid
     if state.dev_mode
         && let Some(entry) = active_entry
     {
-        surface = attach_dev_chrome(surface, state, rect, entry);
+        surface = attach_dev_chrome(surface, state, surface_rect, entry);
     }
 
     let mut wrapper = el()
         .key(format!("widget-slot-{card_id}"))
-        .absolute(rect.x, rect.y)
-        .size(rect.w, rect.h)
+        .absolute(surface_rect.x, surface_rect.y)
+        .size(surface_rect.w, surface_rect.h)
         .child(surface);
 
     if has_multi_pages && state.dots_visible_for(card) {
@@ -204,7 +205,8 @@ fn build_interactive_card_surface(
         })
         .on_secondary_press(move |s: &mut DesktopWidgetsState, pt, _tx| {
             if let Some(cb) = &s.callbacks.on_open_context_menu {
-                cb(card_id, pt.x, pt.y);
+                let (wx, wy) = s.surface_to_work_dip(pt.x, pt.y);
+                cb(card_id, wx, wy);
             }
         })
         .on_drag(move |s: &mut DesktopWidgetsState, d, tx| {
@@ -646,10 +648,23 @@ fn handle_stack_wheel(state: &mut DesktopWidgetsState, card_id: u64, dy: f32) ->
     true
 }
 
+fn compute_drag_travel_dip(state: &DesktopWidgetsState, d: &rune::Drag) -> (f32, f32) {
+    if let (Some((sx0, sy0)), Some((sx1, sy1))) = (state.drag_start_screen_px, d.screen_point()) {
+        let scale = state.dpi_scale.max(0.5);
+        return ((sx1 - sx0) as f32 / scale, (sy1 - sy0) as f32 / scale);
+    }
+    (
+        d.dx + (state.canvas_origin_dip[0] - state.drag_start_canvas_origin[0]),
+        d.dy + (state.canvas_origin_dip[1] - state.drag_start_canvas_origin[1]),
+    )
+}
+
 fn handle_card_drag(state: &mut DesktopWidgetsState, card_id: u64, d: &rune::Drag) {
     match d.phase {
         Phase::Down => {
             if let Some(card) = state.cards.iter().find(|c| c.card_id == card_id) {
+                state.drag_start_canvas_origin = state.canvas_origin_dip;
+                state.drag_start_screen_px = d.screen_point();
                 state.drag_session = Some(WidgetDragSession {
                     card_id,
                     start_card_x: card.x_dip,
@@ -659,6 +674,9 @@ fn handle_card_drag(state: &mut DesktopWidgetsState, card_id: u64, d: &rune::Dra
                     merge_target_card_id: None,
                     cross_monitor_hidden: false,
                 });
+                if let Some(cb) = &state.callbacks.on_card_drag_start {
+                    cb(card_id);
+                }
             }
         }
         Phase::Move => handle_card_drag_move(state, card_id, d),
@@ -685,12 +703,13 @@ fn handle_card_drag_move(state: &mut DesktopWidgetsState, card_id: u64, d: &rune
         return;
     };
     let (cw, ch) = card.size.dimensions_dip();
+    let (tdx, tdy) = compute_drag_travel_dip(state, d);
     let (live_x, live_y) = if let Some(sess) = &state.drag_session
         && sess.card_id == card_id
     {
-        (sess.start_card_x + d.dx, sess.start_card_y + d.dy)
+        (sess.start_card_x + tdx, sess.start_card_y + tdy)
     } else {
-        (card.x_dip + d.dx, card.y_dip + d.dy)
+        (card.x_dip + tdx, card.y_dip + tdy)
     };
     let dragged_rect = CardRectDip {
         x: live_x,
@@ -726,11 +745,13 @@ fn handle_card_drag_move(state: &mut DesktopWidgetsState, card_id: u64, d: &rune
 }
 
 fn handle_card_drag_up(state: &mut DesktopWidgetsState, card_id: u64, d: &rune::Drag) {
+    let (tdx, tdy) = compute_drag_travel_dip(state, d);
+    state.drag_start_screen_px = None;
     let Some(sess) = state.drag_session.take() else {
         return;
     };
     let cancelled = d.cancelled()
-        || (!sess.cross_monitor_hidden && d.dx.abs() <= 4.0 && d.dy.abs() <= 4.0);
+        || (!sess.cross_monitor_hidden && tdx.abs() <= 4.0 && tdy.abs() <= 4.0);
     let handled_cross = state
         .callbacks
         .on_card_drag_end

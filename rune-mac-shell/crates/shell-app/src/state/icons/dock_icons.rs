@@ -8,22 +8,36 @@ use std::time::{Duration, Instant};
 use rune::Pixels;
 use shell_ui::{DockItemState, MipmapIconHandle, is_virtual_apps_launcher_id};
 use shell_win32::{
-    AsyncDockIconLoader, DEFAULT_ICON_SIZE, DOCK_ICON_SIZE, DockAppEntry, DockIconLookup,
-    DockIconReadyKind, IconOverrideStore, IconRgba, SpotlightEntry, StraightIconRgba,
-    icons::apply_dock_tile, build_apps_launcher_icon_bleed, extract_icon_for_app,
-    extract_icon_for_app_native, load_custom_icon_from_path,
+    AsyncDockIconLoader, DEFAULT_ICON_SIZE, DockAppEntry, DockIconLookup, DockIconReadyKind,
+    IconOverrideStore, IconRgba, SpotlightEntry, StraightIconRgba, build_apps_launcher_icon_bleed,
+    extract_icon_for_app, extract_icon_for_app_native, icons::apply_dock_tile,
+    load_custom_icon_from_path,
 };
 
 use super::store::{
-    CachedDockIcon, DOCK_ICON_RETRY_BACKOFF_MS, DockIconLoadState, UiIconStore, load_dock_gpu_icon,
+    CachedDockIcon, DOCK_ICON_RETRY_BACKOFF_MS, DockIconLoadState, UiIconStore,
 };
 
 use shell_win32::icon_cache::DockIconStyle;
 
-fn dock_icon_style_hash(icon_tiles: bool, custom_override: Option<&Path>) -> u64 {
+pub(in crate::state) fn dock_icon_style_hash(
+    icon_tiles: bool,
+    dark_tiles: bool,
+    mac_icons: bool,
+    target_px: u32,
+    custom_override: Option<&Path>,
+) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     h ^= u64::from(icon_tiles);
     h = h.wrapping_mul(0x0100_0000_01b3);
+    h ^= u64::from(icon_tiles && dark_tiles);
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    h ^= u64::from(mac_icons);
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    for b in target_px.max(16).to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
     if let Some(p) = custom_override {
         h ^= 0xA5;
         h = h.wrapping_mul(0x0100_0000_01b3);
@@ -167,33 +181,34 @@ fn enrich_dock_entry_from_catalog(
 
 fn resolve_dock_entry_icon_rgba(
     entry: &DockAppEntry,
+    target_px: u32,
     style: DockIconStyle,
     custom_override: Option<&Path>,
 ) -> Option<IconRgba> {
     if let Some(custom_path) = custom_override
-        && let Ok(custom_icon) = load_custom_icon_from_path(custom_path, DOCK_ICON_SIZE)
+        && let Ok(custom_icon) = load_custom_icon_from_path(custom_path, target_px)
     {
         return Some(custom_icon);
     }
     if let Some(own_icon) =
-        shell_win32::icons::dock_art::render_own_app_icon(&entry.app_id, DOCK_ICON_SIZE)
+        shell_win32::icons::dock_art::render_own_app_icon(&entry.app_id, target_px)
     {
         return Some(own_icon);
     }
     if style.mac_icons
         && let Some(mac_icon) =
-            shell_win32::icons::dock_art::render_mac_styled_icon(entry, DOCK_ICON_SIZE)
+            shell_win32::icons::dock_art::render_mac_styled_icon(entry, target_px)
     {
         return Some(mac_icon);
     }
     if is_virtual_apps_launcher_id(&entry.app_id) {
-        return Some(build_apps_launcher_icon_bleed(DOCK_ICON_SIZE));
+        return Some(build_apps_launcher_icon_bleed(target_px));
     }
     if style.tiles {
-        let raw = extract_icon_for_app(entry, DEFAULT_ICON_SIZE).ok()?;
-        Some(apply_dock_tile(&raw, DOCK_ICON_SIZE, style.dark))
+        let raw = extract_icon_for_app(entry, DEFAULT_ICON_SIZE.max(target_px)).ok()?;
+        Some(apply_dock_tile(&raw, target_px, style.dark))
     } else {
-        extract_icon_for_app_native(entry, DOCK_ICON_SIZE).ok()
+        extract_icon_for_app_native(entry, target_px).ok()
     }
 }
 
@@ -252,6 +267,7 @@ struct DockIconCaches<'a> {
 struct DockSlotResolveCtx<'a> {
     entry: &'a DockAppEntry,
     effective_entry: &'a DockAppEntry,
+    target_px: u32,
     style: DockIconStyle,
     custom_path: Option<&'a Path>,
     style_hash: u64,
@@ -259,6 +275,7 @@ struct DockSlotResolveCtx<'a> {
 }
 
 fn resolve_dock_slot_async(
+    store: &UiIconStore,
     loader: &AsyncDockIconLoader,
     caches: &mut DockIconCaches<'_>,
     ctx: &DockSlotResolveCtx<'_>,
@@ -266,6 +283,7 @@ fn resolve_dock_slot_async(
     let DockSlotResolveCtx {
         entry,
         effective_entry,
+        target_px,
         style,
         custom_path,
         style_hash,
@@ -283,13 +301,13 @@ fn resolve_dock_slot_async(
             if style_changed || retry_failed || re_enrich_pending {
                 match loader.resolve_styled_app(
                     effective_entry,
-                    DOCK_ICON_SIZE,
+                    target_px,
                     style,
                     custom_path,
                     style_hash,
                 ) {
                     DockIconLookup::Hit(straight) => {
-                        let ok = load_dock_gpu_icon(
+                        let ok = store.update_dock_gpu_icon(
                             &slot.pixels,
                             &slot.gpu_icon,
                             straight.width,
@@ -306,7 +324,7 @@ fn resolve_dock_slot_async(
                     }
                     DockIconLookup::Pending(placeholder) => {
                         if style_changed || !slot.has_icon {
-                            slot.has_icon = load_dock_gpu_icon(
+                            slot.has_icon = store.update_dock_gpu_icon(
                                 &slot.pixels,
                                 &slot.gpu_icon,
                                 placeholder.width,
@@ -323,25 +341,23 @@ fn resolve_dock_slot_async(
             (slot.pixels.clone(), slot.gpu_icon.clone(), slot.has_icon)
         }
         None => {
-            let pixels = Pixels::new();
-            let gpu_icon = MipmapIconHandle::new();
-            let (has, load_state) = match loader.resolve_styled_app(
+            let (pixels, gpu_icon, has, load_state) = match loader.resolve_styled_app(
                 effective_entry,
-                DOCK_ICON_SIZE,
+                target_px,
                 style,
                 custom_path,
                 style_hash,
             ) {
                 DockIconLookup::Hit(straight) => {
-                    let ok = load_dock_gpu_icon(
-                        &pixels,
-                        &gpu_icon,
+                    let (pixels, gpu_icon, ok) = store.create_dock_gpu_icon(
                         straight.width,
                         straight.height,
                         straight.pixels,
                     );
                     note_dock_icon_result(caches.retry, entry, ok, caches.now);
                     (
+                        pixels,
+                        gpu_icon,
                         ok,
                         if ok {
                             DockIconLoadState::Resolved
@@ -350,16 +366,14 @@ fn resolve_dock_slot_async(
                         },
                     )
                 }
-                DockIconLookup::Pending(placeholder) => (
-                    load_dock_gpu_icon(
-                        &pixels,
-                        &gpu_icon,
+                DockIconLookup::Pending(placeholder) => {
+                    let (pixels, gpu_icon, ok) = store.create_dock_gpu_icon(
                         placeholder.width,
                         placeholder.height,
                         placeholder.pixels,
-                    ),
-                    DockIconLoadState::Pending,
-                ),
+                    );
+                    (pixels, gpu_icon, ok, DockIconLoadState::Pending)
+                }
             };
             caches.map.insert(
                 entry.app_id.clone(),
@@ -378,12 +392,14 @@ fn resolve_dock_slot_async(
 }
 
 fn resolve_dock_slot_sync(
+    store: &UiIconStore,
     caches: &mut DockIconCaches<'_>,
     ctx: &DockSlotResolveCtx<'_>,
 ) -> (Pixels, MipmapIconHandle, bool) {
     let DockSlotResolveCtx {
         entry,
         effective_entry,
+        target_px,
         style,
         custom_path,
         style_hash,
@@ -397,10 +413,10 @@ fn resolve_dock_slot_sync(
                 && dock_icon_retry_due(caches.retry, &entry.app_id, caches.now);
             if style_changed || retry_failed {
                 let ok = if let Some(icon) =
-                    resolve_dock_entry_icon_rgba(effective_entry, style, custom_path)
+                    resolve_dock_entry_icon_rgba(effective_entry, target_px, style, custom_path)
                 {
                     let straight = icon.to_straight_rgba();
-                    load_dock_gpu_icon(
+                    store.update_dock_gpu_icon(
                         &slot.pixels,
                         &slot.gpu_icon,
                         icon.width,
@@ -423,15 +439,13 @@ fn resolve_dock_slot_sync(
             (slot.pixels.clone(), slot.gpu_icon.clone(), slot.has_icon)
         }
         None => {
-            let pixels = Pixels::new();
-            let gpu_icon = MipmapIconHandle::new();
-            let has = if let Some(icon) =
-                resolve_dock_entry_icon_rgba(effective_entry, style, custom_path)
+            let (pixels, gpu_icon, has) = if let Some(icon) =
+                resolve_dock_entry_icon_rgba(effective_entry, target_px, style, custom_path)
             {
                 let straight = icon.to_straight_rgba();
-                load_dock_gpu_icon(&pixels, &gpu_icon, icon.width, icon.height, straight)
+                store.create_dock_gpu_icon(icon.width, icon.height, straight)
             } else {
-                false
+                (Pixels::new(), MipmapIconHandle::new(), false)
             };
             caches.map.insert(
                 entry.app_id.clone(),
@@ -469,16 +483,22 @@ impl UiIconStore {
                 return false;
             }
             let Some(slot) = pending.remove(&app_id) else { return false };
-            return icon.is_some_and(|icon| load_dock_gpu_icon(
-                &slot.pixels, &slot.gpu_icon, icon.width, icon.height, icon.pixels,
-            ));
+            return icon.is_some_and(|icon| {
+                self.update_dock_gpu_icon(
+                    &slot.pixels,
+                    &slot.gpu_icon,
+                    icon.width,
+                    icon.height,
+                    icon.pixels,
+                )
+            });
         };
         if slot.style_hash != style_hash {
             return false;
         }
         match icon {
             Some(straight) => {
-                if load_dock_gpu_icon(
+                if self.update_dock_gpu_icon(
                     &slot.pixels,
                     &slot.gpu_icon,
                     straight.width,
@@ -573,6 +593,8 @@ impl UiIconStore {
         catalog: &[SpotlightEntry],
     ) -> Vec<DockItemState> {
         let loader_opt = self.async_loader();
+        let (dark, mac_icons) = *self.dock_style.lock().unwrap_or_else(|e| e.into_inner());
+        let target_px = self.dock_icon_target_px();
         let mut map = self.dock_pixels.lock().unwrap_or_else(|e| e.into_inner());
         let mut retry = self
             .dock_icon_retry
@@ -594,22 +616,27 @@ impl UiIconStore {
                     &enriched_entry
                 };
                 let custom_path = overrides.and_then(|s| s.get(&entry.app_id));
-                let (dark,mac_icons)=*self.dock_style.lock().unwrap_or_else(|e|e.into_inner());
-                let style=DockIconStyle{tiles:icon_tiles,dark:dark && icon_tiles,mac_icons};
-                let style_hash = dock_icon_style_hash(icon_tiles, custom_path) ^ (u64::from(style.dark)<<62) ^ (u64::from(!mac_icons)<<63);
+                let style = DockIconStyle {
+                    tiles: icon_tiles,
+                    dark: dark && icon_tiles,
+                    mac_icons,
+                };
+                let style_hash =
+                    dock_icon_style_hash(icon_tiles, dark, mac_icons, target_px, custom_path);
                 let source_hash = dock_icon_source_hash(effective_entry);
                 let ctx = DockSlotResolveCtx {
                     entry,
                     effective_entry,
+                    target_px,
                     style,
                     custom_path,
                     style_hash,
                     source_hash,
                 };
                 let (pixels, gpu_icon, has_icon) = if let Some(ref loader) = loader_opt {
-                    resolve_dock_slot_async(loader, &mut caches, &ctx)
+                    resolve_dock_slot_async(self, loader, &mut caches, &ctx)
                 } else {
-                    resolve_dock_slot_sync(&mut caches, &ctx)
+                    resolve_dock_slot_sync(self, &mut caches, &ctx)
                 };
 
                 let is_virtual_apps = is_virtual_apps_launcher_id(&entry.app_id);

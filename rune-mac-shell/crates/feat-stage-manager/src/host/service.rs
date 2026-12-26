@@ -256,6 +256,9 @@ impl StageManagerHandle {
         } else {
             false
         };
+        if !cfg.enabled {
+            let _ = crate::preview::release_preview_device_now();
+        }
         if persist {
             save_config_to_disk(&cfg);
         }
@@ -273,6 +276,9 @@ impl StageManagerHandle {
         } else {
             (self.current_config(), false)
         };
+        if !cfg.enabled {
+            let _ = crate::preview::release_preview_device_now();
+        }
         if persist {
             save_config_to_disk(&cfg);
         }
@@ -343,6 +349,7 @@ impl StageManagerHandle {
                 bus.request_shutdown();
             }
         }
+        let _ = crate::preview::release_preview_device_now();
     }
 
     #[inline]

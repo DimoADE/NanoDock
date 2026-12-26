@@ -203,6 +203,7 @@ pub fn wire_callbacks_and_hooks(
         top_edge_exclusion,
         cursor_hit_cache,
         shared_polled_inside,
+        compact_idle_shrunk,
     ) = {
         let mut ctrl = controller.lock().unwrap_or_else(|e| e.into_inner());
         ctrl.bind_handle(island_handle.clone());
@@ -215,6 +216,7 @@ pub fn wire_callbacks_and_hooks(
             ctrl.top_edge_exclusion_handle(),
             hit_cache,
             polled_inside,
+            ctrl.compact_idle_shrunk_flag(),
         )
     };
 
@@ -228,6 +230,7 @@ pub fn wire_callbacks_and_hooks(
         top_edge_exclusion,
         cursor_hit_cache,
         shared_polled_inside,
+        compact_idle_shrunk,
         pending_media: Arc::new(Mutex::new(None)),
         pending_hud: Arc::new(Mutex::new(None)),
         pending_lyric: Arc::new(Mutex::new(None)),
@@ -245,6 +248,20 @@ pub fn wire_callbacks_and_hooks(
         Some(Arc::new(move |act| {
             if let Some(h) = handle_weak_media.upgrade() {
                 h.push_media(act);
+            }
+        })),
+    );
+    let handle_weak_idle = Arc::downgrade(&handle);
+    let handle_weak_unshrink = Arc::downgrade(&handle);
+    module_hub.set_compact_idle_hooks(
+        Some(Arc::new(move |dt_secs| {
+            if let Some(h) = handle_weak_idle.upgrade() {
+                h.on_compact_idle_tick(dt_secs);
+            }
+        })),
+        Some(Arc::new(move || {
+            if let Some(h) = handle_weak_unshrink.upgrade() {
+                h.request_unshrink_if_shrunk();
             }
         })),
     );
@@ -321,6 +338,7 @@ fn build_island_callbacks(
     let host_drag_phase = Arc::clone(host);
     let ctrl_drag_phase = Arc::downgrade(controller);
     let host_settings = Arc::clone(host);
+    let host_module_cfg = Arc::clone(host);
     let host_workshop = Arc::clone(host);
     let handle_recall = Arc::downgrade(host_handle);
     let host_hits = Arc::clone(host);
@@ -388,6 +406,9 @@ fn build_island_callbacks(
             }
         })),
         on_open_settings: Some(Arc::new(move || host_settings.open_island_settings())),
+        on_open_module_config: Some(Arc::new(move |page_id| {
+            host_module_cfg.open_island_module_config(&page_id);
+        })),
         on_open_workshop: Some(Arc::new(move || host_workshop.open_gallery_workshop())),
         on_recall_all_detached: Some(Arc::new(move || {
             if let Some(h) = handle_recall.upgrade() {

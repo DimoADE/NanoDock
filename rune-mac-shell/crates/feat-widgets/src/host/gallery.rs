@@ -97,15 +97,35 @@ impl DesktopWidgetsController {
 
     /// Opens the Widget Gallery directly on the NanoIsland WYSIWYG configuration studio tab.
     pub fn open_gallery_island(&self, bridge: &Arc<dyn WidgetsHostBridge>) {
+        self.open_gallery_island_page(bridge, None);
+    }
+
+    /// Opens the Widget Gallery directly on the NanoIsland studio tab, optionally pre-selecting
+    /// the configuration form for a specific island page (e.g. `"__mail__"`, `"__ai_quota__"`).
+    pub fn open_gallery_island_page(
+        &self,
+        bridge: &Arc<dyn WidgetsHostBridge>,
+        page_id: Option<&str>,
+    ) {
         if !bridge.has_dedicated_gallery_window() {
             return;
         }
+        let target_cat = page_id
+            .and_then(shell_ui::popover::gallery_island_catalog::IslandCatalogCategory::from_page_id);
         let font = bridge.ui_font_family();
         if bridge.is_gallery_window_visible() {
-            self.sync_visible_gallery_island_state(bridge, |s| s.select_island());
+            self.sync_visible_gallery_island_state(bridge, move |s| {
+                s.select_island();
+                if let Some(cat) = target_cat {
+                    s.island_studio.selected_category = Some(cat);
+                }
+            });
         } else {
             let mut snapshot = self.gallery_snapshot(bridge, false);
             snapshot.select_island();
+            if let Some(cat) = target_cat {
+                snapshot.island_studio.selected_category = Some(cat);
+            }
             bridge.update_gallery_window(Box::new(move |s, tx| {
                 tx.set_font_families(font, "Consolas");
                 *s = snapshot;

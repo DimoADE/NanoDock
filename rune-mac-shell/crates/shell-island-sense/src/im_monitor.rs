@@ -7,6 +7,7 @@
 //! verification-code masking when preview is explicitly enabled).
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use shell_island_core::{ImAppKind, ImUnreadEntry, IslandAlertBanner, IslandAlertKind};
@@ -19,8 +20,19 @@ pub use crate::im_classify::{
     classify_im_app_id, classify_im_window, classify_im_window_with_exe,
     extract_unread_count_from_title, mask_verification_codes,
 };
-use crate::im_win32::{enumerate_live_im_windows, is_window_alive};
+use crate::im_win32::{
+    enumerate_live_im_windows, is_live_flash_eligible_window, is_window_alive, window_pid,
+};
 pub use crate::im_win32::{classify_hwnd_im_app, focus_im_app, focus_im_window, focus_window};
+
+/// Quiet gap required after the last `HSHELL_FLASH` pulse on the same IM instance before a
+/// subsequent flash is counted as a separate new message.
+///
+/// Windows `FlashWindowEx` (especially Qt 5.15 `QApplication::alert(w, 0)` used by WeChat 4.x,
+/// which sets `FLASHW_ALL | FLASHW_TIMERNOFG`) emits `HSHELL_FLASH` (`0x8006`) continuously on
+/// every blink cycle (~500 ms–1.5 s). Using a sliding quiet-gap window coalesces an entire blink
+/// burst — including infinite `FLASHW_TIMERNOFG` pulsing — into a single alert.
+pub const FLASH_BURST_QUIET_GAP: Duration = Duration::from_secs(8);
 
 const fn default_true() -> bool {
     true
@@ -91,10 +103,12 @@ pub struct ImWindowSample {
 #[derive(Debug, Clone)]
 struct TrackedImWindow {
     entry: ImUnreadEntry,
+    pid: u32,
     last_title: String,
     last_window_unread: u32,
     is_foreground: bool,
     pinned_by_flash: bool,
+    last_flash_pulse_at: Option<Instant>,
 }
 
 /// Tracks multi-instance IM windows and optional WPN notification summaries.
@@ -103,9 +117,8 @@ pub struct ImMonitor {
     config: ImMonitorConfig,
     /// Keyed by stable entry id (`<app>:<hwnd>` for window-backed entries, or `<app>:notif`).
     entries: HashMap<String, TrackedImWindow>,
-    /// Stable per-HWND slot index for multi-instance WeChat labeling (`微信 #1`, `微信 #2`).
+    /// Stable per-HWND slot index for genuinely multi-instance WeChat labeling (`微信 #1`, `微信 #2`).
     wechat_slots: HashMap<isize, usize>,
-    next_wechat_slot: usize,
     alert_seq: u64,
 }
 
@@ -121,7 +134,6 @@ impl ImMonitor {
             config,
             entries: HashMap::new(),
             wechat_slots: HashMap::new(),
-            next_wechat_slot: 1,
             alert_seq: 0,
         }
     }
@@ -182,38 +194,103 @@ impl ImMonitor {
     }
 
     /// Deterministically reconciles a batch of window metadata samples (used by both live
-    /// polling and unit tests). Multi-instance WeChat windows are deduplicated by `hwnd`.
+    /// polling and unit tests). Multi-instance WeChat windows are deduplicated by `(app, pid)`
+    /// for live processes and by `hwnd` for synthetic samples.
     pub fn reconcile_windows(&mut self, samples: &[ImWindowSample]) -> Vec<IslandAlertBanner> {
+        let with_pids: Vec<(u32, ImWindowSample)> = samples
+            .iter()
+            .cloned()
+            .map(|s| (window_pid(s.hwnd), s))
+            .collect();
+        self.reconcile_windows_with_pids(&with_pids)
+    }
+
+    /// Reconciles `(pid, ImWindowSample)` pairs, migrating tracked entries across HWND changes
+    /// belonging to the same `(app, pid)` so a single WeChat account closing to tray or reopening
+    /// never creates duplicate `#1/#2` accounts.
+    pub(crate) fn reconcile_windows_with_pids(
+        &mut self,
+        samples: &[(u32, ImWindowSample)],
+    ) -> Vec<IslandAlertBanner> {
         if !self.config.enabled {
             return Vec::new();
         }
 
-        let mut seen_ids = HashSet::with_capacity(samples.len());
-        let mut alerts = Vec::new();
-        let wechat_count = samples
-            .iter()
-            .filter(|s| {
-                s.app == ImAppKind::WeChat
-                    && s.hwnd != 0
-                    && self.config.is_app_enabled(ImAppKind::WeChat)
-            })
-            .map(|s| s.hwnd)
-            .collect::<HashSet<_>>()
-            .len();
-
-        for sample in samples {
+        let mut deduped: Vec<(u32, &ImWindowSample)> = Vec::with_capacity(samples.len());
+        let mut seen_hwnds = HashSet::with_capacity(samples.len());
+        let mut seen_pids = HashSet::with_capacity(samples.len());
+        for (pid, sample) in samples {
             if sample.hwnd == 0 || !self.config.is_app_enabled(sample.app) {
                 continue;
             }
-            let id = entry_id_for_window(sample.app, sample.hwnd);
-            if !seen_ids.insert(id.clone()) {
+            if !seen_hwnds.insert(sample.hwnd) {
                 continue;
             }
+            if *pid != 0 && !seen_pids.insert((sample.app, *pid)) {
+                continue;
+            }
+            deduped.push((*pid, sample));
+        }
 
+        // Migrate any existing tracked entry that belongs to the same `(app, pid)` under an old
+        // HWND (e.g. WeChat main window hidden to tray -> tray host HWND -> recreated main window).
+        for &(pid, sample) in &deduped {
+            if pid == 0 {
+                continue;
+            }
+            let new_id = entry_id_for_window(sample.app, sample.hwnd);
+            if self.entries.contains_key(&new_id) {
+                continue;
+            }
+            if let Some(old_id) = self
+                .entries
+                .values()
+                .find(|t| {
+                    t.entry.app == sample.app
+                        && t.pid == pid
+                        && t.entry.target_hwnd != 0
+                        && t.entry.target_hwnd != sample.hwnd
+                })
+                .map(|t| t.entry.id.clone())
+                && let Some(mut tracked) = self.entries.remove(&old_id)
+            {
+                let old_hwnd = tracked.entry.target_hwnd;
+                if let Some(slot) = self.wechat_slots.remove(&old_hwnd) {
+                    self.wechat_slots.insert(sample.hwnd, slot);
+                }
+                tracked.entry.id = new_id.clone();
+                tracked.entry.target_hwnd = sample.hwnd;
+                self.entries.insert(new_id, tracked);
+            }
+        }
+
+        let mut seen_ids = HashSet::with_capacity(deduped.len());
+        let mut alerts = Vec::new();
+        let mut focused_apps: HashSet<ImAppKind> = HashSet::new();
+        let wechat_count = deduped
+            .iter()
+            .filter(|(_, s)| s.app == ImAppKind::WeChat)
+            .count();
+
+        for (pid, sample) in deduped {
+            let id = entry_id_for_window(sample.app, sample.hwnd);
+            seen_ids.insert(id.clone());
+            if sample.is_foreground {
+                focused_apps.insert(sample.app);
+            }
             let title_unread = extract_unread_count_from_title(&sample.title);
-            let label = self.build_account_label(sample, wechat_count);
-            if let Some(alert) = self.upsert_window_entry(id, sample, label, title_unread) {
+            let label = self.build_account_label_parts(sample.app, sample.hwnd, &sample.title, wechat_count);
+            if let Some(alert) = self.upsert_window_entry(id, pid, sample, label, title_unread) {
                 alerts.push(alert);
+            }
+        }
+
+        // Focusing any window of an IM app clears its standalone WPN `<app>:notif` fallback entry
+        // so unread counts never stay stuck after the user already opened the app.
+        if self.config.auto_clear_on_focus && !focused_apps.is_empty() {
+            for app in focused_apps {
+                let notif_id = format!("{}:notif", app_key(app));
+                self.entries.remove(&notif_id);
             }
         }
 
@@ -234,6 +311,19 @@ impl ImMonitor {
             .collect();
         self.wechat_slots
             .retain(|hwnd, _| live_wechat_hwnds.contains(hwnd));
+        // When only a single WeChat instance remains, strip any stale `#N` suffix immediately.
+        if live_wechat_hwnds.len() <= 1 {
+            self.wechat_slots.clear();
+            for tracked in self.entries.values_mut() {
+                if tracked.entry.app == ImAppKind::WeChat && tracked.entry.target_hwnd != 0 {
+                    tracked.entry.account_label =
+                        match extract_account_suffix(&tracked.last_title, ImAppKind::WeChat) {
+                            Some(custom) => format!("微信 · {custom}"),
+                            None => "微信".to_owned(),
+                        };
+                }
+            }
+        }
 
         alerts
     }
@@ -241,6 +331,7 @@ impl ImMonitor {
     fn upsert_window_entry(
         &mut self,
         id: String,
+        pid: u32,
         sample: &ImWindowSample,
         account_label: String,
         title_unread: u32,
@@ -249,6 +340,9 @@ impl ImMonitor {
         let mut emit_delta = 0u32;
 
         if let Some(tracked) = self.entries.get_mut(&id) {
+            if pid != 0 {
+                tracked.pid = pid;
+            }
             tracked.entry.account_label = account_label;
             tracked.is_foreground = sample.is_foreground;
 
@@ -256,12 +350,14 @@ impl ImMonitor {
                 tracked.entry.unread_count = 0;
                 tracked.entry.preview_text = None;
                 tracked.pinned_by_flash = false;
+                tracked.last_flash_pulse_at = None;
             } else if title_unread > tracked.last_window_unread {
                 emit_delta = title_unread.saturating_sub(tracked.last_window_unread);
                 tracked.entry.unread_count = tracked.entry.unread_count.max(title_unread);
             } else if title_unread == 0 && tracked.last_window_unread > 0 && !sample.is_iconic {
                 tracked.entry.unread_count = 0;
                 tracked.pinned_by_flash = false;
+                tracked.last_flash_pulse_at = None;
             } else if !sample.is_foreground
                 && sample.is_iconic
                 && tracked.last_title != sample.title
@@ -293,10 +389,12 @@ impl ImMonitor {
                         preview_text: None,
                         target_hwnd: sample.hwnd,
                     },
+                    pid,
                     last_title: sample.title.clone(),
                     last_window_unread: title_unread,
                     is_foreground: sample.is_foreground,
                     pinned_by_flash: false,
+                    last_flash_pulse_at: None,
                 },
             );
         }
@@ -308,8 +406,13 @@ impl ImMonitor {
         Some(self.build_im_alert(&entry))
     }
 
-    fn build_account_label(&mut self, sample: &ImWindowSample, wechat_count: usize) -> String {
-        self.build_account_label_parts(sample.app, sample.hwnd, &sample.title, wechat_count)
+    fn allocate_smallest_wechat_slot(&self) -> usize {
+        let used: HashSet<usize> = self.wechat_slots.values().copied().collect();
+        let mut slot = 1usize;
+        while used.contains(&slot) {
+            slot = slot.saturating_add(1);
+        }
+        slot
     }
 
     fn build_account_label_parts(
@@ -320,18 +423,20 @@ impl ImMonitor {
         wechat_count: usize,
     ) -> String {
         if app == ImAppKind::WeChat {
-            let slot = *self.wechat_slots.entry(hwnd).or_insert_with(|| {
-                let assigned = self.next_wechat_slot;
-                self.next_wechat_slot = self.next_wechat_slot.saturating_add(1);
-                assigned
-            });
             if let Some(custom) = extract_account_suffix(title, app) {
                 return format!("微信 · {custom}");
             }
-            if wechat_count > 1 || slot > 1 {
-                return format!("微信 #{slot}");
+            if wechat_count <= 1 {
+                return "微信".to_owned();
             }
-            return "微信".to_owned();
+            let slot = if let Some(&existing) = self.wechat_slots.get(&hwnd) {
+                existing
+            } else {
+                let assigned = self.allocate_smallest_wechat_slot();
+                self.wechat_slots.insert(hwnd, assigned);
+                assigned
+            };
+            return format!("微信 #{slot}");
         }
 
         if let Some(custom) = extract_account_suffix(title, app) {
@@ -412,10 +517,12 @@ impl ImMonitor {
                         preview_text: None,
                         target_hwnd: 0,
                     },
+                    pid: 0,
                     last_title: String::new(),
                     last_window_unread: 0,
                     is_foreground: false,
                     pinned_by_flash: false,
+                    last_flash_pulse_at: None,
                 });
             tracked.entry.unread_count = tracked.entry.unread_count.saturating_add(1);
             if !self.config.show_preview || preview.is_some() {
@@ -439,7 +546,21 @@ impl ImMonitor {
         app_id_or_exe: &str,
         title: &str,
     ) -> Option<IslandAlertBanner> {
-        if !self.config.enabled {
+        self.ingest_window_flash_at(hwnd, app_id_or_exe, title, window_pid(hwnd), Instant::now())
+    }
+
+    /// Deterministic timestamped variant of [`Self::ingest_window_flash`] applying sliding
+    /// burst coalescing (`FLASH_BURST_QUIET_GAP`) and per-PID single-account deduplication so
+    /// continuous `FLASHW_TIMERNOFG` blink pulses never inflate unread counts or flood toasts.
+    pub fn ingest_window_flash_at(
+        &mut self,
+        hwnd: isize,
+        app_id_or_exe: &str,
+        title: &str,
+        pid: u32,
+        now: Instant,
+    ) -> Option<IslandAlertBanner> {
+        if !self.config.enabled || !is_live_flash_eligible_window(hwnd) {
             return None;
         }
 
@@ -454,22 +575,7 @@ impl ImMonitor {
             if !self.config.is_app_enabled(existing_app) {
                 return None;
             }
-            let tracked = self.entries.get_mut(&existing_id)?;
-            if tracked.is_foreground {
-                return None;
-            }
-            tracked.entry.unread_count = tracked
-                .entry
-                .unread_count
-                .saturating_add(1)
-                .max(title_unread)
-                .max(1);
-            if !title.trim().is_empty() {
-                tracked.last_title = title.to_owned();
-            }
-            tracked.pinned_by_flash = true;
-            let entry_clone = tracked.entry.clone();
-            return Some(self.build_im_alert(&entry_clone));
+            return self.apply_flash_to_entry(&existing_id, title, title_unread, pid, now);
         }
 
         let app = classify_im_app_id(app_id_or_exe, title)
@@ -477,6 +583,18 @@ impl ImMonitor {
             .or_else(|| classify_hwnd_im_app(hwnd).map(|(kind, _)| kind))?;
         if !self.config.is_app_enabled(app) {
             return None;
+        }
+
+        // Route flashes from any secondary HWND of an already-tracked `(app, pid)` into that
+        // existing account entry instead of creating a phantom `微信 #2` account.
+        if pid != 0
+            && let Some(existing_id) = self
+                .entries
+                .values()
+                .find(|t| t.entry.app == app && t.pid == pid && t.entry.target_hwnd != 0)
+                .map(|t| t.entry.id.clone())
+        {
+            return self.apply_flash_to_entry(&existing_id, title, title_unread, pid, now);
         }
 
         if hwnd != 0 {
@@ -502,30 +620,20 @@ impl ImMonitor {
                     preview_text: None,
                     target_hwnd: hwnd,
                 },
+                pid,
                 last_title: title.to_owned(),
                 last_window_unread: title_unread,
                 is_foreground: false,
                 pinned_by_flash: true,
+                last_flash_pulse_at: Some(now),
             };
             let entry_clone = tracked.entry.clone();
             self.entries.insert(id, tracked);
             return Some(self.build_im_alert(&entry_clone));
         }
 
-        if let Some(target_id) = self.select_target_entry_id(app, title)
-            && let Some(tracked) = self.entries.get_mut(&target_id)
-        {
-            if tracked.is_foreground {
-                return None;
-            }
-            tracked.entry.unread_count = tracked
-                .entry
-                .unread_count
-                .saturating_add(1)
-                .max(title_unread)
-                .max(1);
-            let entry_clone = tracked.entry.clone();
-            return Some(self.build_im_alert(&entry_clone));
+        if let Some(target_id) = self.select_target_entry_id(app, title) {
+            return self.apply_flash_to_entry(&target_id, title, title_unread, pid, now);
         }
 
         let fallback_id = format!("{}:notif", app_key(app));
@@ -534,24 +642,67 @@ impl ImMonitor {
             .entry(fallback_id.clone())
             .or_insert_with(|| TrackedImWindow {
                 entry: ImUnreadEntry {
-                    id: fallback_id,
+                    id: fallback_id.clone(),
                     app,
                     account_label: app.display_name().to_owned(),
                     unread_count: 0,
                     preview_text: None,
                     target_hwnd: 0,
                 },
+                pid: 0,
                 last_title: title.to_owned(),
                 last_window_unread: title_unread,
                 is_foreground: false,
                 pinned_by_flash: false,
+                last_flash_pulse_at: None,
             });
+        if is_within_flash_burst(tracked.last_flash_pulse_at, now) {
+            tracked.last_flash_pulse_at = Some(now);
+            return None;
+        }
+        tracked.last_flash_pulse_at = Some(now);
         tracked.entry.unread_count = tracked
             .entry
             .unread_count
             .saturating_add(1)
             .max(title_unread)
             .max(1);
+        let entry_clone = tracked.entry.clone();
+        Some(self.build_im_alert(&entry_clone))
+    }
+
+    fn apply_flash_to_entry(
+        &mut self,
+        entry_id: &str,
+        title: &str,
+        title_unread: u32,
+        pid: u32,
+        now: Instant,
+    ) -> Option<IslandAlertBanner> {
+        let tracked = self.entries.get_mut(entry_id)?;
+        if tracked.is_foreground {
+            return None;
+        }
+        if pid != 0 && tracked.pid == 0 {
+            tracked.pid = pid;
+        }
+        if is_within_flash_burst(tracked.last_flash_pulse_at, now) {
+            // Sliding burst window: continuous `FLASHW_TIMERNOFG` blink ticks belong to the same
+            // flash session and must not increment unread_count or spam repeat banners.
+            tracked.last_flash_pulse_at = Some(now);
+            return None;
+        }
+        tracked.last_flash_pulse_at = Some(now);
+        tracked.entry.unread_count = tracked
+            .entry
+            .unread_count
+            .saturating_add(1)
+            .max(title_unread)
+            .max(1);
+        if !title.trim().is_empty() {
+            tracked.last_title = title.to_owned();
+        }
+        tracked.pinned_by_flash = true;
         let entry_clone = tracked.entry.clone();
         Some(self.build_im_alert(&entry_clone))
     }
@@ -614,6 +765,7 @@ impl ImMonitor {
         tracked.entry.unread_count = 0;
         tracked.entry.preview_text = None;
         tracked.pinned_by_flash = false;
+        tracked.last_flash_pulse_at = None;
         if tracked.entry.target_hwnd == 0 {
             self.entries.remove(id);
         }
@@ -633,6 +785,7 @@ impl ImMonitor {
             tracked.entry.unread_count = 0;
             tracked.entry.preview_text = None;
             tracked.pinned_by_flash = false;
+            tracked.last_flash_pulse_at = None;
             tracked.entry.target_hwnd != 0
         });
         changed
@@ -665,6 +818,11 @@ impl ImMonitor {
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
     }
+}
+
+#[inline]
+fn is_within_flash_burst(last_pulse: Option<Instant>, now: Instant) -> bool {
+    last_pulse.is_some_and(|prev| now.saturating_duration_since(prev) < FLASH_BURST_QUIET_GAP)
 }
 
 /// Formats a WPN notification into a single sanitized preview line, combining sender `title`

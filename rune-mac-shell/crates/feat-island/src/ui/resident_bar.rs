@@ -20,7 +20,8 @@ use super::host_handlers::{island_main_drag, island_press};
 use super::im_wing::total_im_unread;
 use super::motion_effects::{apply_island_pill_press, apply_island_press};
 use super::pages::press_media_play_pause;
-use super::pet_face::{is_pet_slot_enabled, render_pet_face_slot};
+use super::pet_face::is_pet_slot_enabled;
+use super::pet_render::render_pet_face_slot;
 pub use super::resident_rail::render_vertical_resident_slots;
 use super::state::{
     ISLAND_COMPACT_MAX_W_DIP, ISLAND_COMPACT_MIN_W_DIP, ISLAND_COMPACT_W_DIP,
@@ -90,7 +91,7 @@ const fn resident_priority(kind: IslandResidentKind) -> u8 {
 
 fn estimate_horizontal_slot_width(s: &NanoIslandState, kind: IslandResidentKind) -> Option<f32> {
     match kind {
-        IslandResidentKind::Pet => is_pet_slot_enabled(s).then_some(30.0),
+        IslandResidentKind::Pet => is_pet_slot_enabled(s).then_some(32.0),
         IslandResidentKind::Privacy => {
             let p = &s.hub.devices.privacy;
             let n = usize::from(p.camera_active) + usize::from(p.mic_active) + usize::from(p.screen_share_active);

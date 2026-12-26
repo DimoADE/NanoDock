@@ -52,6 +52,15 @@ impl IslandModuleHub {
         }
         if let Some(code) = self.mail.take_pending_copy_otp() {
             let _ = copy_text_to_clipboard(&code);
+            let mut st = self.lock_state();
+            if st
+                .active_alert
+                .as_ref()
+                .is_some_and(|a| a.kind == IslandAlertKind::OtpVerification)
+            {
+                st.active_alert = None;
+                st.active_alert_expires_at = None;
+            }
         }
         if let Some(url) = self.mail.take_pending_open_url()
             && url

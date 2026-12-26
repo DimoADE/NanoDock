@@ -826,7 +826,7 @@ fn build_clock_button(s: &MenuBarState, theme: &MenuBarClusterTheme) -> El {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_right_cluster(
     s: &MenuBarState,
-    capsules: Option<El>,
+    prefix_elements: Vec<El>,
     tray_len: usize,
     displayed_left_items: &[&TrayIconViewItem],
     pinned_items: &[&TrayIconViewItem],
@@ -845,10 +845,9 @@ pub(super) fn build_right_cluster(
         .center_y()
         .instant_changes();
 
-    if let Some(capsules) = capsules {
-        right = right.child(capsules);
+    for elem in prefix_elements {
+        right = right.child(elem);
     }
-    right=add_launchers(right,s,theme);
     if tray_len > 0 {
         let strip=system_tray_strip(
             s,
@@ -920,28 +919,53 @@ pub(super) fn build_right_cluster(
     right
 }
 
-fn add_launchers(mut bar:El,s:&MenuBarState,theme:&MenuBarClusterTheme)->El {
+/// Builds quick-launcher buttons (custom tray apps + monitor/spotlight/brightness) with exact
+/// `24.0 DIP` widths so they participate in right-to-left NanoIsland avoidance.
+pub(super) fn build_launcher_items(s: &MenuBarState, theme: &MenuBarClusterTheme) -> Vec<(f32, El)> {
     use crate::settings_window::Label;
     use macos_kit::icons::MacIcon;
-    let button=|id:&str,title:&str,child:El|{
-        let id=id.to_owned();
-        row().key(format!("quick-{id}")).role("button").label(title.to_owned()).help(title.to_owned())
-            .size(24.,24.).radius(6.).center().hover(theme.hover_bg).press(theme.press_bg)
-            .on_press(move |s:&mut MenuBarState| {
-                if let Some(callback)=&s.on_tray_launcher {callback(&id);}
-            }).child(child)
+    let button = |id: &str, title: &str, child: El| {
+        let id = id.to_owned();
+        row()
+            .key(format!("quick-{id}"))
+            .role("button")
+            .label(title.to_owned())
+            .help(title.to_owned())
+            .size(24.0, 24.0)
+            .radius(6.0)
+            .center()
+            .hover(theme.hover_bg)
+            .press(theme.press_bg)
+            .on_press(move |s: &mut MenuBarState| {
+                if let Some(callback) = &s.on_tray_launcher {
+                    callback(&id);
+                }
+            })
+            .child(child)
     };
-    for (path,pixels) in &s.tray_launchers {
-        let title=std::path::Path::new(path).file_stem().and_then(|n|n.to_str()).unwrap_or(path);
-        let image=el().size(16.,16.).pixels_fit(pixels,rune::SurfaceFit::Fit);
-        bar=bar.child(button(path,title,if s.color_icons {image}else{image.grayscale(1.)}));
+    let mut items = Vec::new();
+    for (path, pixels) in &s.tray_launchers {
+        let title = std::path::Path::new(path)
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or(path);
+        let image = el().size(16.0, 16.0).pixels_fit(pixels, rune::SurfaceFit::Fit);
+        items.push((
+            24.0,
+            button(path, title, if s.color_icons { image } else { image.grayscale(1.0) }),
+        ));
     }
-    for (shown,id,label,glyph) in [
-        (s.monitor_icon,"monitor",Label::MonitorIcon,&MONITOR_ICON),
-        (s.spotlight_icon,"search",Label::Spotlight,&MacIcon::SEARCH),
-        (s.brightness_icon,"brightness",Label::Brightness,&MacIcon::SUN),
-    ]{
-        if shown {bar=bar.child(button(id,label.text(s.locale),icon(glyph,15.).color(theme.primary)));}
+    for (shown, id, label, glyph) in [
+        (s.monitor_icon, "monitor", Label::MonitorIcon, &MONITOR_ICON),
+        (s.spotlight_icon, "search", Label::Spotlight, &MacIcon::SEARCH),
+        (s.brightness_icon, "brightness", Label::Brightness, &MacIcon::SUN),
+    ] {
+        if shown {
+            items.push((
+                24.0,
+                button(id, label.text(s.locale), icon(glyph, 15.0).color(theme.primary)),
+            ));
+        }
     }
-    bar
+    items
 }

@@ -1,7 +1,7 @@
 //! Spotlight search icon lazy LRU caching and STA/MTA miss decoding.
 
 use rune::Pixels;
-use shell_ui::{SPOTLIGHT_MAX_VISIBLE_RESULTS, SpotlightResultItem, load_straight_rgba};
+use shell_ui::{SPOTLIGHT_MAX_VISIBLE_RESULTS, SpotlightResultItem};
 use shell_win32::{
     IconRgba, SPOTLIGHT_ICON_SIZE, SpotlightEntry, extract_icon_for_shortcut,
     extract_icon_from_hwnd,
@@ -96,7 +96,7 @@ impl UiIconStore {
 
             let pixels = Pixels::new();
             let has = if let Some(ic) = icon {
-                load_straight_rgba(&pixels, ic.width, ic.height, ic.to_straight_rgba())
+                self.load_shared_straight_rgba(&pixels, ic.width, ic.height, ic.to_straight_rgba())
             } else {
                 false
             };
@@ -162,7 +162,7 @@ impl UiIconStore {
                     pixels: premul,
                 }
                 .to_straight_rgba();
-                load_straight_rgba(&pixels, w, h, straight)
+                self.load_shared_straight_rgba(&pixels, w, h, straight)
             } else {
                 false
             };
@@ -184,5 +184,23 @@ impl UiIconStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.prune_dead_icon_payloads();
+    }
+
+    #[cfg(test)]
+    pub(in crate::state) fn insert_test_spotlight_icon(&self, key: &str) {
+        self.spotlight_lru
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string(), Pixels::new(), true);
+    }
+
+    #[cfg(test)]
+    pub(in crate::state) fn spotlight_icon_count(&self) -> usize {
+        self.spotlight_lru
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
     }
 }

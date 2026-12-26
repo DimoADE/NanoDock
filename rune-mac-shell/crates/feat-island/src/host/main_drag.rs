@@ -56,6 +56,7 @@ impl NanoIslandController {
     }
 
     fn handle_main_drag_down(&mut self, cursor_px: (i32, i32), host: &dyn IslandHostBridge) {
+        let _ = self.unshrink_compact_canvas(host);
         let win = self
             .last_window_rect_px
             .unwrap_or_else(|| self.compute_main_rect_px(host, IslandPhase::Compact).0);

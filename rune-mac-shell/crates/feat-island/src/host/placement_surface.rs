@@ -91,6 +91,7 @@ impl NanoIslandController {
             }
         }
         self.window_handle = None;
+        self.clear_compact_idle_state();
         self.last_im_wing_rect_dip = None;
         self.last_alert_rect_dip = None;
         self.cached_compact_rect_dip = None;
@@ -121,6 +122,7 @@ impl NanoIslandController {
         if let Some(desc) = self.resolve_target_monitor(host)
             && desc.hmonitor != self.active_monitor_hmon
         {
+            self.clear_compact_idle_state();
             self.reposition_main_window(host, true);
         }
     }
@@ -177,6 +179,7 @@ impl NanoIslandController {
         }
         self.reconcile_detached_pool(host, self_weak);
         if self.should_be_visible() {
+            self.clear_compact_idle_state();
             self.reposition_main_window(host.as_ref(), true);
         }
     }
@@ -203,6 +206,7 @@ impl NanoIslandController {
             capture.stop();
         }
         self.pending_show = false;
+        self.clear_compact_idle_state();
         self.last_im_wing_rect_dip = None;
         self.last_alert_rect_dip = None;
         self.set_polled_cursor_inside(None);
@@ -270,6 +274,8 @@ mod handoff_tests {
             alert_rect_dip: None,
             im_wing_rect_dip: None,
             animating_bounds: false,
+            can_shrink_compact: true,
+            compact_size_dip: (260.0, 44.0),
         };
         ctrl.sync_frame_backdrop(&snap, &host);
 

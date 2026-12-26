@@ -20,6 +20,8 @@ pub use preview_renderer::{
     render_stage_manager_preview_rgba_with_runtime,
 };
 pub use runtime::{
-    StagePreviewQualityBudget, StagePreviewRuntime, global_preview_runtime,
-    notify_preview_device_lost, optical_level_from_tier, optical_tier_from_level,
+    STAGE_PREVIEW_IDLE_RELEASE_SECS, StagePreviewQualityBudget, StagePreviewRuntime,
+    global_preview_runtime, notify_preview_device_lost, optical_level_from_tier,
+    optical_tier_from_level, release_idle_preview_device, release_preview_device_now,
+    should_release_idle_device,
 };

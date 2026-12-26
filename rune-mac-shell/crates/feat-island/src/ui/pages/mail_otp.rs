@@ -15,7 +15,8 @@ use nano_i18n::UiLocale;
 use nano_i18n::island::loc4;
 use crate::ui::state::NanoIslandState;
 
-use super::{press_hub_action, wheel_scroll_list};
+use super::{press_hub_action, render_quick_config_cta, wheel_scroll_list};
+use crate::ui::model::ISLAND_PAGE_MAIL;
 
 const MAX_MAIL_ROWS: usize = 16;
 const MAX_DETAIL_PARAGRAPHS: usize = 16;
@@ -249,6 +250,90 @@ fn render_detail_view(detail: &MailDetail, locale: UiLocale, palette: &IslandPal
         }
         view = view.child(links_row);
     }
+    if let Some(code) = detail.otp_code.as_deref().filter(|c| !c.trim().is_empty()) {
+        let green = palette.accent_im;
+        let otp_footer = if code == "••••••" {
+            let reveal_lbl = loc4(locale, "查看 15 秒", "檢視 15 秒", "查看 15 秒", "Reveal 15s");
+            row()
+                .key("island-mail-detail-otp-hidden")
+                .w_full()
+                .px(6.0)
+                .py(3.0)
+                .gap(6.0)
+                .radius(7.0)
+                .fill(palette.card_subtle_bg)
+                .center_y()
+                .child(icon(&MacIcon::EYE, 11.0).color(palette.text_muted))
+                .child(
+                    text(loc4(
+                        locale,
+                        "验证码已隐藏（不代表失效）",
+                        "驗證碼已隱藏（不代表失效）",
+                        "驗證碼已隱藏（不代表失效）",
+                        "Code hidden (may still be valid)",
+                    ))
+                    .font(TextStyle::new(10.0, 500.0))
+                    .color(palette.text_muted)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+                )
+                .child(
+                    row()
+                        .key("island-mail-detail-otp-reveal")
+                        .role("button")
+                        .label(reveal_lbl)
+                        .px(7.0)
+                        .py(2.0)
+                        .radius(6.0)
+                        .fill(green.alpha(0.16))
+                        .hover(green.alpha(0.26))
+                        .center_y()
+                        .hit()
+                        .on_press(press_mail(MailAction::RevealOtp(detail.mail_id.clone())))
+                        .child(
+                            text(reveal_lbl)
+                                .font(TextStyle::new(10.0, 620.0))
+                                .color(green),
+                        ),
+                )
+        } else {
+            let copy_lbl = loc4(locale, "点击复制", "點擊複製", "點擊複製", "Copy");
+            row()
+                .key("island-mail-detail-otp-visible")
+                .role("button")
+                .label(format!("{copy_lbl} {code}"))
+                .w_full()
+                .px(7.0)
+                .py(3.5)
+                .gap(6.0)
+                .radius(7.0)
+                .fill(green.alpha(0.13))
+                .hover(green.alpha(0.22))
+                .border(0.75, green.alpha(0.32))
+                .center_y()
+                .hit()
+                .on_press(press_mail(MailAction::CopyOtp(code.to_owned())))
+                .child(icon(&MacIcon::KEY_OTP, 11.5).color(green))
+                .child(
+                    text(format!(
+                        "{} {code}",
+                        loc4(locale, "验证码", "驗證碼", "驗證碼", "Code")
+                    ))
+                    .font(TextStyle::new(11.0, 700.0).mono().tabular_nums())
+                    .color(green),
+                )
+                .child(spacer())
+                .child(icon(&MacIcon::COPY_DOC, 10.5).color(green.alpha(0.88)))
+                .child(
+                    text(copy_lbl)
+                        .font(TextStyle::new(10.0, 600.0))
+                        .color(green),
+                )
+        };
+        view = view.child(otp_footer);
+    }
     view
 }
 
@@ -351,14 +436,14 @@ fn render_mail_list_view(
                 }
             }
         };
-        return col()
+        let mut empty = col()
             .key("island-mail-empty")
             .grow(1.0)
             .shrink()
             .min_w(0.0)
             .min_h(0.0)
-            .py(12.0)
-            .gap(5.0)
+            .py(10.0)
+            .gap(6.0)
             .center()
             .child(icon(&MacIcon::MAIL_ENVELOPE, 18.0).color(palette.text_muted))
             .child(
@@ -367,6 +452,16 @@ fn render_mail_list_view(
                     .color(palette.text_muted)
                     .truncate(),
             );
+        if snap.connected_accounts == 0 {
+            empty = empty.child(render_quick_config_cta(
+                "island-mail-setup-btn",
+                loc4(locale, "去配置邮箱", "前往設定信箱", "去設定電郵", "Configure Mail"),
+                ISLAND_PAGE_MAIL,
+                palette.accent_mail,
+                palette,
+            ));
+        }
+        return empty;
     }
 
     let mut list = col().key("island-mail-list").w_full().gap(2.0);
@@ -392,10 +487,17 @@ fn render_mail_list_view(
 pub fn render_mail_otp_page(s: &NanoIslandState, palette: &IslandPalette) -> El {
     let snap = &s.hub.mail;
     let locale = s.locale;
+    // Aligned with Daozai's `visible_mail_code`: only show the split OTP card while the code is
+    // actively visible (not masked, remaining > 0, and not browsing Trash). Once auto-hide expires
+    // the mail view cleanly restores the full-width list instead of sticking on `•••••• 0s`.
     let body = if let Some(detail) = snap.selected_detail.as_ref() {
         render_detail_view(detail, locale, palette)
     } else if snap.otp_enabled
-        && let Some(otp) = snap.active_otp.as_ref()
+        && snap.filter != MailFilterMode::Trash
+        && let Some(otp) = snap
+            .active_otp
+            .as_ref()
+            .filter(|c| !c.masked && c.auto_hide_remaining_secs > 0)
     {
         row()
             .key("island-mail-otp-split")

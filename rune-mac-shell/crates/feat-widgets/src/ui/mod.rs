@@ -31,7 +31,8 @@ pub use grid::{
 };
 pub use state::{
     DesktopWidgetCardView, DesktopWidgetsCallbacks, DesktopWidgetsState, ExternalWidgetDragPreview,
-    StackRelayTransition, WidgetCardDragEndCallback, WidgetCardDragMoveCallback,
-    WidgetContextMenuCallback, WidgetDragSession, WidgetMoveCommitCallback,
+    MAX_WIDGET_PHOTO_CACHE_ENTRIES, StackRelayTransition, WidgetCardDragEndCallback,
+    WidgetCardDragMoveCallback, WidgetCardDragStartCallback, WidgetContextMenuCallback,
+    WidgetDragSession, WidgetMoveCommitCallback,
 };
 pub use view::{desktop_widgets_poll, desktop_widgets_view};

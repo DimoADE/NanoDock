@@ -90,7 +90,8 @@ fn ui_icon_store_prunes_dead_dock_and_tray_pixels_on_one_for_one_replacement() {
 
 #[test]
 fn launcher_icon_lru_retains_large_catalog_and_evicts_least_recently_used() {
-    const { assert!(APPS_LAUNCHER_ICON_CACHE_CAPACITY >= 256) };
+    const { assert!(APPS_LAUNCHER_ICON_CACHE_CAPACITY == 192) };
+    const { assert!(APPS_LAUNCHER_IDLE_RETAIN_ICONS == 16) };
     let mut lru = LauncherIconLru::new(3);
     lru.insert("a".into(), 2, 2, vec![1; 16], None);
     lru.insert("b".into(), 2, 2, vec![2; 16], None);
@@ -393,6 +394,297 @@ fn ui_icon_store_async_retries_failed_slot_after_entry_enrichment() {
     assert!(items1[0].gpu_icon.generation() > ph_gen);
     assert!(store.dock_fallback_rgba("test.cold.retry").is_some());
     assert!(store.dock_slot_is_resolved("test.cold.retry"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn idle_trim_evicts_launcher_icons_to_16_invokes_release_cb_and_respects_spotlight_open_state() {
+    use std::sync::atomic::AtomicUsize;
+
+    let (runtime, _, _, _, temp_files) = make_test_headless_runtime("idle_trim_spotlight");
+    let release_calls = Arc::new(AtomicUsize::new(0));
+    let release_calls_cb = Arc::clone(&release_calls);
+    runtime.set_apps_launcher_idle_release(Arc::new(move || {
+        release_calls_cb.fetch_add(1, Ordering::AcqRel);
+    }));
+
+    // Seed 24 launcher icons and 3 Spotlight icons.
+    {
+        let mut cache = runtime.icon_store.launcher_icons.lock().unwrap();
+        for i in 0..24 {
+            cache.insert(format!("app-{i}"), 2, 2, vec![i as u8; 16], None);
+        }
+    }
+    for i in 0..3 {
+        runtime
+            .icon_store
+            .insert_test_spotlight_icon(&format!("sp-{i}"));
+    }
+    assert_eq!(runtime.icon_store.spotlight_icon_count(), 3);
+
+    // While Spotlight is open (`spotlight_hwnd != 0`), idle eviction must NOT clear Spotlight icons.
+    runtime.set_spotlight_hwnd(0x1234);
+    assert!(!runtime.evict_idle_spotlight_icons_if_closed());
+    assert_eq!(runtime.icon_store.spotlight_icon_count(), 3);
+
+    runtime.force_apps_launcher_idle_trim_due_now();
+    assert_eq!(runtime.poll_due_apps_launcher_icon_trim(), Some(8));
+    assert_eq!(
+        runtime.icon_store.launcher_icons.lock().unwrap().len(),
+        APPS_LAUNCHER_IDLE_RETAIN_ICONS
+    );
+    assert_eq!(release_calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        runtime.icon_store.spotlight_icon_count(),
+        3,
+        "Spotlight icons must stay cached while Spotlight is open"
+    );
+
+    // Once Spotlight closes (`spotlight_hwnd == 0`), idle trim evicts unused Spotlight icons.
+    runtime.set_spotlight_hwnd(0);
+    runtime.force_apps_launcher_idle_trim_due_now();
+    assert_eq!(runtime.poll_due_apps_launcher_icon_trim(), Some(0));
+    assert_eq!(release_calls.load(Ordering::Acquire), 2);
+    assert_eq!(
+        runtime.icon_store.spotlight_icon_count(),
+        0,
+        "closed Spotlight icons must evict on idle trim"
+    );
+
+    for path in temp_files {
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[test]
+fn shared_icon_payload_table_deduplicates_separates_same_size_and_prunes_dead() {
+    use crate::state::icons::SharedIconPayloadTable;
+
+    let mut table = SharedIconPayloadTable::new();
+    let rgba_a = vec![0x42u8; 32 * 32 * 4];
+    let mut rgba_b = rgba_a.clone();
+    rgba_b[128] ^= 0x01; // Single-bit difference at identical dimensions.
+
+    // Identical RGBA payloads share the exact same Arc<[u8]> allocation.
+    let dock_arc = table.intern_rgba(32, 32, rgba_a.clone());
+    let launcher_arc = table.intern_rgba(32, 32, rgba_a.clone());
+    let spotlight_arc = table.intern_rgba(32, 32, rgba_a.clone());
+    assert!(Arc::ptr_eq(&dock_arc, &launcher_arc));
+    assert!(Arc::ptr_eq(&dock_arc, &spotlight_arc));
+    assert_eq!(table.len(), 1);
+
+    // Different pixels with the same dimensions must NEVER alias.
+    let other_arc = table.intern_rgba(32, 32, rgba_b.clone());
+    assert!(!Arc::ptr_eq(&dock_arc, &other_arc));
+    assert_ne!(dock_arc.as_ref(), other_arc.as_ref());
+    assert_eq!(table.len(), 2);
+
+    // Identical mipmap chains also share one Arc<MipmapIconPayload> and reject distinct pixels.
+    let mip_dock = table.intern_mipmaps(32, 32, rgba_a.clone()).expect("mip a");
+    let mip_launcher = table
+        .intern_mipmaps(32, 32, rgba_a)
+        .expect("mip a dedup hit");
+    let mip_other = table.intern_mipmaps(32, 32, rgba_b).expect("mip b");
+    assert!(Arc::ptr_eq(&mip_dock, &mip_launcher));
+    assert!(!Arc::ptr_eq(&mip_dock, &mip_other));
+    assert_eq!(table.len(), 4);
+
+    // Dropping all strong refs + prune_dead() reclaims every weak slot cleanly.
+    drop((dock_arc, launcher_arc, spotlight_arc, other_arc));
+    drop((mip_dock, mip_launcher, mip_other));
+    table.prune_dead();
+    assert_eq!(table.len(), 0);
+}
+
+#[test]
+fn ui_icon_store_shares_allocations_across_dock_launcher_and_spotlight() {
+    use shell_win32::{AsyncDockIconLoader, DiskIconCache, IconCacheKey, StraightIconRgba};
+
+    let dir = std::env::temp_dir().join(format!(
+        "rune_icon_dedup_cross_surface_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let fake_exe = dir.join("shared_demo.exe");
+    fs::write(&fake_exe, b"MZ").unwrap();
+
+    let mut pixels_128 = vec![0u8; 128 * 128 * 4];
+    for (idx, chunk) in pixels_128.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *chunk = [(idx % 251) as u8, ((idx * 7) % 251) as u8, 180, 255];
+    }
+    let straight_128 = StraightIconRgba {
+        width: 128,
+        height: 128,
+        pixels: pixels_128.clone(),
+    };
+
+    let entry = DockAppEntry {
+        app_id: "demo.shared.icon".into(),
+        title: "SharedDemo".into(),
+        exe_path: Some(fake_exe.clone()),
+        launch_path: None,
+        hwnds: vec![],
+        windows: vec![],
+        is_pinned: true,
+        is_running: false,
+        is_active: false,
+        is_flashing: false,
+        unread_count: 0,
+        first_seen_seq: 1,
+    };
+
+    let disk = DiskIconCache::new(dir.clone());
+    let dock_key = IconCacheKey::for_dock_entry(&entry, 128, false, None);
+    let launcher_key =
+        IconCacheKey::for_launcher_paths_with_style(&entry.app_id, Some(&fake_exe), None, 128, false, false);
+    disk.write_straight(dock_key, &straight_128).unwrap();
+    disk.write_straight(launcher_key, &straight_128).unwrap();
+
+    let loader = Arc::new(AsyncDockIconLoader::start_with_cache(disk));
+    let store = UiIconStore::with_async_loader(loader);
+    assert_eq!(store.set_dock_icon_resolution(1.0, 48.0, 72.0), 128);
+
+    // 1. Dock loads the 128x128 icon from warm disk cache.
+    let dock_items = store.build_dock_items_with_options(std::slice::from_ref(&entry), false, None);
+    assert_eq!(dock_items.len(), 1);
+    let dock_mips = dock_items[0]
+        .gpu_icon
+        .snapshot()
+        .expect("Dock slot must hold mipmap payload");
+
+    // 2. Launchpad warms the exact same 128x128 icon and must share Dock's Arc<MipmapIconPayload>.
+    assert!(store.try_warm_launcher_icon_from_disk(
+        &entry.app_id,
+        Some(&fake_exe),
+        None,
+        None,
+    ));
+    let launcher_mips = store
+        .get_cached_launcher_icon_mips(&entry.app_id)
+        .expect("Launcher slot must hold mipmap payload");
+    assert!(
+        Arc::ptr_eq(&dock_mips, &launcher_mips),
+        "Dock and Launchpad must share one single Arc<MipmapIconPayload> allocation"
+    );
+
+    // 3. Spotlight straight-RGBA Pixels intern through the same SharedIconPayloadTable.
+    let rgba_64 = vec![0x7Au8; 64 * 64 * 4];
+    let sp_pixels_a = Pixels::new();
+    let sp_pixels_b = Pixels::new();
+    assert!(store.load_shared_straight_rgba(&sp_pixels_a, 64, 64, rgba_64.clone()));
+    assert!(store.load_shared_straight_rgba(&sp_pixels_b, 64, 64, rgba_64.clone()));
+    let shared_probe = store.intern_rgba_payload(64, 64, rgba_64);
+    assert_eq!(
+        Arc::strong_count(&shared_probe),
+        3,
+        "both Spotlight Pixels handles and probe must share one Arc<[u8]> allocation"
+    );
+
+    // Dropping all surfaces and pruning empties the weak table completely.
+    drop((dock_items, dock_mips, launcher_mips, sp_pixels_a, sp_pixels_b, shared_probe));
+    store.invalidate_all_dock_icons();
+    store.invalidate_all_launcher_icons();
+    store.clear_spotlight_icons();
+    assert_eq!(store.payload_dedup.lock().unwrap().len(), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dock_icon_resolution_tiers_and_style_hash_invalidate_128_to_256_upgrade() {
+    use crate::state::icons::dock_icon_style_hash;
+    use shell_win32::{
+        AsyncDockIconLoader, DiskIconCache, IconCacheKey, StraightIconRgba,
+        icons::dock_icon_target_px,
+    };
+
+    // Pure policy cases from T2.2 specification.
+    assert_eq!(dock_icon_target_px(1.0, 48.0, 72.0), 128);
+    assert_eq!(dock_icon_target_px(1.25, 48.0, 80.0), 128);
+    assert_eq!(dock_icon_target_px(1.5, 48.0, 80.0), 128);
+    assert_eq!(dock_icon_target_px(1.5, 64.0, 100.0), 256);
+    assert_eq!(dock_icon_target_px(2.0, 48.0, 64.0), 256);
+
+    // Style hash must differ between 128 and 256 tiers across native/tiled/custom variants.
+    assert_ne!(
+        dock_icon_style_hash(false, false, true, 128, None),
+        dock_icon_style_hash(false, false, true, 256, None)
+    );
+    assert_ne!(
+        dock_icon_style_hash(true, false, true, 128, None),
+        dock_icon_style_hash(true, false, true, 256, None)
+    );
+    assert_ne!(
+        dock_icon_style_hash(true, true, false, 128, Some(Path::new(r"C:\custom.png"))),
+        dock_icon_style_hash(true, true, false, 256, Some(Path::new(r"C:\custom.png")))
+    );
+
+    // End-to-end DPI upgrade (1.0x -> 2.0x) must replace a cached 128px Dock slot with 256px.
+    let dir = std::env::temp_dir().join(format!(
+        "rune_icon_dpi_tier_upgrade_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let fake_exe = dir.join("tier_demo.exe");
+    fs::write(&fake_exe, b"MZ").unwrap();
+
+    let entry = DockAppEntry {
+        app_id: "demo.tier.upgrade".into(),
+        title: "TierDemo".into(),
+        exe_path: Some(fake_exe),
+        launch_path: None,
+        hwnds: vec![],
+        windows: vec![],
+        is_pinned: true,
+        is_running: false,
+        is_active: false,
+        is_flashing: false,
+        unread_count: 0,
+        first_seen_seq: 1,
+    };
+
+    let disk = DiskIconCache::new(dir.clone());
+    let key_128 = IconCacheKey::for_dock_entry(&entry, 128, false, None);
+    let key_256 = IconCacheKey::for_dock_entry(&entry, 256, false, None);
+    assert_ne!(key_128, key_256);
+    disk.write_straight(
+        key_128,
+        &StraightIconRgba {
+            width: 128,
+            height: 128,
+            pixels: vec![0x33; 128 * 128 * 4],
+        },
+    )
+    .unwrap();
+    disk.write_straight(
+        key_256,
+        &StraightIconRgba {
+            width: 256,
+            height: 256,
+            pixels: vec![0xCC; 256 * 256 * 4],
+        },
+    )
+    .unwrap();
+
+    let loader = Arc::new(AsyncDockIconLoader::start_with_cache(disk));
+    let store = UiIconStore::with_async_loader(loader);
+
+    // 100% DPI -> 128px tier.
+    assert_eq!(store.set_dock_icon_resolution(1.0, 48.0, 72.0), 128);
+    assert_eq!(store.dock_icon_target_px(), 128);
+    let items_128 = store.build_dock_items_with_options(std::slice::from_ref(&entry), false, None);
+    let snap_128 = items_128[0].gpu_icon.snapshot().expect("128px mip payload");
+    assert_eq!((snap_128.width, snap_128.height), (128, 128));
+
+    // Switch monitor to 200% DPI -> 256px tier; slot must upgrade in-place and never serve stale 128px.
+    assert_eq!(store.set_dock_icon_resolution(2.0, 48.0, 64.0), 256);
+    assert_eq!(store.dock_icon_target_px(), 256);
+    let items_256 = store.build_dock_items_with_options(&[entry], false, None);
+    let snap_256 = items_256[0].gpu_icon.snapshot().expect("256px mip payload");
+    assert_eq!((snap_256.width, snap_256.height), (256, 256));
 
     let _ = fs::remove_dir_all(&dir);
 }

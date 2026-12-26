@@ -18,7 +18,8 @@ pub(super) use shell_win32::{
 
 pub(super) use super::icons::{APPS_LAUNCHER_ICON_CACHE_CAPACITY, LauncherIconLru, SpotlightIconLru};
 pub(super) use super::overlays::{
-    NotificationActivatePlan, match_dock_entry_for_notification, plan_notification_activation,
+    APPS_LAUNCHER_IDLE_RETAIN_ICONS, NotificationActivatePlan, match_dock_entry_for_notification,
+    plan_notification_activation,
 };
 pub(super) use super::*;
 

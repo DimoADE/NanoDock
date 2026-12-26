@@ -1289,8 +1289,17 @@ fn nano_island_v2_efficiency_plugins_actions_and_content() {
         assert!(r_hourly.trap.is_none(), "weather_air hourly trapped: {:?}", r_hourly.trap);
         let dump_h = format!("{:?}", r_hourly.tree.expect("weather hourly tree").root);
         assert!(
-            dump_h.contains("当地时间") && dump_h.contains("降水概率") && dump_h.contains("雨量 mm") && dump_h.contains("未来6天"),
-            "expected NodeLane hourly matrix in weather_air IslandExpanded: {dump_h}"
+            dump_h.contains("nw_root")
+                && dump_h.contains("nw_range_bar")
+                && dump_h.contains("最低")
+                && dump_h.contains("最高")
+                && dump_h.contains("体感")
+                && dump_h.contains("当地时间")
+                && dump_h.contains("降水概率")
+                && dump_h.contains("雨量 mm")
+                && dump_h.contains("未来6天")
+                && dump_h.contains("点按预报看详情"),
+            "expected NodeLane 1:1 header + 5x7 hourly matrix in weather_air IslandExpanded: {dump_h}"
         );
 
         let r_daily = eval_widget_sandboxed(SandboxEvalRequest {
@@ -1310,8 +1319,12 @@ fn nano_island_v2_efficiency_plugins_actions_and_content() {
         assert!(r_daily.trap.is_none(), "weather_air toggle_daily trapped: {:?}", r_daily.trap);
         let dump_d = format!("{:?}", r_daily.tree.expect("weather daily tree").root);
         assert!(
-            dump_d.contains("当地日期") && dump_d.contains("最低气温") && dump_d.contains("最高气温") && dump_d.contains("逐时预报"),
-            "expected NodeLane 6-day matrix after toggle_daily: {dump_d}"
+            dump_d.contains("nw_dmat")
+                && dump_d.contains("当地日期")
+                && dump_d.contains("最高气温")
+                && dump_d.contains("最低气温")
+                && dump_d.contains("逐时预报"),
+            "expected NodeLane 1:1 6-day matrix after toggle_daily: {dump_d}"
         );
 
         let r_det = eval_widget_sandboxed(SandboxEvalRequest {
@@ -1331,8 +1344,16 @@ fn nano_island_v2_efficiency_plugins_actions_and_content() {
         assert!(r_det.trap.is_none(), "weather_air toggle_details trapped: {:?}", r_det.trap);
         let dump_det = format!("{:?}", r_det.tree.expect("weather details tree").root);
         assert!(
-            dump_det.contains("风向") && dump_det.contains("阵风") && dump_det.contains("紫外线") && dump_det.contains("能见度") && dump_det.contains("日出") && dump_det.contains("日落"),
-            "expected NodeLane 8-metric details grid after toggle_details: {dump_det}"
+            dump_det.contains("nw_solar_bar")
+                && dump_det.contains("白昼时长")
+                && dump_det.contains("紫外线指数")
+                && dump_det.contains("相对湿度")
+                && dump_det.contains("能见度")
+                && dump_det.contains("阵风")
+                && dump_det.contains("日出")
+                && dump_det.contains("日落")
+                && dump_det.contains("点按返回预报"),
+            "expected NodeLane 1:1 daylight arc + 4-metric details view after toggle_details: {dump_det}"
         );
 
         let r_ref = eval_widget_sandboxed(SandboxEvalRequest {

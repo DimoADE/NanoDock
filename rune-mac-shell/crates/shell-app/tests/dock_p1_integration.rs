@@ -703,11 +703,30 @@ fn wallpaper_bottom_strip_luma_hysteresis_and_hshell_flash_debounce_peek() {
     assert!(!fx.runtime.handle_window_flash_event_at(&bg_flash, 20_000));
     fx.runtime.fullscreen_active.store(false, Ordering::Release);
 
-    // Duplicate flash inside 5s debounce window -> rejected
-    assert!(!fx.runtime.handle_window_flash_event_at(&bg_flash, 10_000 + FLASH_ATTENTION_DEBOUNCE_MS - 1));
+    // Continuous `FLASHW_TIMERNOFG` blink pulses every 1s (spanning past 5s) must stay coalesced
+    // so the Dock icon bounces ONCE per flash session rather than jumping forever.
+    for step in 1..=7u64 {
+        assert!(
+            !fx.runtime
+                .handle_window_flash_event_at(&bg_flash, 10_000 + step * 1_000),
+            "continuous flash pulse at +{}s must not re-bounce",
+            step
+        );
+    }
 
-    // Flash after >= 5s debounce -> accepted again
-    assert!(fx.runtime.handle_window_flash_event_at(&bg_flash, 10_000 + FLASH_ATTENTION_DEBOUNCE_MS));
+    // After a genuine quiet gap (>= FLASH_ATTENTION_DEBOUNCE_MS with no intermediate pulses),
+    // a new flash is accepted again.
+    assert!(
+        fx.runtime
+            .handle_window_flash_event_at(&bg_flash, 17_000 + FLASH_ATTENTION_DEBOUNCE_MS)
+    );
+
+    // Focusing the app clears the throttle so a subsequent background flash bounces immediately.
+    fx.runtime.clear_flash_debounce_for_app("pinned.bg");
+    assert!(
+        fx.runtime
+            .handle_window_flash_event_at(&bg_flash, 17_000 + FLASH_ATTENTION_DEBOUNCE_MS + 500)
+    );
 
     // Foreground app flash -> suppressed
     assert!(!fx.runtime.handle_window_flash_event_at(&fg_flash, 25_000));

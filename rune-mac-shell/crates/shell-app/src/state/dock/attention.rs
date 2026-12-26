@@ -10,11 +10,45 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Threading::{
     PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextW, GetWindowThreadProcessId};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible,
+};
 use windows::core::PWSTR;
 
-use crate::state::runtime::ShellRuntime;
+use crate::state::runtime::{FlashBounceRecord, ShellRuntime};
 use crate::watchdog::monotonic_now_ms;
+
+fn is_live_window_eligible_for_flash(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return true;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return true;
+    }
+    let vis = unsafe { IsWindowVisible(hwnd).as_bool() };
+    let ico = unsafe { IsIconic(hwnd).as_bool() };
+    if !vis && !ico {
+        return false;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    if !fg.0.is_null() {
+        if fg == hwnd {
+            return false;
+        }
+        let mut target_pid = 0u32;
+        let mut fg_pid = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
+            let _ = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        }
+        if target_pid != 0 && target_pid == fg_pid {
+            return false;
+        }
+    }
+    true
+}
 
 fn query_hwnd_fallback_exe_and_title(hwnd_raw: isize) -> (Option<String>, Option<String>) {
     if hwnd_raw == 0 {
@@ -70,6 +104,9 @@ fn query_hwnd_fallback_exe_and_title(hwnd_raw: isize) -> (Option<String>, Option
 
 /// Per-application debounce interval (`5.0 s`) for incoming `HSHELL_FLASH` attention bounces.
 pub const FLASH_ATTENTION_DEBOUNCE_MS: u64 = 5_000;
+/// Sliding quiet-gap window (`3.0 s`) for coalescing continuous `FLASHW_TIMERNOFG` blink pulses
+/// into a single Dock bounce instead of re-bouncing every 5 seconds indefinitely.
+pub const FLASH_BURST_QUIET_GAP_MS: u64 = 3_000;
 /// Temporary auto-hide peek duration (`5500 ms`) when a background app flashes on an auto-hidden Dock.
 #[allow(dead_code)]
 pub const FLASH_ATTENTION_PEEK_MS: u64 = 5_500;
@@ -127,9 +164,13 @@ impl ShellRuntime {
 
     /// Forwards an incoming `HSHELL_FLASH` event directly into NanoIsland's IM unread monitor
     /// (independent of Dock reduce-motion/bounce debounce) so WeChat 4.x / QQ NT / Feishu /
-    /// DingTalk / WeCom background flashes always trigger IM unread alerts.
+    /// DingTalk / WeCom background flashes trigger IM unread alerts while ignoring hidden helper
+    /// windows and flashes belonging to the currently active/foreground application.
     pub fn forward_window_flash_to_island(&self, ev: &WindowFlashEvent) {
-        let (mut app_id, mut title) = {
+        if !is_live_window_eligible_for_flash(ev.hwnd) {
+            return;
+        }
+        let (is_active, mut app_id, mut title) = {
             let entries = self
                 .dock_entries
                 .read()
@@ -152,6 +193,9 @@ impl ShellRuntime {
                         })
                         .flatten()
                 });
+            let active = matched.is_some_and(|e| e.is_active)
+                || (ev.hwnd != 0
+                    && self.active_foreground_hwnd.load(Ordering::Acquire) == ev.hwnd);
             let id_str = matched
                 .map(|e| e.app_id.clone())
                 .or_else(|| ev.app_id.clone())
@@ -165,8 +209,11 @@ impl ShellRuntime {
                         .or_else(|| Some(e.title.clone()))
                 })
                 .unwrap_or_default();
-            (id_str, title_str)
+            (active, id_str, title_str)
         };
+        if is_active {
+            return;
+        }
         if ev.hwnd != 0 && (app_id.trim().is_empty() || title.trim().is_empty()) {
             let (fb_exe, fb_title) = query_hwnd_fallback_exe_and_title(ev.hwnd);
             if app_id.trim().is_empty()
@@ -183,9 +230,25 @@ impl ShellRuntime {
         self.ingest_island_im_window_flash(ev.hwnd, &app_id, &title);
     }
 
+    /// Clears any active flash burst throttle for `app_id` once the user focuses that application.
+    pub fn clear_flash_debounce_for_app(&self, app_id: &str) {
+        let key = app_id.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        self.dock_attention
+            .flash_debounce_ms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+
     /// Deterministic timestamped variant of [`Self::handle_window_flash_event`] for unit tests.
     pub fn handle_window_flash_event_at(&self, ev: &WindowFlashEvent, now_ms: u64) -> bool {
-        if self.effective_reduce_motion() || self.fullscreen_active.load(Ordering::Acquire) {
+        if self.effective_reduce_motion()
+            || self.fullscreen_active.load(Ordering::Acquire)
+            || !is_live_window_eligible_for_flash(ev.hwnd)
+        {
             return false;
         }
         let target_entry = {
@@ -228,12 +291,27 @@ impl ShellRuntime {
                 .flash_debounce_ms
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(&last_ms) = debounce.get(&key)
-                && now_ms.saturating_sub(last_ms) < FLASH_ATTENTION_DEBOUNCE_MS
-            {
-                return false;
+            if let Some(rec) = debounce.get_mut(&key) {
+                let since_pulse = now_ms.saturating_sub(rec.last_pulse_ms);
+                let since_bounce = now_ms.saturating_sub(rec.last_bounce_ms);
+                // Always slide `last_pulse_ms` so a continuous `FLASHW_TIMERNOFG` blink sequence
+                // never re-triggers Dock bounces every 5 seconds forever.
+                rec.last_pulse_ms = now_ms;
+                if since_pulse < FLASH_BURST_QUIET_GAP_MS
+                    || since_bounce < FLASH_ATTENTION_DEBOUNCE_MS
+                {
+                    return false;
+                }
+                rec.last_bounce_ms = now_ms;
+            } else {
+                debounce.insert(
+                    key,
+                    FlashBounceRecord {
+                        last_bounce_ms: now_ms,
+                        last_pulse_ms: now_ms,
+                    },
+                );
             }
-            debounce.insert(key, now_ms);
         }
 
         let app_id_ui = entry.app_id.clone();

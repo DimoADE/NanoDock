@@ -4,8 +4,13 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rune::{Drag, DragHandler, EditLens, Phase, TextEdit, Tx, TxHandler, WheelEvent, WheelHandler};
+use macos_kit::icons::MacIcon;
+use rune::{
+    Color, Drag, DragHandler, EditLens, El, Phase, TextEdit, TextStyle, Tx, TxHandler, WheelEvent,
+    WheelHandler, icon, row, text,
+};
 use shell_island_core::{DailyAction, IslandAction, TodoRepeatRule};
+use shell_ui::colors::IslandPalette;
 
 use crate::ui::detached::DetachedIslandState;
 use crate::ui::gallery::pane::gallery_live_island_mut;
@@ -381,6 +386,53 @@ pub(crate) fn submit_calendar_draft() -> TxHandler {
             }
         }
     })
+}
+
+/// Opens the Component Library directly on the NanoIsland configuration tab for `page_id`
+/// (falling back to general NanoIsland settings when the workshop callback is unavailable).
+pub(crate) fn press_open_module_config(page_id: &'static str) -> TxHandler {
+    TxHandler::from_erased(move |sa, tx: &mut Tx| {
+        let _ = with_island_mut(sa, |state| {
+            if let Some(cb) = &state.callbacks.on_open_module_config {
+                cb(page_id.to_owned());
+            } else if let Some(cb) = &state.callbacks.on_open_settings {
+                cb();
+            }
+            tx.wake_after(Duration::ZERO);
+        });
+    })
+}
+
+/// Renders a crisp Daozai-aligned quick-configuration capsule CTA button inside unconfigured
+/// island empty states so users can jump straight to account / source setup in one click.
+pub(crate) fn render_quick_config_cta(
+    key: &'static str,
+    label: &'static str,
+    page_id: &'static str,
+    accent: Color,
+    palette: &IslandPalette,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .h(26.0)
+        .px(11.0)
+        .gap(5.0)
+        .radius(13.0)
+        .fill(accent.alpha(0.18))
+        .hover(accent.alpha(0.28))
+        .border(0.75, accent.alpha(0.36))
+        .center_y()
+        .hit()
+        .on_press(press_open_module_config(page_id))
+        .child(icon(&MacIcon::GEAR, 11.0).color(accent))
+        .child(
+            text(label)
+                .font(TextStyle::new(11.0, 620.0))
+                .color(palette.text_primary),
+        )
+        .child(icon(&MacIcon::CHEVRON_RIGHT, 9.5).color(accent.alpha(0.9)))
 }
 
 /// Routes wheel gestures landing inside a scrollable island list directly to that list's

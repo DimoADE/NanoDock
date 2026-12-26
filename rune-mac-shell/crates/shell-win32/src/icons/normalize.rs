@@ -7,9 +7,9 @@ pub use gdi_decode::{bgra_to_premultiplied_rgba, decode_dual_bg_premultiplied_rg
 pub use square_normalizer::{normalize_icon_to_square, normalize_icon_to_square_native};
 pub(in crate::icons) use square_normalizer::with_native_icon_normalization;
 pub use types_and_scaling::{
-    DEFAULT_ICON_SIZE, DEFAULT_PLACEHOLDER_ICON_SIZE, DOCK_ICON_SIZE, IconRgba,
-    SPOTLIGHT_ICON_SIZE, SQUIRCLE_EXPONENT, StraightIconRgba, WM_GETICON_TIMEOUT_MS,
-    downscale_2x2_box_rgba, downscale_icon_rgba_fast, pad_rgba_to_square,
+    DEFAULT_ICON_SIZE, DEFAULT_PLACEHOLDER_ICON_SIZE, DOCK_ICON_COMPACT_SIZE, DOCK_ICON_SIZE,
+    IconRgba, SPOTLIGHT_ICON_SIZE, SQUIRCLE_EXPONENT, StraightIconRgba, WM_GETICON_TIMEOUT_MS,
+    dock_icon_target_px, downscale_2x2_box_rgba, downscale_icon_rgba_fast, pad_rgba_to_square,
 };
 
 pub(in crate::icons) use gdi_decode::{

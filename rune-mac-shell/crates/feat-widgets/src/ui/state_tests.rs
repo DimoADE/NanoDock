@@ -260,3 +260,48 @@ fn clear_pointer_hover_resets_dots_and_bridges_dot_gap() {
     assert!(!st.dots_visible_until.contains_key(&1));
     assert_eq!(st.stack_dots_opacity.get(&1).unwrap().target, 0.0);
 }
+
+#[test]
+fn photo_cache_evicts_oldest_entries_beyond_12_entry_cap() {
+    let mut st = DesktopWidgetsState::new([0.0, 0.0, 1280.0, 800.0], true, false);
+    let rgba = vec![255u8; 4 * 4 * 4];
+    for i in 0..16 {
+        st.set_photo_rgba(format!("C:/photos/img_{i}.png"), 4, 4, rgba.clone());
+    }
+    assert_eq!(st.photo_cache.len(), 12);
+    assert_eq!(st.photo_cache_order.len(), 12);
+    for i in 0..4 {
+        assert!(!st.photo_cache.contains_key(&format!("C:/photos/img_{i}.png")));
+    }
+    for i in 4..16 {
+        assert!(st.photo_cache.contains_key(&format!("C:/photos/img_{i}.png")));
+    }
+}
+
+#[test]
+fn coordinate_roundtrip_and_hit_backdrop_regions_respect_canvas_origin_dip() {
+    let mut card = make_clock_card(false, 420.0);
+    card.y_dip = 180.0;
+
+    let mut st = DesktopWidgetsState::new([0.0, 0.0, 1920.0, 1080.0], true, false);
+    st.canvas_origin_dip = [380.0, 140.0];
+    st.canvas_size_dip = [244.0, 244.0];
+    st.sync_cards_preserving_motion(vec![card]);
+
+    let (sx, sy) = st.work_to_surface_dip(420.0, 180.0);
+    assert!((sx - 40.0).abs() < 1e-4);
+    assert!((sy - 40.0).abs() < 1e-4);
+    let (wx, wy) = st.surface_to_work_dip(sx, sy);
+    assert!((wx - 420.0).abs() < 1e-4);
+    assert!((wy - 180.0).abs() < 1e-4);
+
+    let hits = st.compute_hit_rects_dip();
+    assert_eq!(hits.len(), 1);
+    assert!((hits[0][0] - 40.0).abs() < 1e-4);
+    assert!((hits[0][1] - 40.0).abs() < 1e-4);
+
+    let backdrops = st.compute_backdrop_regions();
+    assert_eq!(backdrops.len(), 1);
+    assert!((backdrops[0].0[0] - 40.0).abs() < 1e-4);
+    assert!((backdrops[0].0[1] - 40.0).abs() < 1e-4);
+}

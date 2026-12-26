@@ -6,6 +6,17 @@
 //! entry points so disabling `feat-files` compiles cleanly with 0 errors: Explorer/folder actions
 //! fall back to native Windows File Explorer.
 
+fn try_launch_files_external(initial_path: &Option<std::path::PathBuf>) -> bool {
+    crate::features::tool_launcher::try_launch_for_active_runtime(
+        nano_shell_api::OutOfProcessToolKind::Files,
+        |req| {
+            req.initial_path = initial_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+        },
+    )
+}
+
 #[cfg(feature = "feat-files")]
 mod enabled {
     use std::path::PathBuf;
@@ -338,6 +349,9 @@ mod enabled {
         if super::test_hooks::try_open_files(&initial_path) {
             return Ok(());
         }
+        if super::try_launch_files_external(&initial_path) {
+            return Ok(());
+        }
         if let Some(host) = active_files_host() {
             host.open_files(initial_path);
             Ok(())
@@ -348,6 +362,9 @@ mod enabled {
 
     /// Explicitly opens a new NanoFiles window, returning `Err(initial_path)` when unmounted.
     pub fn try_open_new_files(initial_path: Option<PathBuf>) -> Result<(), Option<PathBuf>> {
+        if super::try_launch_files_external(&initial_path) {
+            return Ok(());
+        }
         if let Some(host) = active_files_host() {
             host.open_new_files(initial_path);
             Ok(())
@@ -358,6 +375,10 @@ mod enabled {
 
     /// Reveals `select` inside `dir` in NanoFiles asynchronously, returning `true` if handled.
     pub fn reveal_in_files(dir: PathBuf, select: Option<PathBuf>) -> bool {
+        let dir_opt = Some(dir.clone());
+        if super::try_launch_files_external(&dir_opt) {
+            return true;
+        }
         if let Some(host) = active_files_host() {
             host.reveal_in_files(dir, select);
             true
@@ -410,6 +431,7 @@ mod enabled {
         headless: bool,
         initial_scene: Option<&str>,
     ) -> Option<AnyWindowSpec> {
+        crate::features::tool_launcher::bind_shell_runtime(runtime);
         let bridge: Arc<dyn FilesHostBridge> =
             Arc::new(ShellRuntimeFilesBridge::new(Arc::clone(runtime)));
         let (spec, host) = crate_build_files(
@@ -434,6 +456,7 @@ mod enabled {
 
     /// Tears down the mounted [`FilesFeature`] and releases cached static handles on shell exit.
     pub fn shutdown_files() {
+        crate::features::tool_launcher::clear_shell_runtime();
         if let Some(feature) = ACTIVE_FILES_FEATURE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -468,12 +491,13 @@ mod disabled {
     /// Returns `None` when `feat-files` is compiled out.
     #[must_use]
     pub fn build_files_window(
-        _runtime: &Arc<ShellRuntime>,
+        runtime: &Arc<ShellRuntime>,
         _initially_visible: bool,
         _initial_theme: (bool, bool),
         _headless: bool,
         _initial_scene: Option<&str>,
     ) -> Option<AnyWindowSpec> {
+        crate::features::tool_launcher::bind_shell_runtime(runtime);
         None
     }
 
@@ -482,15 +506,22 @@ mod disabled {
         if super::test_hooks::try_open_files(&initial_path) {
             return Ok(());
         }
+        if super::try_launch_files_external(&initial_path) {
+            return Ok(());
+        }
         Err(initial_path)
     }
 
     pub fn try_open_new_files(initial_path: Option<PathBuf>) -> Result<(), Option<PathBuf>> {
+        if super::try_launch_files_external(&initial_path) {
+            return Ok(());
+        }
         Err(initial_path)
     }
 
-    pub fn reveal_in_files(_dir: PathBuf, _select: Option<PathBuf>) -> bool {
-        false
+    pub fn reveal_in_files(dir: PathBuf, _select: Option<PathBuf>) -> bool {
+        let dir_opt = Some(dir);
+        super::try_launch_files_external(&dir_opt)
     }
 
     pub fn open_shell_folder(_req: shell_win32::folder_handler::FolderOpen) -> bool {
@@ -513,7 +544,9 @@ mod disabled {
     pub fn sync_files_appearance(_dark: bool, _reduce_tp: bool, _locale: UiLocale, _tiled: bool) {}
 
     /// No-op teardown when `feat-files` is compiled out.
-    pub fn shutdown_files() {}
+    pub fn shutdown_files() {
+        crate::features::tool_launcher::clear_shell_runtime();
+    }
 }
 
 #[cfg(not(feature = "feat-files"))]

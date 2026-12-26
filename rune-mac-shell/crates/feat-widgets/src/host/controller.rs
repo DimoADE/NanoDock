@@ -34,6 +34,7 @@ use super::layout_store::{
     resolve_widget_data_dirs, save_layout_atomic, script_path_for,
 };
 use super::monitor_surfaces::SecondaryWidgetSurfaceEntry;
+use super::occlusion_park::{OcclusionParkTracker, handle_frame_drawn_park_state};
 use super::smart_stack::clear_builtin_preview_cache_if_idle;
 use super::telemetry_bridge::{
     OsTelemetrySample, assemble_telemetry_snapshot, build_telemetry_snapshot, dispatch_host_action,
@@ -75,6 +76,10 @@ pub struct DesktopWidgetsController {
     pub(crate) primary_monitor_id: isize,
     pub(crate) last_active_widget_monitor_id: isize,
     pub(crate) active_preview_monitor_id: Option<isize>,
+    pub(crate) active_drag_monitor_id: Option<isize>,
+    pub(crate) occluded_monitors: HashSet<isize>,
+    pub(crate) occlusion_park: OcclusionParkTracker,
+    pub(crate) virtual_desktop_mode: bool,
     pub(crate) secondary_surfaces: HashMap<isize, SecondaryWidgetSurfaceEntry>,
     pub(crate) last_active_worker_instances: HashSet<u64>,
     pub(crate) last_nc_open_for_worker: bool,
@@ -142,6 +147,10 @@ impl DesktopWidgetsController {
             primary_monitor_id: 0,
             last_active_widget_monitor_id: 0,
             active_preview_monitor_id: None,
+            active_drag_monitor_id: None,
+            occluded_monitors: HashSet::new(),
+            occlusion_park: OcclusionParkTracker::new(),
+            virtual_desktop_mode: false,
             secondary_surfaces: HashMap::new(),
             last_active_worker_instances: HashSet::new(),
             last_nc_open_for_worker: false,
@@ -195,6 +204,7 @@ impl DesktopWidgetsController {
     /// Rebuilds in-memory card/accessory views from `self.layout` while preserving any already
     /// hydrated trees or Dev snapshots for existing instance IDs.
     pub fn rebuild_views_from_layout(&mut self) {
+        self.occlusion_park.clear_all();
         let mut existing: HashMap<u64, DesktopWidgetItemView> = HashMap::new();
         for card in self.cards.drain(..) {
             for e in card.entries {
@@ -565,25 +575,6 @@ impl DesktopWidgetsController {
         self.apply_telemetry_sample(sample, true);
     }
 
-    /// Propagates desktop-widgets occlusion (buried below foreground windows / hidden) into every
-    /// mounted `DesktopWidgetsState` so continuous sweep-hand clocks and skeleton shimmer drop to
-    /// 0 fps while occluded.
-    pub fn sync_occlusion_from_bridge(bridge: &dyn WidgetsHostBridge) {
-        for (_key, wake, handle) in bridge.desktop_widgets_surfaces_snapshot() {
-            let Some(handle) = handle else {
-                continue;
-            };
-            let hwnd = wake.hwnd();
-            let occluded =
-                hwnd != 0 && shell_compositor::is_desktop_widgets_buried_or_hidden(hwnd);
-            handle.update(move |st, tx| {
-                if st.set_occluded(occluded) {
-                    tx.wake_after(std::time::Duration::ZERO);
-                }
-            });
-        }
-    }
-
     /// Samples OS telemetry OUTSIDE any controller lock and applies updates non-blockingly (`try_lock`).
     /// Skips kernel/network/clipboard syscalls completely while no worker is running or no widgets are visible.
     pub fn push_telemetry_from_background(
@@ -593,20 +584,19 @@ impl DesktopWidgetsController {
         if !bridge.is_gallery_window_visible() {
             clear_builtin_preview_cache_if_idle(std::time::Duration::from_secs(30));
         }
-        Self::sync_occlusion_from_bridge(bridge);
+        let occluded_keys = Self::collect_and_sync_occlusion_from_bridge(bridge);
         let nc_open = bridge.is_notification_center_open();
         let clip_hint = {
             let Ok(mut ctrl) = ctrl_arc.try_lock() else {
                 return;
             };
+            ctrl.update_occluded_monitors_from_surface_keys(&occluded_keys);
+            ctrl.sync_occlusion_park_now();
             if ctrl.runtime_handle.is_none() {
                 ctrl.sync_appearance_flags_when_idle(bridge);
                 return;
             }
-            let active_any = (ctrl.layout.show_desktop_widgets
-                && ctrl.has_any_active_visible_cards())
-                || (nc_open && !ctrl.layout.accessory_slots.is_empty())
-                || !ctrl.island_plugins.mounted_instances.is_empty();
+            let active_any = !ctrl.compute_active_worker_instances(nc_open).is_empty();
             if !active_any {
                 ctrl.sync_active_worker_instances(nc_open);
                 ctrl.sync_appearance_flags_when_idle(bridge);
@@ -620,7 +610,7 @@ impl DesktopWidgetsController {
             clip_hint.as_ref().map(|(seq, text)| (*seq, text.as_str())),
         );
         if let Ok(mut ctrl) = ctrl_arc.try_lock() {
-            // Send fresh telemetry before activating NC widgets so `clock_calendar` never renders stale time.
+            // Send fresh telemetry before activating NC / un-occluded widgets so `clock_calendar` never renders stale time.
             ctrl.apply_telemetry_sample(sample, false);
             ctrl.sync_active_worker_instances(nc_open);
         }
@@ -760,7 +750,7 @@ impl DesktopWidgetsController {
             if !state_snap.cards.iter().any(|sc| sc.card_id == card.card_id) {
                 continue;
             }
-            let rect = state_snap.card_rect_dip(card);
+            let rect = state_snap.card_rect_surface_dip(card);
             let mode = card
                 .mode_override
                 .unwrap_or_else(|| state_snap.appearance_policy.resolve(state_snap.desktop_focused));
@@ -819,7 +809,9 @@ impl DesktopWidgetsController {
         {
             ctrl.audit_dev_mode_frame(rt);
         }
-        let show_cards = !rt.state.cards.is_empty();
+        let dpi_scale = wake.cached_dpi_scale();
+        let is_parked = handle_frame_drawn_park_state(rt, controller, wake, dpi_scale);
+        let show_cards = !rt.state.cards.is_empty() && !is_parked;
         let has_preview = rt.state.external_drag_preview.is_some();
         let hit_rects = if show_cards {
             rt.state.compute_hit_rects_dip()
@@ -841,7 +833,6 @@ impl DesktopWidgetsController {
                     rt.state.blur_percent,
                     optical_lens.is_some_and(WidgetOpticalLensProbe::has_live_lens_frame),
                 ));
-        let dpi_scale = wake.cached_dpi_scale();
         if let Ok(mut guard) = surface_slot.try_lock()
             && let Some(surf) = guard.as_mut()
         {
@@ -872,6 +863,7 @@ impl DesktopWidgetsController {
         let slot_sync = Arc::clone(surface_slot);
         let wake_sync = wake.clone();
         let bridge_sync = Arc::clone(bridge);
+        let ctrl_sync = Arc::clone(controller);
         let on_sync: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _stage = bridge_sync.enter_ui_stage(WidgetUiStage::WindowLifecycle);
             let (target, zorder_dirty) = wake_sync.take_pending();
@@ -881,7 +873,14 @@ impl DesktopWidgetsController {
             match slot_sync.try_lock() {
                 Ok(mut guard) => {
                     if let Some(surf) = guard.as_mut() {
+                        let prev_rect = surf.last_rect_px();
                         let _ = surf.apply_pending_on_ui_thread(target, zorder_dirty);
+                        if surf.last_rect_px() != prev_rect
+                            && let Ok(c) = ctrl_sync.try_lock()
+                            && let Some(app) = &c.app_handle
+                        {
+                            app.wake();
+                        }
                     }
                 }
                 Err(_) => {

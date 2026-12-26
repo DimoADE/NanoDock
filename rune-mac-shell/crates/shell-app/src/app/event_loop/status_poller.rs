@@ -9,7 +9,9 @@ use std::time::Duration;
 use shell_ui::UiLocale;
 use shell_win32::{ComGuard, get_system_status_for_locale};
 
-use crate::os_services::memory_trim::{IdleWorkingSetTrimPolicy, trim_idle_working_set};
+use crate::os_services::memory_trim::{
+    IdleWorkingSetTrimPolicy, collect_mimalloc_heap, trim_idle_working_set,
+};
 
 use crate::popovers::PopoverController;
 use crate::state::{ShellRuntime, ui_to_system_locale};
@@ -123,8 +125,21 @@ pub(crate) fn spawn_status_and_media_poller(
                 // Action Center toasts & Dock unread badges are event-driven via `WpnEvent`
                 // (0 Hz idle polling; no periodic `wpndatabase.db` polling loop).
 
-                // Trim excess Apps Launcher tile icons once the Launcher has been closed & idle.
-                let _ = runtime.poll_due_apps_launcher_icon_trim();
+                // Trim excess Apps Launcher tile icons, evict closed Spotlight icons, and release
+                // lingering Apps Launcher GPU surfaces once closed & idle for >= 60s.
+                if runtime.poll_due_apps_launcher_icon_trim().is_some() {
+                    collect_mimalloc_heap(false);
+                }
+
+                // Periodically release Stage Manager's standalone offscreen `wgpu::Device` once
+                // idle for >= 30s (cold background timer only; never on hot close/hide paths).
+                #[cfg(feature = "feat-stage-manager")]
+                if tick_count > 0
+                    && tick_count.is_multiple_of(30)
+                    && feat_stage_manager::release_idle_preview_device()
+                {
+                    collect_mimalloc_heap(false);
+                }
 
                 // Guarded low-frequency working-set trim (once ~15s after startup settles, and at
                 // most once after all overlays stay continuously closed for >= 60s with a >= 120s
@@ -137,6 +152,9 @@ pub(crate) fn spawn_status_and_media_poller(
                     any_overlay_open,
                     interaction_active,
                 ) {
+                    #[cfg(feature = "feat-stage-manager")]
+                    let _ = feat_stage_manager::release_idle_preview_device();
+                    let _ = runtime.evict_idle_spotlight_icons_if_closed();
                     let _ = trim_idle_working_set();
                 }
 

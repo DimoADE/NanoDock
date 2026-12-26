@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use shell_ui::{MipmapIconPayload, build_straight_rgba_mip_payload};
+use shell_ui::MipmapIconPayload;
 use shell_win32::{
     DiskIconCache, IconCacheKey, IconRgba, StraightIconRgba, extract_icon_for_shortcut,
     extract_icon_for_shortcut_native, icons::apply_dock_tile,
@@ -25,11 +25,11 @@ impl UiIconStore {
         height: u32,
         straight: Vec<u8>,
     ) -> (u32, u32, Vec<u8>) {
-        let mips = build_straight_rgba_mip_payload(width, height, straight.clone());
-        let fallback_rgba = if mips.is_some() {
-            Vec::new()
+        let mips = self.intern_mip_payload(width, height, straight.clone());
+        let fallback_rgba: Arc<[u8]> = if mips.is_some() {
+            Arc::from([])
         } else {
-            straight.clone()
+            self.intern_rgba_payload(width, height, straight.clone())
         };
         let mut cache = self
             .launcher_icons
@@ -46,8 +46,8 @@ impl UiIconStore {
         let Some(cached) = disk.read_straight(key) else {
             return false;
         };
-        let mips = build_straight_rgba_mip_payload(cached.width, cached.height, cached.pixels);
-        let Some(payload) = mips else {
+        let Some(payload) = self.intern_mip_payload(cached.width, cached.height, cached.pixels)
+        else {
             return false;
         };
         let mut cache = self
@@ -58,7 +58,7 @@ impl UiIconStore {
             app_id.to_string(),
             cached.width,
             cached.height,
-            Vec::new(),
+            Arc::<[u8]>::from([]),
             Some(payload),
         );
         true
@@ -169,10 +169,15 @@ impl UiIconStore {
     /// Evicts least-recently-used Apps Launcher icon cache entries down to `retain` entries
     /// while the Launcher is closed and idle, returning the number of evicted entries.
     pub fn trim_launcher_icons_to(&self, retain: usize) -> usize {
-        self.launcher_icons
+        let evicted = self
+            .launcher_icons
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .trim_to(retain)
+            .trim_to(retain);
+        if evicted > 0 {
+            self.prune_dead_icon_payloads();
+        }
+        evicted
     }
 
     /// Decodes a `128x128` icon on a background STA worker using Explorer's shortcut icon

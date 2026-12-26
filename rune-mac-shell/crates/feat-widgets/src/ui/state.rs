@@ -101,6 +101,11 @@ pub struct WidgetDragSession {
     pub cross_monitor_hidden: bool,
 }
 
+/// Maximum number of decoded local photo textures retained in `DesktopWidgetsState.photo_cache`.
+pub const MAX_WIDGET_PHOTO_CACHE_ENTRIES: usize = 12;
+
+/// Callback emitted when a pointer drag begins on a desktop widget card (`card_id`).
+pub type WidgetCardDragStartCallback = Arc<dyn Fn(u64) + Send + Sync>;
 /// Callback emitted when a pointer drag commits a snapped move or same-size merge.
 pub type WidgetMoveCommitCallback = Arc<dyn Fn(u64, f32, f32, Option<u64>) + Send + Sync>;
 /// Callback emitted during pointer drag move (`(card_id, screen_px) -> crossed_to_other_monitor`).
@@ -117,6 +122,7 @@ pub type WidgetContextMenuCallback = Arc<dyn Fn(u64, f32, f32) + Send + Sync>;
 pub struct DesktopWidgetsCallbacks {
     pub on_node_action: Option<WidgetNodeActionCallback>,
     pub on_select_stack_page: Option<Arc<dyn Fn(u64, usize) + Send + Sync>>,
+    pub on_card_drag_start: Option<WidgetCardDragStartCallback>,
     pub on_commit_card_move: Option<WidgetMoveCommitCallback>,
     pub on_card_drag_move: Option<WidgetCardDragMoveCallback>,
     pub on_card_drag_end: Option<WidgetCardDragEndCallback>,
@@ -179,6 +185,15 @@ pub struct DesktopWidgetsState {
     pub wireframe_on: bool,
     pub locale: UiLocale,
     pub work_area: [f32; 4],
+    /// Top-left offset of the desktop widgets surface relative to monitor `work_area` in DIP.
+    /// `[0.0, 0.0]` when expanded to full work area; non-zero when tightly cropped to visible cards.
+    pub canvas_origin_dip: [f32; 2],
+    /// Active surface dimensions in logical DIP matching the physical HWND/SwapChain rect.
+    pub canvas_size_dip: [f32; 2],
+    /// Cached monitor DPI scale for screen-space drag stability across surface resizes.
+    pub dpi_scale: f32,
+    pub(crate) drag_start_canvas_origin: [f32; 2],
+    pub(crate) drag_start_screen_px: Option<(i32, i32)>,
     pub now_s: f64,
     pub local_utc_offset_secs: i32,
     pub clock_live_enabled: bool,
@@ -226,6 +241,11 @@ impl DesktopWidgetsState {
             wireframe_on: false,
             locale: UiLocale::ZhCn,
             work_area,
+            canvas_origin_dip: [0.0, 0.0],
+            canvas_size_dip: [work_area[2].max(1.0), work_area[3].max(1.0)],
+            dpi_scale: 1.0,
+            drag_start_canvas_origin: [0.0, 0.0],
+            drag_start_screen_px: None,
             now_s: 0.0,
             local_utc_offset_secs: 0,
             clock_live_enabled: false,
@@ -277,7 +297,7 @@ impl DesktopWidgetsState {
             .with_host_backdrop_unavailable(self.host_backdrop_unavailable)
     }
 
-    /// Stores a decoded local photo texture in a bounded 24-entry LRU cache.
+    /// Stores a decoded local photo texture in a bounded 12-entry LRU cache.
     pub fn set_photo_rgba(&mut self, path: String, width: u32, height: u32, rgba: Vec<u8>) {
         if path.is_empty() || width == 0 || height == 0 {
             return;
@@ -286,7 +306,7 @@ impl DesktopWidgetsState {
         if load_straight_rgba(px, width, height, rgba) {
             self.photo_cache_order.retain(|p| p != &path);
             self.photo_cache_order.push_back(path);
-            while self.photo_cache_order.len() > 24 {
+            while self.photo_cache_order.len() > MAX_WIDGET_PHOTO_CACHE_ENTRIES {
                 if let Some(evicted) = self.photo_cache_order.pop_front() {
                     self.photo_cache.remove(&evicted);
                 }
@@ -390,7 +410,19 @@ impl DesktopWidgetsState {
         self.refresh_card_poll_cache();
     }
 
-    /// Returns the live DIP rectangle for `card`, reflecting in-flight drags or snap springs.
+    /// Converts monitor work-area logical DIP coordinates `(x, y)` into surface-local DIP.
+    #[inline]
+    pub fn work_to_surface_dip(&self, x: f32, y: f32) -> (f32, f32) {
+        (x - self.canvas_origin_dip[0], y - self.canvas_origin_dip[1])
+    }
+
+    /// Converts surface-local DIP coordinates `(lx, ly)` back into monitor work-area logical DIP.
+    #[inline]
+    pub fn surface_to_work_dip(&self, lx: f32, ly: f32) -> (f32, f32) {
+        (lx + self.canvas_origin_dip[0], ly + self.canvas_origin_dip[1])
+    }
+
+    /// Returns the live DIP rectangle for `card` in monitor work-area coordinates.
     pub fn card_rect_dip(&self, card: &DesktopWidgetCardView) -> CardRectDip {
         let (w, h) = card.size.dimensions_dip();
         if let Some(sess) = &self.drag_session
@@ -408,6 +440,14 @@ impl DesktopWidgetsState {
             .get(&card.card_id)
             .map_or((card.x_dip, card.y_dip), |(sx, sy)| (sx.pos, sy.pos));
         CardRectDip { x, y, w, h }
+    }
+
+    /// Returns the live DIP rectangle for `card` translated into surface-local coordinates.
+    #[inline]
+    pub fn card_rect_surface_dip(&self, card: &DesktopWidgetCardView) -> CardRectDip {
+        let r = self.card_rect_dip(card);
+        let (x, y) = self.work_to_surface_dip(r.x, r.y);
+        CardRectDip { x, y, w: r.w, h: r.h }
     }
 
     /// Returns whether Smart Stack `card_id` should currently reveal its floating dots.
@@ -465,14 +505,15 @@ impl DesktopWidgetsState {
         true
     }
 
-    /// Returns clickable DIP rectangles (`card_rect` + visible stack dots) so regions outside
-    /// return `HTTRANSPARENT` and fall straight through to desktop / apps.
+    /// Returns clickable surface-local DIP rectangles (`card_rect` + visible stack dots) so
+    /// regions outside return `HTTRANSPARENT` and fall straight through to desktop / apps.
     pub fn compute_hit_rects_dip(&self) -> Vec<[f32; 4]> {
         let mut out = Vec::with_capacity(self.cards.len() * 2);
         let work_right = self.work_area[0] + self.work_area[2];
         for card in &self.cards {
             let r = self.card_rect_dip(card);
-            out.push([r.x, r.y, r.w, r.h]);
+            let (lx, ly) = self.work_to_surface_dip(r.x, r.y);
+            out.push([lx, ly, r.w, r.h]);
             if self.dots_visible_for(card) {
                 let others: Vec<CardRectDip> = self
                     .cards
@@ -486,9 +527,10 @@ impl DesktopWidgetsState {
                 let dot_y = r.y + (r.h - total_h) * 0.5;
                 let dot_left = (dot_cx - 7.0).min(r.x + r.w);
                 let dot_right = dot_cx + 7.0;
+                let (dlx, dly) = self.work_to_surface_dip(dot_left, dot_y - 2.0);
                 out.push([
-                    dot_left,
-                    dot_y - 2.0,
+                    dlx,
+                    dly,
                     (dot_right - dot_left).max(14.0),
                     total_h + 4.0,
                 ]);
@@ -497,8 +539,8 @@ impl DesktopWidgetsState {
         out
     }
 
-    /// Returns DComp glass backdrop geometry `(rect_dip, corner_radius_dip, skip_glass)` for each
-    /// visible card slot (plus any active cross-window external drag preview).
+    /// Returns DComp glass backdrop geometry `(surface_rect_dip, corner_radius_dip, skip_glass)`
+    /// for each visible card slot (plus any active cross-window external drag preview).
     pub fn compute_backdrop_regions(&self) -> Vec<([f32; 4], f32, bool)> {
         let mut out: Vec<([f32; 4], f32, bool)> = self
             .cards
@@ -510,7 +552,7 @@ impl DesktopWidgetsState {
                     .is_some_and(|d| d.card_id == card.card_id && d.cross_monitor_hidden)
             })
             .map(|card| {
-                let r = self.card_rect_dip(card);
+                let r = self.card_rect_surface_dip(card);
                 let skip_glass = self.reduce_transparency
                     || self.card_style == WidgetCardStyle::OriginalCard;
                 ([r.x, r.y, r.w, r.h], card.size.outer_radius_dip(), skip_glass)
@@ -518,10 +560,11 @@ impl DesktopWidgetsState {
             .collect();
         if let Some(preview) = &self.external_drag_preview {
             let (pw, ph) = preview.size.dimensions_dip();
+            let (lx, ly) = self.work_to_surface_dip(preview.live_x, preview.live_y);
             let skip_glass =
                 self.reduce_transparency || self.card_style == WidgetCardStyle::OriginalCard;
             out.push((
-                [preview.live_x, preview.live_y, pw, ph],
+                [lx, ly, pw, ph],
                 preview.size.outer_radius_dip(),
                 skip_glass,
             ));

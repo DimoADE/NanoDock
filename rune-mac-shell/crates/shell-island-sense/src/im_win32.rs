@@ -471,6 +471,58 @@ pub(crate) fn is_window_alive(hwnd: isize) -> bool {
     unsafe { IsWindow(Some(HWND(hwnd as *mut c_void))).as_bool() }
 }
 
+/// Returns the owning Win32 process ID for a live `HWND`, or `0` for synthetic/invalid handles.
+pub(crate) fn window_pid(hwnd: isize) -> u32 {
+    if hwnd == 0 {
+        return 0;
+    }
+    let target = HWND(hwnd as *mut c_void);
+    if !unsafe { IsWindow(Some(target)).as_bool() } {
+        return 0;
+    }
+    let mut pid = 0u32;
+    let _ = unsafe { GetWindowThreadProcessId(target, Some(&mut pid)) };
+    pid
+}
+
+/// Returns `false` for live Win32 windows that must NOT trigger an IM flash alert:
+/// - hidden non-iconic helper/tray message windows (e.g. WeChat 4.x `Qt51514WxTrayIconMessageWindowClass`
+///   or hidden `"Weixin"` helper dialogs),
+/// - windows whose owning PID matches the current foreground window (the user is already inside
+///   that IM client), or
+/// - non-main classes (`login` / `tray` / `tooltip` / `toast` / `splash`).
+///
+/// Synthetic non-Win32 test handles (`!IsWindow`) return `true` for deterministic unit testing.
+pub(crate) fn is_live_flash_eligible_window(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return true;
+    }
+    let target = HWND(hwnd as *mut c_void);
+    if !unsafe { IsWindow(Some(target)).as_bool() } {
+        return true;
+    }
+    let is_visible = unsafe { IsWindowVisible(target).as_bool() };
+    let is_iconic = unsafe { IsIconic(target).as_bool() };
+    if !is_visible && !is_iconic {
+        return false;
+    }
+    let mut target_pid = 0u32;
+    let _ = unsafe { GetWindowThreadProcessId(target, Some(&mut target_pid)) };
+    let fg = unsafe { GetForegroundWindow() };
+    if !fg.0.is_null() {
+        if fg == target {
+            return false;
+        }
+        let mut fg_pid = 0u32;
+        let _ = unsafe { GetWindowThreadProcessId(fg, Some(&mut fg_pid)) };
+        if target_pid != 0 && target_pid == fg_pid {
+            return false;
+        }
+    }
+    let class_low = read_window_class(target).to_ascii_lowercase();
+    !crate::im_classify::is_non_main_im_window_class(&class_low)
+}
+
 fn query_process_image_path(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
@@ -678,10 +730,10 @@ pub(crate) fn enumerate_im_and_screen_share(
         .map(|(pid, _)| *pid)
         .collect();
 
-    // Track which (app, pid) pairs already have a visible/iconic/hidden main window so tray-host
-    // windows never duplicate an existing instance into a second account slot.
-    let mut covered_pids: HashSet<(ImAppKind, u32)> = HashSet::new();
-    let mut out = Vec::with_capacity(ctx.main_samples.len() + ctx.tray_hosts.len());
+    // Collapse multiple windows belonging to the same `(app, pid)` into a single canonical
+    // instance (one logged-in WeChat/QQ/Feishu account == one process PID), preferring:
+    // foreground > visible non-iconic > iconic > hidden, and standard main-frame titles.
+    let mut best_by_pid: HashMap<(ImAppKind, u32), (u8, ImWindowSample)> = HashMap::new();
     for (pid, sample) in ctx.main_samples {
         if sample.app == ImAppKind::DingTalk
             && sample.class_name != DINGTALK_FRAME_CLASS
@@ -689,7 +741,26 @@ pub(crate) fn enumerate_im_and_screen_share(
         {
             continue;
         }
-        covered_pids.insert((sample.app, pid));
+        let rank = sample_instance_priority(&sample);
+        match best_by_pid.get_mut(&(sample.app, pid)) {
+            Some((prev_rank, prev_sample)) => {
+                if rank > *prev_rank {
+                    *prev_rank = rank;
+                    *prev_sample = sample;
+                }
+            }
+            None => {
+                best_by_pid.insert((sample.app, pid), (rank, sample));
+            }
+        }
+    }
+
+    // Track which (app, pid) pairs already have a visible/iconic/hidden main window so tray-host
+    // windows never duplicate an existing instance into a second account slot.
+    let mut covered_pids: HashSet<(ImAppKind, u32)> = HashSet::with_capacity(best_by_pid.len());
+    let mut out = Vec::with_capacity(best_by_pid.len() + ctx.tray_hosts.len());
+    for ((app, pid), (_, sample)) in best_by_pid {
+        covered_pids.insert((app, pid));
         out.push(sample);
     }
     for (pid, host) in ctx.tray_hosts {
@@ -698,6 +769,30 @@ pub(crate) fn enumerate_im_and_screen_share(
         }
     }
     (out, screen_share)
+}
+
+fn sample_instance_priority(sample: &ImWindowSample) -> u8 {
+    let mut score = 0u8;
+    if sample.is_foreground {
+        score += 8;
+    }
+    if !sample.is_iconic {
+        score += 4;
+    }
+    if sample.app == ImAppKind::WeChat
+        && (sample.title.trim() == "微信"
+            || sample.title.trim().starts_with("微信 ")
+            || sample.title.trim().starts_with("微信(")
+            || sample.title.trim().starts_with("微信（")
+            || sample.class_name == "WeChatMainWndForPC"
+            || sample.class_name == "mmui::MainWindow")
+    {
+        score += 2;
+    }
+    if !sample.title.trim().is_empty() {
+        score += 1;
+    }
+    score
 }
 
 /// Enumerates live IM windows including visible, minimized, tray-hidden main windows, and
@@ -788,17 +883,30 @@ unsafe extern "system" fn enum_im_window_proc(hwnd: HWND, lparam: LPARAM) -> BOO
     if ctx.collect_im && !class_name.is_empty() {
         let exe_name = ctx.pid_exe_map.get(&pid).map(String::as_str).unwrap_or("");
         if let Some(app) = classify_im_window_with_exe(&class_name, &title, exe_name) {
-            ctx.main_samples.push((
-                pid,
-                ImWindowSample {
-                    hwnd: raw_hwnd,
-                    app,
-                    class_name,
-                    title,
-                    is_foreground: raw_hwnd == ctx.fg_hwnd,
-                    is_iconic,
-                },
-            ));
+            let has_owner = unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok();
+            let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+            let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+            let is_tool_or_noact =
+                style & WS_CHILD.0 != 0 || ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 != 0;
+            // Reject owned dialogs, tool/popup overlays, and non-main helper windows (e.g. WeChat
+            // popped-out image viewers or mini-programs) so only primary app frames register.
+            if !has_owner
+                && !is_tool_or_noact
+                && is_im_main_frame(app, &class_name, style, ex_style)
+                && (is_iconic || is_main_window_sized(hwnd))
+            {
+                ctx.main_samples.push((
+                    pid,
+                    ImWindowSample {
+                        hwnd: raw_hwnd,
+                        app,
+                        class_name,
+                        title,
+                        is_foreground: raw_hwnd == ctx.fg_hwnd,
+                        is_iconic,
+                    },
+                ));
+            }
         }
     }
     TRUE

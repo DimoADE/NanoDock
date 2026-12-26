@@ -33,14 +33,15 @@ pub use host::{
     resolve_stage_dock_active_flag, run_watchdog_child,
 };
 pub use preview::{
-    StagePreviewConfig, StagePreviewQualityBudget, StagePreviewRuntime, global_preview_runtime,
-    notify_preview_device_lost, optical_level_from_tier, optical_tier_from_level,
-    render_stage_manager_5groups_preview_rgba,
+    STAGE_PREVIEW_IDLE_RELEASE_SECS, StagePreviewConfig, StagePreviewQualityBudget,
+    StagePreviewRuntime, global_preview_runtime, notify_preview_device_lost,
+    optical_level_from_tier, optical_tier_from_level, release_idle_preview_device,
+    release_preview_device_now, render_stage_manager_5groups_preview_rgba,
     render_stage_manager_5groups_preview_rgba_with_runtime,
     render_stage_manager_fan_preview_rgba, render_stage_manager_fan_preview_rgba_with_runtime,
     render_stage_manager_flight_sharpness_rgba,
     render_stage_manager_flight_sharpness_rgba_with_runtime, render_stage_manager_preview_rgba,
-    render_stage_manager_preview_rgba_with_runtime,
+    render_stage_manager_preview_rgba_with_runtime, should_release_idle_device,
 };
 pub use ui::{
     BADGE_ICON_WGSL, CARD_3D_WGSL, GroupPose3D, MonitorStageLayoutHint, MonitorWorkspace,

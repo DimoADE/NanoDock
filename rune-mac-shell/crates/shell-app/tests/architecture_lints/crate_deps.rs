@@ -539,6 +539,7 @@ fn workspace_crate_tier(name: &str) -> Option<u8> {
         // Tier 4: Thin assembly binaries, services, CLI bridge, and observation DLL
         "shell-app"
         | "nanodock-app"
+        | "nanodock-tools"
         | "macos-kit-studio"
         | "nanosearch-svc"
         | "nanodock-bridge"

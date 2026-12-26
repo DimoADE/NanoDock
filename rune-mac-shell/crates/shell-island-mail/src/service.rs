@@ -1,6 +1,6 @@
 //! Multi-account IMAP mail & OTP service implementing [`IslandServiceProvider`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -20,7 +20,7 @@ use crate::accounts_store::{
 };
 
 use crate::imap_client::{ProxyConfig, detect_unsupported_outlook_account};
-use crate::otp::{OtpAutoHidePolicy, OtpPrivacyManager};
+use crate::otp::{OtpAutoHidePolicy, OtpPrivacyManager, apply_detail_otp_privacy};
 use crate::parser::IcsInvite;
 use crate::sync::{
     insert_parsed_message, push_or_replace_invite, sync_accounts_once, sync_remote_seen,
@@ -52,6 +52,7 @@ pub(crate) struct AccountRuntimeStatus {
 #[derive(Debug)]
 pub(crate) struct MailServiceState {
     pub(crate) accounts: Vec<MailAccountConfig>,
+    pub(crate) initialized_accounts: HashSet<String>,
     pub(crate) account_statuses: HashMap<String, AccountRuntimeStatus>,
     pub(crate) proxy: Option<ProxyConfig>,
     pub(crate) filter: MailFilterMode,
@@ -75,6 +76,7 @@ impl Default for MailServiceState {
     fn default() -> Self {
         Self {
             accounts: Vec::new(),
+            initialized_accounts: HashSet::new(),
             account_statuses: HashMap::new(),
             proxy: None,
             filter: MailFilterMode::All,
@@ -181,9 +183,12 @@ impl MailService {
                 st.last_sync_status = "未配置邮箱账号".to_owned();
                 st.connected_accounts = 0;
                 st.account_statuses.clear();
+                st.initialized_accounts.clear();
             } else {
                 st.account_statuses
                     .retain(|id, _| accounts.iter().any(|a| &a.account_id == id));
+                st.initialized_accounts
+                    .retain(|id| accounts.iter().any(|a| &a.account_id == id));
             }
             st.accounts = accounts;
             self.storage_path.as_ref().map(|_| st.accounts.clone())
@@ -285,6 +290,7 @@ impl MailService {
                 .lock()
                 .map_err(|_| "邮箱服务状态锁异常".to_owned())?;
             st.accounts.retain(|a| a.account_id != id);
+            st.initialized_accounts.remove(id);
             st.account_statuses.remove(id);
             st.messages.retain(|m| m.summary.account_id != id);
             if let Some(selected) = st.selected_mail_id.as_deref()
@@ -474,18 +480,18 @@ impl MailService {
             .map(|m| m.summary.clone())
             .collect();
 
-        let selected_detail = st.selected_mail_id.as_ref().and_then(|id| {
-            st.messages
-                .iter()
-                .find(|m| &m.summary.mail_id == id)
-                .map(|m| m.detail.clone())
-        });
-
         let active_otp = if st.otp_enabled {
             st.otp_manager.active_card()
         } else {
             None
         };
+
+        let selected_detail = st.selected_mail_id.as_ref().and_then(|id| {
+            st.messages
+                .iter()
+                .find(|m| &m.summary.mail_id == id)
+                .map(|m| apply_detail_otp_privacy(m.detail.clone(), st.otp_enabled, active_otp.as_ref()))
+        });
 
         MailSnapshot {
             connected_accounts: st.connected_accounts,
@@ -566,6 +572,8 @@ impl MailService {
             MailAction::CopyOtp(code) => {
                 if let Ok(mut st) = self.state.lock() {
                     st.pending_copy_otp = Some(code.clone());
+                    st.alerts
+                        .retain(|a| a.kind != IslandAlertKind::OtpVerification);
                 }
                 self.notify_change();
             }
@@ -573,9 +581,37 @@ impl MailService {
                 let changed = self
                     .state
                     .lock()
-                    .map(|mut st| st.otp_enabled && st.otp_manager.reveal(mail_id))
+                    .map(|mut st| {
+                        if !st.otp_enabled {
+                            return false;
+                        }
+                        if st.otp_manager.reveal(mail_id) {
+                            return true;
+                        }
+                        if let Some(msg) = st
+                            .messages
+                            .iter()
+                            .find(|m| m.summary.mail_id == *mail_id)
+                            && let Some(code) = msg.summary.otp_code.clone()
+                        {
+                            let card = shell_island_core::OtpCard {
+                                mail_id: msg.summary.mail_id.clone(),
+                                account_id: msg.summary.account_id.clone(),
+                                code,
+                                sender: msg.summary.sender.clone(),
+                                subject: msg.summary.subject.clone(),
+                                received_unix_secs: msg.summary.received_unix_secs,
+                                auto_hide_remaining_secs: 15,
+                                masked: false,
+                            };
+                            st.otp_manager.reveal_temporary(card, 15);
+                            return true;
+                        }
+                        false
+                    })
                     .unwrap_or(false);
                 if changed {
+                    self.wake_cv.notify_all();
                     self.notify_change();
                 }
             }
@@ -793,7 +829,10 @@ impl IslandServiceProvider for MailService {
                     let (has_active_otp, has_pollable, has_enabled) = state
                         .lock()
                         .map(|st| {
-                            let otp = st.otp_manager.active_card().is_some();
+                            let otp = st
+                                .otp_manager
+                                .active_card()
+                                .is_some_and(|c| !c.masked && c.auto_hide_remaining_secs > 0);
                             let enabled = st.accounts.iter().any(|a| a.enabled);
                             let pollable = st.accounts.iter().any(|acc| {
                                 acc.enabled
@@ -845,7 +884,10 @@ impl IslandServiceProvider for MailService {
                         let (otp_now, pollable_now) = state
                             .lock()
                             .map(|st| {
-                                let otp = st.otp_manager.active_card().is_some();
+                                let otp = st
+                                    .otp_manager
+                                    .active_card()
+                                    .is_some_and(|c| !c.masked && c.auto_hide_remaining_secs > 0);
                                 let pollable = st.accounts.iter().any(|acc| {
                                     acc.enabled
                                         && !st

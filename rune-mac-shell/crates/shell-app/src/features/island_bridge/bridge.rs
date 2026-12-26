@@ -11,7 +11,7 @@ use feat_island::{
     IslandAudioVisualizerHandle, IslandAudioWatcherHandle, IslandBackdropCaptureHandle,
     IslandHostBridge, IslandNetworkStatus, IslandOpticalLensProbe, IslandOverlayLayout,
     IslandPluginTreeSet, IslandPowerSample, NanoIslandState, island_widget_instance_id,
-    matches_im_app_text,
+    matches_im_app_entry,
 };
 use nano_config::{DockEdge, NanoIslandPreferences};
 use nano_i18n::UiLocale;
@@ -470,6 +470,16 @@ impl IslandHostBridge for ShellRuntimeIslandBridge {
         }
     }
 
+    fn open_island_module_config(&self, page_id: &str) {
+        #[cfg(feature = "feat-widgets")]
+        if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+            host.open_gallery_island_page(page_id);
+            return;
+        }
+        let _ = page_id;
+        self.open_island_settings();
+    }
+
     fn open_gallery_workshop(&self) {
         #[cfg(feature = "feat-widgets")]
         if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
@@ -575,11 +585,10 @@ impl IslandHostBridge for ShellRuntimeIslandBridge {
                     .as_deref()
                     .map(|p| p.to_string_lossy())
                     .unwrap_or_default();
-                if (matches_im_app_text(app, &entry.app_id)
-                    || matches_im_app_text(app, &entry.title)
-                    || matches_im_app_text(app, &exe_str)
-                    || matches_im_app_text(app, &launch_str))
-                    && let Some(img) = rt.icon_store.dock_fallback_rgba(&entry.app_id)
+                if matches_im_app_entry(
+                    app,
+                    &[&entry.app_id, &entry.title, &exe_str, &launch_str],
+                ) && let Some(img) = rt.icon_store.dock_fallback_rgba(&entry.app_id)
                 {
                     return Some(img);
                 }
@@ -594,10 +603,7 @@ impl IslandHostBridge for ShellRuntimeIslandBridge {
                     .as_deref()
                     .map(|p| p.to_string_lossy())
                     .unwrap_or_default();
-                if (matches_im_app_text(app, &entry.id)
-                    || matches_im_app_text(app, &entry.title)
-                    || matches_im_app_text(app, aumid)
-                    || matches_im_app_text(app, &launch_str))
+                if matches_im_app_entry(app, &[&entry.id, &entry.title, aumid, &launch_str])
                     && let Some((w, h, px)) = rt.icon_store.get_cached_launcher_icon(&entry.id)
                     && let Some(img) = RgbaImage::new(w, h, px)
                 {
@@ -783,11 +789,13 @@ fn wake_tray_resident_im_via_runtime(rt: &Arc<ShellRuntime>, app: ImAppKind) -> 
 
     let (session_id, procs) = snapshot_current_session_processes();
     let Some(proc_rec) = procs.iter().find(|p| {
+        let exe_path_str = p
+            .exe_path
+            .as_deref()
+            .map(|path| path.to_string_lossy())
+            .unwrap_or_default();
         p.session_id == session_id
-            && (matches_im_app_text(app, &p.exe_name)
-                || p.exe_path
-                    .as_deref()
-                    .is_some_and(|path| matches_im_app_text(app, &path.to_string_lossy())))
+            && matches_im_app_entry(app, &[&p.exe_name, &exe_path_str])
     }) else {
         return false;
     };
@@ -808,11 +816,10 @@ fn wake_tray_resident_im_via_runtime(rt: &Arc<ShellRuntime>, app: ImAppKind) -> 
                     .as_deref()
                     .map(|p| p.to_string_lossy())
                     .unwrap_or_default();
-                if matches_im_app_text(app, &entry.app_id)
-                    || matches_im_app_text(app, &entry.title)
-                    || matches_im_app_text(app, &exe_str)
-                    || matches_im_app_text(app, &launch_str)
-                {
+                if matches_im_app_entry(
+                    app,
+                    &[&entry.app_id, &entry.title, &exe_str, &launch_str],
+                ) {
                     Some(AppTargetSpec::from_dock_fields(
                         entry.app_id.clone(),
                         entry.title.clone(),

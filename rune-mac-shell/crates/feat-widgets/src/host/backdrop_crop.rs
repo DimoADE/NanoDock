@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use shell_compositor::{DesktopWidgetsSurfaceController, RectPx};
 
-use crate::ui::DesktopWidgetsState;
+use crate::ui::{DesktopWidgetCardView, DesktopWidgetsState};
 
 use super::bridge::WidgetBackdropCaptureHandle;
 
@@ -15,6 +15,10 @@ const WIDGET_BACKDROP_HALO_PAD_DIP: f32 = 64.0;
 /// When the padded card union exceeds 80% of the monitor window area, fall back to capturing
 /// the full window viewport so marginal savings don't pay extra crop churn during card drags.
 const WIDGET_BACKDROP_FULLSCREEN_FALLBACK_RATIO: f64 = 0.80;
+/// Padding (in DIP) around the visible card union for tight desktop-widget HWND/SwapChain sizing
+/// so resting drop shadows (`offset 10 + blur 24`), hover scale (`1.012x`), and Smart Stack dots
+/// (`<= 18 DIP`) are never clipped.
+pub const WIDGET_TIGHT_SURFACE_PAD_DIP: f32 = 40.0;
 
 /// Tiny `2x2` hidden bounds anchored at a monitor's `work_area_origin_px` so an empty/disabled
 /// `desktop_widgets` HWND stays on its own monitor (preserving DPI) without retaining a
@@ -22,6 +26,96 @@ const WIDGET_BACKDROP_FULLSCREEN_FALLBACK_RATIO: f64 = 0.80;
 #[inline]
 pub(crate) fn hidden_widget_surface_rect_px(origin_px: (i32, i32)) -> RectPx {
     RectPx::new(origin_px.0, origin_px.1, origin_px.0 + 2, origin_px.1 + 2)
+}
+
+/// Computes the full monitor work-area window rectangle in physical screen pixels.
+#[inline]
+pub fn full_work_area_window_rect_px(
+    work_area_dip: [f32; 4],
+    work_area_origin_px: (i32, i32),
+    dpi_scale: f32,
+) -> RectPx {
+    let scale = dpi_scale.max(0.5);
+    let w = (work_area_dip[2] * scale).round().max(1.0) as i32;
+    let h = (work_area_dip[3] * scale).round().max(1.0) as i32;
+    RectPx::new(
+        work_area_origin_px.0,
+        work_area_origin_px.1,
+        work_area_origin_px.0 + w,
+        work_area_origin_px.1 + h,
+    )
+}
+
+/// Computes the physical-pixel window rect for a desktop widgets surface:
+/// - `expand_to_full_work_area == true`: full monitor work area (during card drag / Gallery preview).
+/// - `cards.is_empty()` and `!expand_to_full_work_area`: `2x2` hidden bounds at `work_area_origin_px`.
+/// - Otherwise: tight padded union AABB around visible cards clamped to the monitor work area.
+pub fn compute_tight_widgets_window_rect_px(
+    work_area_dip: [f32; 4],
+    work_area_origin_px: (i32, i32),
+    dpi_scale: f32,
+    cards: &[DesktopWidgetCardView],
+    expand_to_full_work_area: bool,
+) -> RectPx {
+    if expand_to_full_work_area {
+        return full_work_area_window_rect_px(work_area_dip, work_area_origin_px, dpi_scale);
+    }
+    if cards.is_empty() {
+        return hidden_widget_surface_rect_px(work_area_origin_px);
+    }
+    let scale = dpi_scale.max(0.5);
+    let full = full_work_area_window_rect_px(work_area_dip, work_area_origin_px, scale);
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for card in cards {
+        if !card.x_dip.is_finite() || !card.y_dip.is_finite() {
+            continue;
+        }
+        let (w, h) = card.size.dimensions_dip();
+        min_x = min_x.min(card.x_dip);
+        min_y = min_y.min(card.y_dip);
+        max_x = max_x.max(card.x_dip + w);
+        max_y = max_y.max(card.y_dip + h);
+    }
+    if !min_x.is_finite() || !min_y.is_finite() || max_x <= min_x || max_y <= min_y {
+        return hidden_widget_surface_rect_px(work_area_origin_px);
+    }
+    let pad = WIDGET_TIGHT_SURFACE_PAD_DIP;
+    let left_px = full
+        .left
+        .saturating_add(((min_x - pad - work_area_dip[0]) * scale).floor() as i32)
+        .clamp(full.left, full.right.saturating_sub(2));
+    let top_px = full
+        .top
+        .saturating_add(((min_y - pad - work_area_dip[1]) * scale).floor() as i32)
+        .clamp(full.top, full.bottom.saturating_sub(2));
+    let right_px = full
+        .left
+        .saturating_add(((max_x + pad - work_area_dip[0]) * scale).ceil() as i32)
+        .clamp(left_px.saturating_add(2), full.right);
+    let bottom_px = full
+        .top
+        .saturating_add(((max_y + pad - work_area_dip[1]) * scale).ceil() as i32)
+        .clamp(top_px.saturating_add(2), full.bottom);
+    RectPx::new(left_px, top_px, right_px, bottom_px)
+}
+
+/// Derives the exact logical DIP `canvas_origin_dip` from an integer `window_rect_px` so
+/// surface-local card/hit/backdrop coordinates map back to screen physical pixels with zero drift.
+#[inline]
+pub fn canvas_origin_dip_for_window_rect(
+    work_area_dip: [f32; 4],
+    work_area_origin_px: (i32, i32),
+    window_rect_px: RectPx,
+    dpi_scale: f32,
+) -> [f32; 2] {
+    let scale = dpi_scale.max(0.5);
+    [
+        work_area_dip[0] + (window_rect_px.left - work_area_origin_px.0) as f32 / scale,
+        work_area_dip[1] + (window_rect_px.top - work_area_origin_px.1) as f32 / scale,
+    ]
 }
 
 /// Cropped wallpaper capture geometry for a desktop widgets window.

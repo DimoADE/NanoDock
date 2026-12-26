@@ -173,7 +173,10 @@ fn appmgr_scenes() -> &'static [super::scenes::AppMgrSceneEntry] {
 }
 
 #[cfg(not(any(test, feature = "dev-tooling")))]
-fn appmgr_scenes() -> &'static [(&'static str, fn(&mut NanoAppManagerState))] {
+type AppMgrSceneTuple = (&'static str, fn(&mut NanoAppManagerState));
+
+#[cfg(not(any(test, feature = "dev-tooling")))]
+fn appmgr_scenes() -> &'static [AppMgrSceneTuple] {
     &[]
 }
 

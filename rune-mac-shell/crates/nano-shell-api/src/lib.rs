@@ -16,6 +16,7 @@ pub mod registry;
 pub mod settings;
 pub mod spotlight;
 pub mod telemetry;
+pub mod tool_ipc;
 
 #[cfg(test)]
 mod tests;
@@ -39,3 +40,7 @@ pub use spotlight::{
     SpotlightHitKind, SpotlightProvider, SpotlightQuery,
 };
 pub use telemetry::TelemetrySnapshot;
+pub use tool_ipc::{
+    NANODOCK_TOOLS_EXE_NAME, OUT_OF_PROCESS_TOOLS_ENV, OutOfProcessMode, OutOfProcessToolKind,
+    TOOL_IPC_MAX_LINE_BYTES, ToolLaunchRequest,
+};

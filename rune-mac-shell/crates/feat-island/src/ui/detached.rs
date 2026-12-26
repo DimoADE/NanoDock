@@ -428,6 +428,13 @@ fn render_detached_body(s: &DetachedIslandState) -> El {
     );
 
     if let Some(tree) = &s.tree {
+        if s.widget_id == "weather_air"
+            && let Some(nw) = super::pages::weather_nodelane::extract_nodelane_weather(tree)
+        {
+            let mut adapter = build_detached_card_adapter(s);
+            adapter.callbacks.on_widget_action = s.callbacks.on_widget_action.clone();
+            return super::pages::weather_nodelane::render_nodelane_weather_body(&adapter, &nw);
+        }
         let (widget_bg, surface_dark) =
             widget_background_for_island_style(s.style_mode, s.dark_mode);
         let widget_palette = resolve_widget_palette(
@@ -513,15 +520,43 @@ pub fn detached_island_view(s: &DetachedIslandState) -> El {
         s.album_accent_rgb,
     );
 
-    let inner = col()
-        .key(format!("detached-island-content-{}", s.widget_id))
-        .w_full()
-        .h_full()
-        .px(14.0)
-        .py(12.0)
-        .gap(8.0)
-        .child(render_detached_header(s))
-        .child(render_detached_body(s));
+    let detached_weather = (s.widget_id == "weather_air")
+        .then(|| s.tree.as_ref().and_then(super::pages::weather_nodelane::extract_nodelane_weather))
+        .flatten();
+    let inner = if let Some(nw) = detached_weather {
+        let mut adapter = build_detached_card_adapter(s);
+        adapter.callbacks.on_widget_action = s.callbacks.on_widget_action.clone();
+        el().key(format!("detached-island-content-{}", s.widget_id))
+            .w_full()
+            .h_full()
+            .clip_rounded(ISLAND_DETACHED_RADIUS_DIP)
+            .motion(Spring::NONE)
+            .child(super::pages::weather_nodelane::render_nodelane_weather_backdrop(
+                &nw,
+                s.reduce_transparency,
+            ))
+            .child(
+                col()
+                    .w_full()
+                    .h_full()
+                    .px(16.0)
+                    .py(14.0)
+                    .motion(Spring::NONE)
+                    .child(super::pages::weather_nodelane::render_nodelane_weather_body(
+                        &adapter, &nw,
+                    )),
+            )
+    } else {
+        col()
+            .key(format!("detached-island-content-{}", s.widget_id))
+            .w_full()
+            .h_full()
+            .px(14.0)
+            .py(12.0)
+            .gap(8.0)
+            .child(render_detached_header(s))
+            .child(render_detached_body(s))
+    };
 
     let card_base = el()
         .key(format!("detached-island-card-{}", s.widget_id))

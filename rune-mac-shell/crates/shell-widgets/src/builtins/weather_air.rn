@@ -151,136 +151,227 @@ fn hourly_col(key, hr_txt, sym, temp_val) {
     ])
 }
 
-fn island_matrix_header_col(is_daily) {
-    let r1 = if is_daily {
-        ::host::i18n::tr("当地日期", "當地日期", "Date")
-    } else {
-        ::host::i18n::tr("当地时间", "當地時間", "Time")
-    };
-    let r2 = ::host::i18n::tr("天气", "天氣", "Sky");
-    let r3 = if is_daily {
-        ::host::i18n::tr("最低气温", "最低氣溫", "Low")
-    } else {
-        ::host::i18n::tr("气温", "氣溫", "Temp")
-    };
-    let r4 = if is_daily {
-        ::host::i18n::tr("最高气温", "最高氣溫", "High")
-    } else {
-        ::host::i18n::tr("降水概率", "降水機率", "Rain %")
-    };
-    let r5 = if is_daily {
-        ::host::i18n::tr("降水概率", "降水機率", "Rain %")
-    } else {
-        ::host::i18n::tr("雨量 mm", "雨量 mm", "Rain mm")
-    };
-    ui::col("mh", 3.0, 0.0, "start", [
-        ui::text("mh1", r1, "micro", 11.0, "on_color"),
-        ui::text("mh2", r2, "micro", 11.0, "on_color"),
-        ui::text("mh3", r3, "micro", 11.0, #{ role: if is_daily { "accent" } else { "on_color" } }),
-        ui::text("mh4", r4, "micro", 11.0, #{ role: if is_daily { "warning" } else { "accent" } }),
-        ui::text("mh5", r5, "micro", 11.0, "on_color"),
-    ])
+fn parse_hhmm_frac(raw, fallback) {
+    let h = 0.0;
+    let m = 0.0;
+    let in_min = false;
+    let has_digit = false;
+    for ch in raw.chars() {
+        if ch == ':' {
+            in_min = true;
+            continue;
+        }
+        if ch >= '0' && ch <= '9' {
+            has_digit = true;
+            let d = match ch {
+                '0' => 0.0, '1' => 1.0, '2' => 2.0, '3' => 3.0, '4' => 4.0,
+                '5' => 5.0, '6' => 6.0, '7' => 7.0, '8' => 8.0, _ => 9.0,
+            };
+            if in_min {
+                m = m * 10.0 + d;
+            } else {
+                h = h * 10.0 + d;
+            }
+        }
+    }
+    if !has_digit {
+        return fallback;
+    }
+    let frac = (h * 60.0 + m) / 1440.0;
+    if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
 }
 
-fn island_detail_cell(key, title, val) {
-    ui::col(key, 2.0, 0.0, "start", [
-        ui::text(`${key}_k`, title, "micro", 11.0, "on_color"),
-        ui::text(`${key}_v`, val, "caption", 12.5, #{ role: "on_color", bold: true, tabular: true }),
-    ])
+fn wmo_scene_tag(code) {
+    if code <= 1 {
+        "clear"
+    } else if code == 2 {
+        "cloud"
+    } else if code == 3 {
+        "overcast"
+    } else if code >= 95 {
+        "storm"
+    } else if code == 38 || code >= 85 || (code >= 71 && code <= 77) {
+        "snow"
+    } else if code <= 48 {
+        "fog"
+    } else {
+        "rain"
+    }
 }
 
-fn render_island_expanded(wx, city, is_auto, temp, high, low, cond, w_icon, sky_bg, use_f) {
+fn format_daylight_duration(sr_txt, ss_txt) {
+    let sr_f = parse_hhmm_frac(sr_txt, -1.0);
+    let ss_f = parse_hhmm_frac(ss_txt, -1.0);
+    if sr_f < 0.0 || ss_f <= sr_f {
+        return "—";
+    }
+    let total_min = ((ss_f - sr_f) * 1440.0).round() as i64;
+    let hrs = total_min / 60;
+    let mins = total_min % 60;
+    let m2 = if mins < 10 { `0${mins}` } else { `${mins}` };
+    ::host::i18n::tr(`${hrs}时${m2}分`, `${hrs}時${m2}分`, `${hrs}h ${m2}m`)
+}
+
+fn render_island_expanded(wx, city, _is_auto, temp, high, low, cond, w_icon, sky_bg, use_f) {
     let feels = disp_temp(wx.feels_like_c, use_f);
     let feels_lbl = ::host::i18n::tr("体感", "體感", "Feels");
-    let lo_lbl = ::host::i18n::tr("最低", "最低", "Low");
-    let hi_lbl = ::host::i18n::tr("最高", "最高", "High");
+    let low_lbl = ::host::i18n::tr("最低", "最低", "Low");
+    let high_lbl = ::host::i18n::tr("最高", "最高", "High");
+    let hero_scene = wmo_scene_tag(wx.wmo_code);
+    let hero_day_flag = if wx.is_day { "1" } else { "0" };
     let span = (wx.high_c - wx.low_c) as f64;
-    let cur_pos = if span >= 1.0 { norm_01(wx.temp_c, wx.low_c, span) } else { 0.5 };
+    let cur_pos = if span > 0.0 {
+        norm_01(wx.temp_c, wx.low_c, span)
+    } else {
+        0.5
+    };
 
-    let header = ui::row("ie_hdr", 8.0, 0.0, "center", [
-        ui::icon("ico", w_icon, 30.0, "on_color"),
-        ui::col("ie_left", 1.5, 0.0, "start", [
-            ui::row("ie_ct", 5.0, 0.0, "center", [
-                ui::text("city", city, "headline", 14.5, #{ role: "on_color", bold: true }),
-                ui::text("temp", `${temp}°`, "title", 20.0, #{ role: "on_color", bold: true, tabular: true }),
-                ui::icon("pin", if is_auto { "location" } else { "pin" }, 11.0, "on_color"),
+    // NodeLane 1:1 Header: multicolor sky icon | City + Temp + Cond + Feels | Low/High + horizontal temp bar.
+    let hero_left = ui::row("nw_hero", 10.0, 0.0, "center", [
+        ui::icon(`nw_hero_${hero_scene}_${hero_day_flag}`, w_icon, 44.0, "on_color"),
+        ui::col("nw_meta", 2.0, 0.0, "start", [
+            ui::row("nw_title_row", 8.0, 0.0, "center", [
+                ui::text("nw_city", city, "title", 15.0, #{ role: "on_color", bold: true }),
+                ui::text("nw_temp", `${temp}°`, "display", 22.0, #{ role: "on_color", bold: true, tabular: true }),
             ]),
-            ui::row("ie_sub", 6.0, 0.0, "center", [
-                ui::text("cond", cond, "caption", 11.5, #{ role: "on_color", bold: true }),
-                ui::text("feels", `${feels_lbl} ${feels}°`, "micro", 11.0, #{ role: "on_color", tabular: true }),
+            ui::row("nw_cond_row", 6.0, 0.0, "center", [
+                ui::text("nw_cond", cond, "caption", 11.5, #{ role: "on_color" }),
+                ui::text("nw_feels", `${feels_lbl} ${feels}°`, "caption", 11.5, #{ role: "accent", tabular: true }),
             ]),
         ]),
-        ui::spacer("ie_sp", 6.0),
-        ui::col("ie_rng", 3.0, 0.0, "stretch", [
-            ui::row("ie_hl", 8.0, 0.0, "center", [
-                ui::text("lo_t", `${lo_lbl} ${low}°`, "micro", 11.0, #{ role: "accent", bold: true, tabular: true }),
-                ui::spacer("hl_sp", 4.0),
-                ui::text("hi_t", `${hi_lbl} ${high}°`, "micro", 11.0, #{ role: "warning", bold: true, tabular: true }),
-            ]),
-            ui::temp_bar("tbar", 0.0, 1.0, cur_pos),
+    ]);
+
+    let range_right = ui::col("nw_range", 3.0, 0.0, "stretch", [
+        ui::row("nw_hl_lbl", 12.0, 0.0, "center", [
+            ui::text("nw_lo_k", low_lbl, "micro", 11.0, "accent"),
+            ui::spacer("nw_hl_sp1", 4.0),
+            ui::text("nw_hi_k", high_lbl, "micro", 11.0, "warning"),
         ]),
+        ui::row("nw_hl_val", 12.0, 0.0, "center", [
+            ui::text("nw_lo_v", `${low}°`, "caption", 13.0, #{ role: "on_color", bold: true, tabular: true }),
+            ui::spacer("nw_hl_sp2", 4.0),
+            ui::text("nw_hi_v", `${high}°`, "caption", 13.0, #{ role: "on_color", bold: true, tabular: true }),
+        ]),
+        ui::temp_bar("nw_range_bar", 0.0, 1.0, cur_pos),
+    ]);
+
+    let header = ui::row("nw_hdr", 8.0, 0.0, "center", [
+        hero_left,
+        ui::spacer("nw_hdr_sp", 4.0),
+        range_right,
     ]);
 
     let is_details = read_kv_str("island_details", "0") == "1";
     let is_daily = read_kv_str("island_mode", "hourly") == "daily";
 
     let body = if is_details {
-        ui::col("ie_det", 10.0, 2.0, "stretch", [
-            ui::row("det_r1", 8.0, 0.0, "start", [
-                island_detail_cell("d_wd", ::host::i18n::tr("风向", "風向", "Wind Dir"), `${wx.wind_dir}`),
-                island_detail_cell("d_ws", ::host::i18n::tr("风速", "風速", "Wind"), `${wx.wind_ms}`),
-                island_detail_cell("d_gs", ::host::i18n::tr("阵风", "陣風", "Gusts"), `${wx.gust_ms}`),
-                island_detail_cell("d_hm", ::host::i18n::tr("相对湿度", "相對濕度", "Humidity"), `${wx.humidity}%`),
+        let sr_txt = `${wx.sunrise}`;
+        let ss_txt = `${wx.sunset}`;
+        let sr_f = parse_hhmm_frac(sr_txt, 0.25);
+        let ss_f = parse_hhmm_frac(ss_txt, 0.77);
+        let now_f = parse_hhmm_frac(`${wx.updated_at}`, 0.52);
+        let day_len = format_daylight_duration(sr_txt, ss_txt);
+
+        ui::col("nw_det", 6.0, 0.0, "stretch", [
+            ui::temp_bar("nw_solar_bar", sr_f, ss_f, now_f),
+            ui::row("nw_sun_row", 6.0, 0.0, "center", [
+                ui::col("nw_d_sr", 1.0, 0.0, "center", [
+                    ui::text("nw_d_sr_k", ::host::i18n::tr("日出", "日出", "Sunrise"), "micro", 11.0, "secondary"),
+                    ui::text("nw_d_sr_v", sr_txt, "caption", 12.0, #{ role: "on_color", bold: true, tabular: true }),
+                ]),
+                ui::col("nw_d_dl", 1.0, 0.0, "center", [
+                    ui::text("nw_d_dl_k", ::host::i18n::tr("白昼时长", "白晝時長", "Daylight"), "micro", 11.0, "secondary"),
+                    ui::text("nw_d_dl_v", day_len, "caption", 12.0, #{ role: "on_color", bold: true, tabular: true }),
+                ]),
+                ui::col("nw_d_uv", 1.0, 0.0, "center", [
+                    ui::text("nw_d_uv_k", ::host::i18n::tr("紫外线指数", "紫外線指數", "UV Index"), "micro", 11.0, "secondary"),
+                    ui::text("nw_d_uv_v", `${wx.uv_text}`, "caption", 12.0, #{ role: "on_color", bold: true, tabular: true }),
+                ]),
+                ui::col("nw_d_ss", 1.0, 0.0, "center", [
+                    ui::text("nw_d_ss_k", ::host::i18n::tr("日落", "日落", "Sunset"), "micro", 11.0, "secondary"),
+                    ui::text("nw_d_ss_v", ss_txt, "caption", 12.0, #{ role: "on_color", bold: true, tabular: true }),
+                ]),
             ]),
-            ui::row("det_r2", 8.0, 0.0, "start", [
-                island_detail_cell("d_uv", ::host::i18n::tr("紫外线", "紫外線", "UV Index"), `${wx.uv_text}`),
-                island_detail_cell("d_vs", ::host::i18n::tr("能见度", "能見度", "Visibility"), `${wx.visibility_text}`),
-                island_detail_cell("d_sr", ::host::i18n::tr("日出", "日出", "Sunrise"), `${wx.sunrise}`),
-                island_detail_cell("d_ss", ::host::i18n::tr("日落", "日落", "Sunset"), `${wx.sunset}`),
+            ui::row("nw_obs_row", 6.0, 0.0, "center", [
+                ui::col("nw_d_wd", 1.0, 0.0, "center", [
+                    ui::text("nw_d_wd_k", `${wx.wind_dir}`, "micro", 11.0, "secondary"),
+                    ui::text("nw_d_wd_v", `${wx.wind_ms}`, "caption", 12.0, #{ role: "on_color", bold: true, tabular: true }),
+                ]),
+                ui::col("nw_d_hm", 1.0, 0.0, "center", [
+                    ui::text("nw_d_hm_k", ::host::i18n::tr("相对湿度", "相對濕度", "Humidity"), "micro", 11.0, "secondary"),
+                    ui::text("nw_d_hm_v", `${wx.humidity}%`, "caption", 12.0, #{ role: "on_color", bold: true, tabular: true }),
+                ]),
+                ui::col("nw_d_vs", 1.0, 0.0, "center", [
+                    ui::text("nw_d_vs_k", ::host::i18n::tr("能见度", "能見度", "Visibility"), "micro", 11.0, "secondary"),
+                    ui::text("nw_d_vs_v", `${wx.visibility_text}`, "caption", 12.0, #{ role: "on_color", bold: true, tabular: true }),
+                ]),
+                ui::col("nw_d_gs", 1.0, 0.0, "center", [
+                    ui::text("nw_d_gs_k", ::host::i18n::tr("阵风", "陣風", "Gusts"), "micro", 11.0, "secondary"),
+                    ui::text("nw_d_gs_v", `${wx.gust_ms}`, "caption", 12.0, #{ role: "on_color", bold: true, tabular: true }),
+                ]),
             ]),
         ])
     } else if is_daily {
-        let cols = [island_matrix_header_col(true)];
+        let cols = [
+            ui::col("nw_d_lbl", 3.0, 0.0, "center", [
+                ui::text("nw_d_r0", ::host::i18n::tr("当地日期", "當地日期", "Date"), "micro", 11.0, "secondary"),
+                ui::text("nw_d_r1", ::host::i18n::tr("天气", "天氣", "Sky"), "micro", 11.0, "secondary"),
+                ui::text("nw_d_r2", ::host::i18n::tr("最高气温", "最高氣溫", "High"), "micro", 11.0, "warning"),
+                ui::text("nw_d_r3", ::host::i18n::tr("最低气温", "最低氣溫", "Low"), "micro", 11.0, "accent"),
+                ui::text("nw_d_r4", ::host::i18n::tr("降水概率", "降水概率", "Precip"), "micro", 11.0, "accent"),
+            ]),
+        ];
         let cnt = wx.next_daily_dates.len();
         if cnt > 6 { cnt = 6; }
         let i = 0;
         while i < cnt {
             let dt = `${wx.next_daily_dates[i]}`;
             let sym = `${wx.next_daily_icons[i]}`;
+            let sc = if i < wx.next_daily_codes.len() { wmo_scene_tag(wx.next_daily_codes[i]) } else { "cloud" };
             let dlo = disp_temp(wx.next_daily_lows_c[i], use_f);
             let dhi = disp_temp(wx.next_daily_highs_c[i], use_f);
             let pop = wx.next_daily_pop[i];
-            cols.push(ui::col(`md${i}`, 3.0, 0.0, "center", [
-                ui::text(`md_t${i}`, dt, "micro", 11.0, #{ role: "on_color", tabular: true }),
-                ui::icon(`md_i${i}`, sym, 14.0, "on_color"),
-                ui::text(`md_l${i}`, `${dlo}°`, "micro", 11.0, #{ role: "accent", bold: true, tabular: true }),
-                ui::text(`md_h${i}`, `${dhi}°`, "micro", 11.0, #{ role: "warning", bold: true, tabular: true }),
-                ui::text(`md_p${i}`, `${pop}%`, "micro", 11.0, #{ role: "on_color", tabular: true }),
+            cols.push(ui::col(`nw_dc${i}`, 3.0, 0.0, "center", [
+                ui::text(`nw_dt${i}`, dt, "micro", 11.0, #{ role: "on_color", tabular: true }),
+                ui::icon(`ndi_${i}_${sc}_1`, sym, 18.0, "on_color"),
+                ui::text(`nw_dh${i}`, `${dhi}°`, "caption", 12.0, #{ role: "warning", bold: true, tabular: true }),
+                ui::text(`nw_dl${i}`, `${dlo}°`, "caption", 11.5, #{ role: "accent", bold: true, tabular: true }),
+                ui::text(`nw_dp${i}`, `${pop}%`, "micro", 11.0, #{ role: "on_color", tabular: true }),
             ]));
             i += 1;
         }
-        ui::row("ie_dmat", 4.0, 0.0, "center", cols)
+        ui::row("nw_dmat", 4.0, 0.0, "center", cols)
     } else {
-        let cols = [island_matrix_header_col(false)];
+        let cols = [
+            ui::col("nw_h_lbl", 3.0, 0.0, "center", [
+                ui::text("nw_h_r0", ::host::i18n::tr("当地时间", "當地時間", "Local"), "micro", 11.0, "secondary"),
+                ui::text("nw_h_r1", ::host::i18n::tr("天气", "天氣", "Sky"), "micro", 11.0, "secondary"),
+                ui::text("nw_h_r2", ::host::i18n::tr("气温", "氣溫", "Temp"), "micro", 11.0, "secondary"),
+                ui::text("nw_h_r3", ::host::i18n::tr("降水概率", "降水概率", "Precip"), "micro", 11.0, "accent"),
+                ui::text("nw_h_r4", ::host::i18n::tr("雨量 mm", "雨量 mm", "Rain mm"), "micro", 11.0, "secondary"),
+            ]),
+        ];
         let cnt = wx.next_hourly_labels.len();
         if cnt > 6 { cnt = 6; }
         let i = 0;
         while i < cnt {
             let tm = `${wx.next_hourly_labels[i]}`;
             let sym = `${wx.next_hourly_icons[i]}`;
+            let sc = if i < wx.next_hourly_codes.len() { wmo_scene_tag(wx.next_hourly_codes[i]) } else { "rain" };
+            let day_f = if i < wx.next_hourly_is_day.len() && wx.next_hourly_is_day[i] { "1" } else { "0" };
             let tv = disp_temp(wx.next_hourly_temps_c[i], use_f);
             let pop = wx.next_hourly_pop[i];
             let mm = `${wx.next_hourly_rain_mm[i]}`;
-            cols.push(ui::col(`mh_c${i}`, 3.0, 0.0, "center", [
-                ui::text(`mh_t${i}`, tm, "micro", 11.0, #{ role: "on_color", tabular: true }),
-                ui::icon(`mh_i${i}`, sym, 14.0, "on_color"),
-                ui::text(`mh_v${i}`, `${tv}°`, "micro", 11.0, #{ role: "on_color", bold: true, tabular: true }),
-                ui::text(`mh_p${i}`, `${pop}%`, "micro", 11.0, #{ role: "accent", bold: true, tabular: true }),
-                ui::text(`mh_r${i}`, mm, "micro", 11.0, #{ role: "on_color", tabular: true }),
+            cols.push(ui::col(`nw_hc${i}`, 3.0, 0.0, "center", [
+                ui::text(`nw_ht${i}`, tm, "micro", 11.0, #{ role: "on_color", tabular: true }),
+                ui::icon(`nhi_${i}_${sc}_${day_f}`, sym, 18.0, "on_color"),
+                ui::text(`nw_hv${i}`, `${tv}°`, "caption", 12.0, #{ role: "on_color", bold: true, tabular: true }),
+                ui::text(`nw_hp${i}`, `${pop}%`, "caption", 11.5, #{ role: "accent", bold: true, tabular: true }),
+                ui::text(`nw_hm${i}`, mm, "micro", 11.0, #{ role: "on_color", tabular: true }),
             ]));
             i += 1;
         }
-        ui::row("ie_hmat", 4.0, 0.0, "center", cols)
+        ui::row("nw_hmat", 4.0, 0.0, "center", cols)
     };
 
     let upd_lbl = ::host::i18n::tr(`${wx.updated_at} 更新`, `${wx.updated_at} 更新`, `Updated ${wx.updated_at}`);
@@ -290,32 +381,24 @@ fn render_island_expanded(wx, city, is_auto, temp, high, low, cond, w_icon, sky_
         ::host::i18n::tr("未来6天", "未來6天", "6-Day")
     };
     let detail_lbl = if is_details {
-        ::host::i18n::tr("返回预报", "返回預報", "Forecast")
+        ::host::i18n::tr("点按返回预报", "點按返回預報", "Tap for Forecast")
     } else {
-        ::host::i18n::tr("天气详情", "天氣詳情", "Details")
+        ::host::i18n::tr("点按预报看详情", "點按預報看詳情", "Tap for Details")
     };
 
-    let footer_items = [
-        ui::button("ie_ref", upd_lbl, "refresh_weather", "on_color", #{ symbol: "arrow.clockwise", min_w: 64.0, min_h: 24.0 }),
-    ];
-    if !is_details {
-        footer_items.push(
-            ui::button("ie_mode", switch_lbl, "toggle_daily", "on_color", #{ min_w: 58.0, min_h: 24.0 }),
-        );
-    }
-    footer_items.push(ui::spacer("ie_fsp", 4.0));
-    footer_items.push(
-        ui::button("ie_det_btn", detail_lbl, "toggle_details", "on_color", #{ min_w: 60.0, min_h: 24.0 }),
-    );
-    let footer = ui::row("ie_ftr", 6.0, 0.0, "center", footer_items);
+    let footer = ui::row("nw_ftr", 6.0, 0.0, "center", [
+        ui::button("nw_ref", upd_lbl, "refresh_weather", "on_color", #{ symbol: "arrow.clockwise", min_w: 74.0, min_h: 24.0 }),
+        ui::button("nw_mode", switch_lbl, "toggle_daily", "on_color", #{ min_w: 62.0, min_h: 24.0 }),
+        ui::spacer("nw_fsp", 4.0),
+        ui::button("nw_det_btn", detail_lbl, "toggle_details", "secondary", #{ min_w: 76.0, min_h: 24.0 }),
+    ]);
 
     ui::tree(
         sky_bg,
         600,
         0.92,
-        ui::col("ie", 7.0, 11.0, "stretch", [
+        ui::col("nw_root", 6.0, 4.0, "stretch", [
             header,
-            ui::divider("ie_div"),
             body,
             footer,
         ]),

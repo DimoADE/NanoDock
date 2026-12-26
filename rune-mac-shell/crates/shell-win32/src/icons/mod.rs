@@ -38,11 +38,11 @@ pub(crate) use extract::{
     raw_icon_opaque_max_dim as opaque_max_dim_for_icon,
 };
 pub use normalize::{
-    DEFAULT_ICON_SIZE, DEFAULT_PLACEHOLDER_ICON_SIZE, DOCK_ICON_SIZE, IconRgba,
-    SPOTLIGHT_ICON_SIZE, SQUIRCLE_EXPONENT, StraightIconRgba, WM_GETICON_TIMEOUT_MS,
-    bgra_to_premultiplied_rgba, decode_dual_bg_premultiplied_rgba, downscale_2x2_box_rgba,
-    downscale_icon_rgba_fast, normalize_icon_to_square, normalize_icon_to_square_native,
-    pad_rgba_to_square,
+    DEFAULT_ICON_SIZE, DEFAULT_PLACEHOLDER_ICON_SIZE, DOCK_ICON_COMPACT_SIZE, DOCK_ICON_SIZE,
+    IconRgba, SPOTLIGHT_ICON_SIZE, SQUIRCLE_EXPONENT, StraightIconRgba, WM_GETICON_TIMEOUT_MS,
+    bgra_to_premultiplied_rgba, decode_dual_bg_premultiplied_rgba, dock_icon_target_px,
+    downscale_2x2_box_rgba, downscale_icon_rgba_fast, normalize_icon_to_square,
+    normalize_icon_to_square_native, pad_rgba_to_square,
 };
 pub use tile_and_cache::{
     IconCache, NormalizedIconBatchOutput, RawIconBatchItem, apply_squircle_tile,

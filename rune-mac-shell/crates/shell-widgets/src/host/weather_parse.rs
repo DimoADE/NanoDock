@@ -85,6 +85,8 @@ pub(crate) struct ParsedWeatherForecast {
     pub hourly_icons: Vec<String>,
     pub next_hourly_labels: Vec<String>,
     pub next_hourly_icons: Vec<String>,
+    pub next_hourly_codes: Vec<i64>,
+    pub next_hourly_is_day: Vec<bool>,
     pub next_hourly_temps_c: Vec<i64>,
     pub next_hourly_pop: Vec<i64>,
     pub next_hourly_rain_mm: Vec<String>,
@@ -94,6 +96,7 @@ pub(crate) struct ParsedWeatherForecast {
     pub daily_lows_c: Vec<i64>,
     pub next_daily_dates: Vec<String>,
     pub next_daily_icons: Vec<String>,
+    pub next_daily_codes: Vec<i64>,
     pub next_daily_lows_c: Vec<i64>,
     pub next_daily_highs_c: Vec<i64>,
     pub next_daily_pop: Vec<i64>,
@@ -191,6 +194,12 @@ pub(crate) fn fallback_weather_forecast(
         hourly_icons: hourly_icons.clone(),
         next_hourly_labels,
         next_hourly_icons: hourly_icons,
+        next_hourly_codes: vec![80, 63, 80, 2, 1, 0],
+        next_hourly_is_day: if fallback_is_day {
+            vec![true, true, true, true, false, false]
+        } else {
+            vec![false, false, false, false, true, true]
+        },
         next_hourly_temps_c: vec![22, 22, 21, 20, 19, 18],
         next_hourly_pop: vec![15, 20, 30, 25, 15, 10],
         next_hourly_rain_mm: vec!["0.0", "0.0", "0.2", "0.1", "0.0", "0.0"]
@@ -221,6 +230,7 @@ pub(crate) fn fallback_weather_forecast(
             .into_iter()
             .map(str::to_string)
             .collect(),
+        next_daily_codes: vec![0, 61, 2, 0, 3, 2],
         next_daily_lows_c: vec![17, 14, 13, 15, 16, 15],
         next_daily_highs_c: vec![26, 21, 23, 25, 24, 26],
         next_daily_pop: vec![10, 75, 25, 15, 35, 20],
@@ -233,6 +243,8 @@ struct HourlyParsed {
     icons: Vec<String>,
     next_labels: Vec<String>,
     next_icons: Vec<String>,
+    next_codes: Vec<i64>,
+    next_is_day: Vec<bool>,
     next_temps_c: Vec<i64>,
     next_pop: Vec<i64>,
     next_rain_mm: Vec<String>,
@@ -248,6 +260,7 @@ struct DailyParsed {
     sunset: String,
     next_dates: Vec<String>,
     next_icons: Vec<String>,
+    next_codes: Vec<i64>,
     next_lows_c: Vec<i64>,
     next_highs_c: Vec<i64>,
     next_pop: Vec<i64>,
@@ -348,6 +361,8 @@ fn parse_hourly_weather(
 
     let mut next_labels = Vec::with_capacity(6);
     let mut next_icons = Vec::with_capacity(6);
+    let mut next_codes = Vec::with_capacity(6);
+    let mut next_is_day = Vec::with_capacity(6);
     let mut next_temps_c = Vec::with_capacity(6);
     let mut next_pop = Vec::with_capacity(6);
     let mut next_rain_mm = Vec::with_capacity(6);
@@ -388,6 +403,8 @@ fn parse_hourly_weather(
             .max(0.0);
         next_labels.push(lbl);
         next_icons.push(sym.to_string());
+        next_codes.push(h_code);
+        next_is_day.push(slot_day);
         next_temps_c.push(t_val);
         next_pop.push(pop);
         next_rain_mm.push(format!("{:.1}", (rain_v + shower_v).min(999.9)));
@@ -399,6 +416,8 @@ fn parse_hourly_weather(
         icons,
         next_labels,
         next_icons,
+        next_codes,
+        next_is_day,
         next_temps_c,
         next_pop,
         next_rain_mm,
@@ -465,6 +484,7 @@ fn parse_daily_weather(
 
     let mut next_dates = Vec::with_capacity(6);
     let mut next_icons = Vec::with_capacity(6);
+    let mut next_codes = Vec::with_capacity(6);
     let mut next_lows_c = Vec::with_capacity(6);
     let mut next_highs_c = Vec::with_capacity(6);
     let mut next_pop = Vec::with_capacity(6);
@@ -499,6 +519,7 @@ fn parse_daily_weather(
         let (_, sym, _, _) = wmo_weather_visuals(code, true, loc);
         next_dates.push(date_lbl);
         next_icons.push(sym.to_string());
+        next_codes.push(code);
         next_lows_c.push(lo.min(hi));
         next_highs_c.push(hi.max(lo));
         next_pop.push(pop);
@@ -513,6 +534,7 @@ fn parse_daily_weather(
         sunset,
         next_dates,
         next_icons,
+        next_codes,
         next_lows_c,
         next_highs_c,
         next_pop,
@@ -622,6 +644,8 @@ pub(crate) fn parse_open_meteo_forecast_for_locale(
         hourly_icons: hourly.icons,
         next_hourly_labels: hourly.next_labels,
         next_hourly_icons: hourly.next_icons,
+        next_hourly_codes: hourly.next_codes,
+        next_hourly_is_day: hourly.next_is_day,
         next_hourly_temps_c: hourly.next_temps_c,
         next_hourly_pop: hourly.next_pop,
         next_hourly_rain_mm: hourly.next_rain_mm,
@@ -631,6 +655,7 @@ pub(crate) fn parse_open_meteo_forecast_for_locale(
         daily_lows_c: daily.lows_c,
         next_daily_dates: daily.next_dates,
         next_daily_icons: daily.next_icons,
+        next_daily_codes: daily.next_codes,
         next_daily_lows_c: daily.next_lows_c,
         next_daily_highs_c: daily.next_highs_c,
         next_daily_pop: daily.next_pop,

@@ -386,6 +386,16 @@ impl IslandModuleHub {
             st.last_pushed_arc = Some(Arc::clone(&snap_arc));
         }
         let owned = (*snap_arc).clone();
+        if (owned.active_alert.is_some()
+            || owned.devices.im_unreads.iter().any(|e| e.unread_count > 0))
+            && let Some(cb) = self
+                .on_compact_idle_unshrink
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        {
+            cb();
+        }
         handle.update(move |ui_state, _| {
             ui_state.set_hub_snapshot(owned);
         });
@@ -505,6 +515,17 @@ impl IslandModuleHub {
         }
         if ui_vis || detached_perf || self.has_active_compact_alert() {
             self.push_snapshot_to_ui();
+        }
+        if ui_vis
+            && !self.is_headless
+            && !self.ui_expanded.load(Ordering::Acquire)
+            && let Some(cb) = self
+                .on_compact_idle_tick
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        {
+            cb(COORDINATOR_TICK_INTERVAL.as_secs_f32());
         }
     }
 }

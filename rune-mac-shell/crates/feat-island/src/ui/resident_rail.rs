@@ -9,7 +9,7 @@ use shell_ui::colors::{IslandPalette, island_rgb_color};
 use super::capsule::render_waveform_bars;
 use super::host_handlers::{island_main_drag, island_press};
 use super::im_wing::total_im_unread;
-use super::pet_face::render_pet_face_slot;
+use super::pet_render::render_pet_face_slot;
 use super::resident_bar::{
     badge_count_text, bt_device_tint_pct, expand_only, live_activity_icon, open_page_and_expand,
     privacy_dots, select_visible_vertical_slots, slot_label, tnum_text,

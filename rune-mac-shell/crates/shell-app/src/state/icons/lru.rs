@@ -55,10 +55,10 @@ impl SpotlightIconLru {
     }
 }
 
-/// Maximum number of cached straight-alpha `96x96` Apps Launcher tile icons held in memory.
-/// Sized comfortably above typical Start Menu catalogs (150–350 shortcuts) so reopening Apps
-/// Launcher hits cache with zero re-decoding while staying bounded via LRU eviction.
-pub(in crate::state) const APPS_LAUNCHER_ICON_CACHE_CAPACITY: usize = 512;
+/// Maximum number of cached Apps Launcher tile icons held in memory (5+ full 35-tile Launchpad
+/// pages, ~16 MB peak) so reopening Apps Launcher hits cache without re-decoding while staying
+/// strictly bounded via LRU eviction.
+pub(in crate::state) const APPS_LAUNCHER_ICON_CACHE_CAPACITY: usize = 192;
 
 pub(in crate::state) struct LauncherIconLru {
     entries: HashMap<String, LauncherIconEntry>,
@@ -75,7 +75,7 @@ enum LauncherIconStorage {
     Straight {
         width: u32,
         height: u32,
-        rgba: Vec<u8>,
+        rgba: Arc<[u8]>,
     },
 }
 
@@ -112,7 +112,7 @@ impl LauncherIconLru {
                 width,
                 height,
                 rgba,
-            } => Some((*width, *height, rgba.clone())),
+            } => Some((*width, *height, rgba.to_vec())),
         }
     }
 
@@ -133,7 +133,7 @@ impl LauncherIconLru {
         key: String,
         width: u32,
         height: u32,
-        rgba: Vec<u8>,
+        rgba: impl Into<Arc<[u8]>>,
         mips: Option<Arc<MipmapIconPayload>>,
     ) {
         self.clock = self.clock.wrapping_add(1);
@@ -153,7 +153,7 @@ impl LauncherIconLru {
             None => LauncherIconStorage::Straight {
                 width,
                 height,
-                rgba,
+                rgba: rgba.into(),
             },
         };
         self.entries.insert(

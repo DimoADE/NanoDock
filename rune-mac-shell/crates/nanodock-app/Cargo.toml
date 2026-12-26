@@ -31,6 +31,14 @@ full = [
     "feat-stage-manager",
     "feat-island",
 ]
+# Resident shell-only profile (Dock, MenuBar, CC/NC, Launcher, NanoIsland, DesktopWidgets,
+# StageManager). Heavy on-demand tools (Files/Archive/Sysmon/AppMgr/Search/Shot) are launched
+# out-of-process via sibling `nanodock-tools.exe` so closing a tool reclaims 100% OS memory.
+shell-only = [
+    "feat-widgets",
+    "feat-stage-manager",
+    "feat-island",
+]
 dev-tooling = ["shell-app/dev-tooling"]
 feat-archive = ["shell-app/feat-archive"]
 feat-appmgr = ["shell-app/feat-appmgr"]

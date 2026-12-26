@@ -1,7 +1,8 @@
 //! Multi-edge physical-pixel placement, auto-hide probe alignment, EdgeNotch flush detection,
 //! and frame-locked `HostBackdrop` / `WM_NCHITTEST` sync for [`NanoIslandController`].
 
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use rune::AppHandle;
 use shell_compositor::island_surface::{
@@ -12,7 +13,10 @@ use shell_compositor::island_surface::{
 use shell_compositor::{BackdropRegion, RectPx};
 use shell_win32::{DisplayDescriptor, get_cursor_pos_px};
 
-use crate::ui::{ISLAND_DETACHED_RADIUS_DIP, IslandPhase, IslandStyleMode, NanoIslandState};
+use crate::ui::{
+    ISLAND_COMPACT_IDLE_SHRINK_SECS, ISLAND_DETACHED_RADIUS_DIP, IslandPhase, IslandStyleMode,
+    NanoIslandState,
+};
 
 use super::bridge_api::IslandHostBridge;
 use super::config::{
@@ -81,6 +85,30 @@ pub(crate) const MAIN_WINDOW_SHADOW_PAD_DIP: f32 = 16.0;
 #[cfg(test)]
 pub(crate) const EDGE_NOTCH_MIN_PAD_DIP: f32 = 18.0;
 
+/// Controller-side mirror of NanoIsland's 30-second compact idle canvas shrink state.
+#[derive(Clone, Debug)]
+pub(super) struct CompactIdleState {
+    pub(super) shrunk: bool,
+    pub(super) elapsed_secs: f32,
+    pub(super) last_can_shrink: bool,
+    pub(super) last_compact_width_dip: Option<f32>,
+    pub(super) parked_compact_width_dip: Option<f32>,
+    pub(super) shrunk_flag: Arc<AtomicBool>,
+}
+
+impl Default for CompactIdleState {
+    fn default() -> Self {
+        Self {
+            shrunk: false,
+            elapsed_secs: 0.0,
+            last_can_shrink: true,
+            last_compact_width_dip: None,
+            parked_compact_width_dip: None,
+            shrunk_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
 /// Per-frame visual state snapshot read in `.on_frame_drawn` without re-locking Rune state.
 #[derive(Clone, Debug)]
 pub(crate) struct IslandFrameSnapshot {
@@ -95,6 +123,8 @@ pub(crate) struct IslandFrameSnapshot {
     pub(crate) alert_rect_dip: Option<[f32; 4]>,
     pub(crate) im_wing_rect_dip: Option<[f32; 4]>,
     pub(crate) animating_bounds: bool,
+    pub(crate) can_shrink_compact: bool,
+    pub(crate) compact_size_dip: (f32, f32),
 }
 
 impl IslandFrameSnapshot {
@@ -116,6 +146,8 @@ impl IslandFrameSnapshot {
             alert_rect_dip: st.alert_banner_rect_dip(st.canvas_size_dip.0, st.canvas_size_dip.1),
             im_wing_rect_dip: st.im_wing_rect_dip(st.canvas_size_dip.0, st.canvas_size_dip.1),
             animating_bounds: st.is_bounds_animating(),
+            can_shrink_compact: st.can_shrink_compact_canvas(),
+            compact_size_dip: st.compact_size_dip(),
         }
     }
 }
@@ -216,10 +248,23 @@ impl NanoIslandController {
         if !self.prefs.enabled {
             return;
         }
+        self.compact_idle.last_can_shrink = snap.can_shrink_compact;
         if snap.phase == IslandPhase::Compact && !snap.animating_bounds {
             self.cached_compact_rect_dip = Some(snap.capsule_rect_dip);
+            self.compact_idle.last_compact_width_dip = Some(snap.compact_size_dip.0);
         } else if snap.phase == IslandPhase::Expanded && !snap.animating_bounds {
             self.cached_expanded_rect_dip = Some(snap.capsule_rect_dip);
+        }
+        let width_drifted = self
+            .compact_idle
+            .parked_compact_width_dip
+            .is_some_and(|pw| (snap.compact_size_dip.0 - pw).abs() > 2.0);
+        if self.compact_idle.shrunk
+            && (!snap.can_shrink_compact || snap.phase != IslandPhase::Compact || width_drifted)
+        {
+            self.unshrink_compact_canvas(host);
+        } else if !snap.can_shrink_compact || snap.phase != IslandPhase::Compact {
+            self.compact_idle.elapsed_secs = 0.0;
         }
         let expanded_target = if snap.phase == IslandPhase::Expanded && snap.animating_bounds {
             let target = self
@@ -283,7 +328,9 @@ impl NanoIslandController {
 
         if self.bridge_session.is_none() && self.main_drag.is_none() && snap.phase != self.phase {
             self.on_phase_changed(snap.phase, host);
-        } else if !snap.animating_bounds && snap.phase == IslandPhase::Compact {
+        } else if !snap.animating_bounds
+            && matches!(snap.phase, IslandPhase::Compact | IslandPhase::Expanded)
+        {
             self.sync_menubar_avoidance(host);
         }
     }
@@ -597,18 +644,99 @@ impl NanoIslandController {
             }
             self.sync_hit_regions(&[target_hit]);
         }
+        let shrunk = self.compact_idle.shrunk && self.phase == IslandPhase::Compact;
         if let Some(h) = &self.island_handle {
             h.update(move |st, _| {
                 st.canvas_size_dip = canvas_dip;
                 st.menubar_safe_width_dip = safe_width_dip;
                 st.oled_shift_dip = oled_dip;
                 st.actually_flush = actually_flush;
+                st.compact_idle_shrunk = shrunk;
+                st.compact_idle_elapsed_secs = if shrunk {
+                    ISLAND_COMPACT_IDLE_SHRINK_SECS
+                } else {
+                    0.0
+                };
                 st.sync_compact_width_target(false);
             });
         }
         self.apply_main_bounds_px(rect_px, show);
         self.sync_top_edge_exclusion(host);
         self.refresh_cursor_hit_cache(host);
+    }
+
+    /// Returns the lock-free atomic flag mirrored with [`CompactIdleState::shrunk`].
+    pub(crate) fn compact_idle_shrunk_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.compact_idle.shrunk_flag)
+    }
+
+    /// Resets controller-side compact idle shrink bookkeeping without issuing an HWND resize.
+    #[inline]
+    pub(super) fn clear_compact_idle_state(&mut self) {
+        self.compact_idle.shrunk = false;
+        self.compact_idle.elapsed_secs = 0.0;
+        self.compact_idle.parked_compact_width_dip = None;
+        self.compact_idle.shrunk_flag.store(false, Ordering::Release);
+    }
+
+    /// Immediately restores the fixed main canvas if currently compact-idle-shrunk.
+    /// Returns `true` when the canvas transitioned from parked back to full fixed size.
+    pub(crate) fn unshrink_compact_canvas(&mut self, host: &dyn IslandHostBridge) -> bool {
+        self.compact_idle.elapsed_secs = 0.0;
+        if !self.compact_idle.shrunk {
+            return false;
+        }
+        self.compact_idle.shrunk = false;
+        self.compact_idle.parked_compact_width_dip = None;
+        self.compact_idle.shrunk_flag.store(false, Ordering::Release);
+        if self.should_be_visible()
+            && self.bridge_session.is_none()
+            && self.main_drag.is_none()
+        {
+            self.reposition_main_window(host, true);
+        } else if let Some(h) = &self.island_handle {
+            h.update(|st, _| {
+                let _ = st.reset_compact_idle_shrink();
+            });
+        }
+        true
+    }
+
+    /// Advances the 30-second compact idle canvas shrink timer from a low-frequency host tick.
+    /// Returns `true` when the HWND canvas transitioned between fixed and parked sizes.
+    pub(crate) fn advance_compact_idle(
+        &mut self,
+        dt_secs: f32,
+        host: &dyn IslandHostBridge,
+    ) -> bool {
+        let dt = if dt_secs.is_finite() {
+            dt_secs.max(0.0)
+        } else {
+            0.0
+        };
+        let eligible = self.should_be_visible()
+            && self.phase == IslandPhase::Compact
+            && self.bridge_session.is_none()
+            && self.main_drag.is_none()
+            && self.compact_idle.last_can_shrink
+            && self.last_polled_cursor_inside != Some(true)
+            && self.last_im_wing_rect_dip.is_none()
+            && self.last_alert_rect_dip.is_none();
+        if !eligible {
+            return self.unshrink_compact_canvas(host);
+        }
+        if self.compact_idle.shrunk {
+            return false;
+        }
+        self.compact_idle.elapsed_secs += dt;
+        if self.compact_idle.elapsed_secs < ISLAND_COMPACT_IDLE_SHRINK_SECS {
+            return false;
+        }
+        self.compact_idle.shrunk = true;
+        self.compact_idle.parked_compact_width_dip = self.compact_idle.last_compact_width_dip;
+        self.compact_idle.shrunk_flag.store(true, Ordering::Release);
+        self.reposition_main_window(host, true);
+        true
     }
 
     pub(super) fn resolve_target_monitor(
@@ -627,12 +755,14 @@ impl NanoIslandController {
             .or_else(|| topo.monitors().first().copied())
     }
 
-    /// Computes `(window_rect_px, menubar_safe_width_dip, actually_flush)` for the fixed generous
-    /// transparent main canvas on the resolved target monitor.
+    /// Computes `(window_rect_px, menubar_safe_width_dip, actually_flush)` for the main canvas on
+    /// the resolved target monitor: uses `fixed_canvas_size_dip()` across all normal transitions
+    /// and shrinks to `compact_parked_canvas_size_dip()` only when `compact_idle.shrunk` is active
+    /// in `IslandPhase::Compact`.
     pub(crate) fn compute_main_rect_px(
         &mut self,
         host: &dyn IslandHostBridge,
-        _phase: IslandPhase,
+        phase: IslandPhase,
     ) -> (RectPx, Option<f32>, bool) {
         let mon = self.resolve_target_monitor(host);
         let (hmon, is_primary, mon_bounds, work_area, dpi_scale) = match mon {
@@ -681,10 +811,16 @@ impl NanoIslandController {
         probe_state.config.scale_percent = self.effective_scale_percent();
         probe_state.menubar_safe_width_dip = safe_width_dip;
         probe_state.actually_flush = want_flush;
+        probe_state.phase = phase;
         probe_state.sync_compact_width_target(true);
+        if let Some(live_w) = self.compact_idle.last_compact_width_dip {
+            probe_state.compact_width_spring.snap(live_w);
+        }
+        probe_state.compact_idle_shrunk =
+            self.compact_idle.shrunk && phase == IslandPhase::Compact;
 
         let canvas_size_px = |st: &NanoIslandState| -> (i32, i32) {
-            let (canvas_w_dip, canvas_h_dip) = st.fixed_canvas_size_dip();
+            let (canvas_w_dip, canvas_h_dip) = st.effective_canvas_size_dip();
             let surf_w_px = ((canvas_w_dip * dpi_scale).ceil().max(1.0) as i32)
                 .min(mon_bounds.width().max(1));
             let surf_h_px = ((canvas_h_dip * dpi_scale).ceil().max(1.0) as i32)

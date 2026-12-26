@@ -97,6 +97,8 @@ pub struct NanoIslandState {
     pub bridge_drag: Option<IslandBridgeDragState>,
     pub waveform_phase: f32,
     pub canvas_size_dip: (f32, f32),
+    pub compact_idle_shrunk: bool,
+    pub compact_idle_elapsed_secs: f32,
     pub callbacks: IslandCallbacks,
     pub(super) last_poll_now: Option<f64>,
     last_wheel_flip_at: Option<f64>,
@@ -200,6 +202,8 @@ impl NanoIslandState {
             bridge_drag: None,
             waveform_phase: 0.0,
             canvas_size_dip: (420.0, 240.0),
+            compact_idle_shrunk: false,
+            compact_idle_elapsed_secs: 0.0,
             callbacks: IslandCallbacks::default(),
             last_poll_now: None,
             last_wheel_flip_at: None,
@@ -242,6 +246,7 @@ impl NanoIslandState {
     /// Hot-applies updated [`NanoIslandConfig`] while keeping `auto_hide` timers and
     /// `HiddenEdge` recovery immediately consistent at runtime.
     pub fn apply_config(&mut self, next: NanoIslandConfig) {
+        self.reset_compact_idle_shrink();
         let prev_auto_hide = self.config.auto_hide;
         let prev_delay = self.config.auto_hide_delay_secs;
         self.config = next;
@@ -317,6 +322,7 @@ impl NanoIslandState {
         self.fx.reset();
         self.resident_rotation_epoch = 0;
         self.resident_rotation_timer_secs = None;
+        self.reset_compact_idle_shrink();
     }
 
     /// Pauses hover-expand and auto-hide timers during an active main-island edge drag, and
@@ -324,6 +330,7 @@ impl NanoIslandState {
     pub fn set_main_dragging(&mut self, dragging: bool) {
         self.fx.drag_physics.set_dragging(dragging, self.reduce_motion);
         if dragging {
+            self.reset_compact_idle_shrink();
             self.hover_timer_secs = None;
             self.auto_hide_timer_secs = None;
             self.apply_hover_swell_target(0.0);
@@ -332,13 +339,9 @@ impl NanoIslandState {
         }
     }
 
-    /// Triggers an interactive happy smile & bounce reaction on the compact Nano Pet face.
-    pub fn poke_pet_face(&mut self) {
-        self.fx.pet.trigger_happy(self.reduce_motion);
-    }
-
     /// Toggles the Daozai-style "keep expanded" pin so moving the pointer away keeps the card open.
     pub fn toggle_keep_expanded(&mut self) {
+        self.reset_compact_idle_shrink();
         self.return_to_hidden_after_wake = false;
         self.wake_banner_timer_secs = None;
         self.keep_expanded = !self.keep_expanded;
@@ -358,6 +361,7 @@ impl NanoIslandState {
         {
             return false;
         }
+        self.reset_compact_idle_shrink();
         self.return_to_hidden_after_wake = false;
         self.wake_banner_timer_secs = None;
         let canonical = if page_id == ISLAND_PAGE_SHELF_CLIP {
@@ -452,9 +456,15 @@ impl NanoIslandState {
             self.reduce_motion,
         );
         self.fx
+            .pet
+            .observe_snapshot(&snapshot, im_total, self.reduce_motion);
+        self.fx
             .accent_fade
             .set_target(snapshot.album_accent_rgb, self.reduce_motion);
         self.fx.sync_daily_metrics(&snapshot, self.reduce_motion);
+        if snapshot.active_alert.is_some() || im_total > 0 {
+            self.reset_compact_idle_shrink();
+        }
         self.hub = snapshot;
         self.sync_compact_width_target(self.reduce_motion);
     }
@@ -538,7 +548,7 @@ impl NanoIslandState {
                 self.hub.daily.health_kind = *kind;
             }
             IslandAction::Daily(DailyAction::LogWater(_)) => {
-                self.fx.pet.trigger_happy(self.reduce_motion);
+                self.fx.pet.trigger_satisfied(self.reduce_motion);
             }
             IslandAction::Ai(AiAction::SetSubTab(tab)) => self.hub.ai.active_subtab = *tab,
             IslandAction::Sense(SenseAction::SetPerfSubTab(tab)) => {
@@ -743,6 +753,9 @@ impl NanoIslandState {
         if self.phase == next {
             return false;
         }
+        if next != IslandPhase::Compact {
+            self.reset_compact_idle_shrink();
+        }
         self.phase = next;
         if let Some(cb) = &self.callbacks.on_phase_changed {
             cb(next);
@@ -752,6 +765,7 @@ impl NanoIslandState {
 
     /// Handles pointer entering the island capsule or edge strip.
     pub fn on_pointer_enter(&mut self) {
+        self.reset_compact_idle_shrink();
         self.pointer_inside = true;
         self.leave_delay_secs = None;
         self.auto_hide_timer_secs = None;
@@ -775,6 +789,7 @@ impl NanoIslandState {
         if self.phase != IslandPhase::HiddenEdge || self.bridge_drag.is_some() {
             return false;
         }
+        self.reset_compact_idle_shrink();
         self.pointer_inside = true;
         self.leave_delay_secs = None;
         self.auto_hide_timer_secs = None;
@@ -902,6 +917,7 @@ impl NanoIslandState {
         {
             return;
         }
+        self.reset_compact_idle_shrink();
         self.hover_timer_secs = None;
         self.leave_delay_secs = None;
         self.return_to_hidden_after_wake = false;
@@ -940,6 +956,7 @@ impl NanoIslandState {
 
     /// Temporarily wakes the island from [`IslandPhase::HiddenEdge`] for `secs` seconds.
     pub fn wake_temporarily(&mut self, secs: f32) {
+        self.reset_compact_idle_shrink();
         let dur = if secs.is_finite() { secs.max(0.1) } else { 3.0 };
         if self.phase == IslandPhase::HiddenEdge {
             self.return_to_hidden_after_wake = true;
@@ -956,6 +973,7 @@ impl NanoIslandState {
     /// Displays a transient system HUD alert, waking cleanly from [`IslandPhase::HiddenEdge`]
     /// for `hud.expires_in_secs` and falling back once expired.
     pub fn trigger_system_hud(&mut self, mut hud: IslandSystemHudActivity) {
+        self.reset_compact_idle_shrink();
         let expires = if hud.expires_in_secs.is_finite() {
             hud.expires_in_secs.clamp(0.5, 15.0)
         } else {

@@ -6,6 +6,27 @@
 //! Provides symmetric `#[cfg(feature = "feat-capture")]` and `#[cfg(not(feature = "feat-capture"))]`
 //! entry points so `shell-app` compiles cleanly with or without `--features feat-capture`.
 
+fn shot_action_token(action: crate::state::ShotTriggerAction) -> &'static str {
+    match action {
+        crate::state::ShotTriggerAction::Capture => "capture",
+        crate::state::ShotTriggerAction::PinClipboard => "pin-clipboard",
+        crate::state::ShotTriggerAction::TogglePinsVisibility => "toggle-pins",
+        crate::state::ShotTriggerAction::RestoreClosedPin => "restore-pin",
+        crate::state::ShotTriggerAction::OpenHistory => "open-history",
+        crate::state::ShotTriggerAction::ToggleHistory => "toggle-history",
+        crate::state::ShotTriggerAction::ClearHistory => "clear-history",
+    }
+}
+
+fn try_launch_shot_external(action_token: &str) -> bool {
+    crate::features::tool_launcher::try_launch_for_active_runtime(
+        nano_shell_api::OutOfProcessToolKind::Shot,
+        |req| {
+            req.shot_action = Some(action_token.to_owned());
+        },
+    )
+}
+
 #[cfg(feature = "feat-capture")]
 mod enabled {
     use std::path::PathBuf;
@@ -461,6 +482,7 @@ mod enabled {
         runtime: &Arc<ShellRuntime>,
         toast_controller: Option<Arc<Mutex<ToastBannerController>>>,
     ) -> Option<Arc<NanoShotController>> {
+        crate::features::tool_launcher::bind_shell_runtime(runtime);
         if is_headless {
             return None;
         }
@@ -492,6 +514,9 @@ mod enabled {
 
     /// Starts an interactive multi-monitor region capture session.
     pub fn start_region_capture() {
+        if super::try_launch_shot_external("capture") {
+            return;
+        }
         if let Some(ctrl) = active_capture_controller() {
             ctrl.start_region_capture();
         }
@@ -506,6 +531,9 @@ mod enabled {
 
     /// Opens (or focuses & refreshes) the floating right-docked History rail.
     pub fn open_history_panel() {
+        if super::try_launch_shot_external("open-history") {
+            return;
+        }
         if let Some(ctrl) = active_capture_controller() {
             ctrl.open_history_panel();
         }
@@ -513,6 +541,9 @@ mod enabled {
 
     /// Toggles the floating right-docked History rail.
     pub fn toggle_history_panel() {
+        if super::try_launch_shot_external("toggle-history") {
+            return;
+        }
         if let Some(ctrl) = active_capture_controller() {
             ctrl.toggle_history_panel();
         }
@@ -535,6 +566,9 @@ mod enabled {
     /// Dispatches a [`ShotTriggerAction`] onto the mounted NanoShot controller, returning `true`
     /// when a live controller handled the action.
     pub fn try_trigger_shot_action(action: ShotTriggerAction) -> bool {
+        if super::try_launch_shot_external(super::shot_action_token(action)) {
+            return true;
+        }
         if let Some(ctrl) = active_capture_controller() {
             dispatch_shot_action(&ctrl, action);
             true
@@ -656,9 +690,10 @@ mod disabled {
 
     pub fn wire_capture_controller(
         _is_headless: bool,
-        _runtime: &Arc<ShellRuntime>,
+        runtime: &Arc<ShellRuntime>,
         _toast_controller: Option<Arc<Mutex<ToastBannerController>>>,
     ) -> Option<Arc<NanoShotController>> {
+        crate::features::tool_launcher::bind_shell_runtime(runtime);
         None
     }
 
@@ -671,16 +706,26 @@ mod disabled {
         false
     }
 
-    pub fn start_region_capture() {}
-    pub fn close_overlay() {}
-    pub fn open_history_panel() {}
-    pub fn toggle_history_panel() {}
-    pub fn close_history_panel() {}
-    pub fn clear_history() {}
-    pub fn try_trigger_shot_action(_action: ShotTriggerAction) -> bool {
-        false
+    pub fn start_region_capture() {
+        let _ = super::try_launch_shot_external("capture");
     }
-    pub fn trigger_shot_action(_action: ShotTriggerAction) {}
+    pub fn close_overlay() {}
+    pub fn open_history_panel() {
+        let _ = super::try_launch_shot_external("open-history");
+    }
+    pub fn toggle_history_panel() {
+        let _ = super::try_launch_shot_external("toggle-history");
+    }
+    pub fn close_history_panel() {}
+    pub fn clear_history() {
+        let _ = super::try_launch_shot_external("clear-history");
+    }
+    pub fn try_trigger_shot_action(action: ShotTriggerAction) -> bool {
+        super::try_launch_shot_external(super::shot_action_token(action))
+    }
+    pub fn trigger_shot_action(action: ShotTriggerAction) {
+        let _ = try_trigger_shot_action(action);
+    }
     pub fn try_handle_toast_click(_id: u32) -> bool {
         false
     }

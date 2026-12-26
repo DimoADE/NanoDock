@@ -214,9 +214,10 @@ pub(super) fn render_external_drag_preview(
 
     if preview.merge_target_card_id.is_none() {
         let (slot_fill, slot_border) = widget_drop_slot_colors(state.dark);
+        let (sx, sy) = state.work_to_surface_dip(preview.snapped_x, preview.snapped_y);
         layer = layer.child(
             el().key("widget-external-drop-slot")
-                .absolute(preview.snapped_x, preview.snapped_y)
+                .absolute(sx, sy)
                 .size(w, h)
                 .radius(outer_r)
                 .continuous_corners()
@@ -267,9 +268,10 @@ pub(super) fn render_external_drag_preview(
     } else {
         1.02
     };
+    let (lx, ly) = state.work_to_surface_dip(preview.live_x, preview.live_y);
     let float_card = float_body
         .key("widget-external-drag-ghost")
-        .absolute(preview.live_x, preview.live_y)
+        .absolute(lx, ly)
         .scale(scale)
         .shadow(16.0, 36.0, widget_card_shadow_color(state.dark, true))
         .shadow_outside();

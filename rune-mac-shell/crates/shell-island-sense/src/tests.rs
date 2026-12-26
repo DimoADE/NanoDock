@@ -759,6 +759,19 @@ fn im_exe_classification_and_broadened_app_id_matching() {
         classify_im_window_with_exe("SplashScreenWnd", "启动中", "Feishu.exe"),
         None
     );
+    // QQMusic shares Tencent's TXGuiFoundation window class and must NEVER be classified as QQ.
+    assert_eq!(
+        classify_im_window_with_exe("TXGuiFoundation", "QQ音乐", "QQMusic.exe"),
+        None
+    );
+    assert_eq!(
+        classify_im_window_with_exe("TXGuiFoundation", "周杰伦 - 晴天", "QQMusic.exe"),
+        None
+    );
+    assert_eq!(
+        classify_im_window_with_exe("TXGuiFoundation", "QQ", "QQ.exe"),
+        Some(ImAppKind::Qq)
+    );
 
     // Broadened classify_im_app_id matching without false positives.
     assert_eq!(classify_im_app_id("Weixin.exe", ""), Some(ImAppKind::WeChat));
@@ -779,7 +792,10 @@ fn im_exe_classification_and_broadened_app_id_matching() {
 
 #[test]
 fn im_window_flash_and_notification_ex_work_for_wechat4_and_qqnt() {
+    use std::time::{Duration, Instant};
+
     let mut monitor = ImMonitor::new(ImMonitorConfig::default());
+    let t0 = Instant::now();
 
     // Silent startup seeding with opaque AUMID + app_name sets unread without emitting alert.
     let seeded = monitor.ingest_notification_ex(
@@ -794,32 +810,55 @@ fn im_window_flash_and_notification_ex_work_for_wechat4_and_qqnt() {
     assert_eq!(monitor.unread_entries()[0].app, ImAppKind::WeChat);
     assert_eq!(monitor.unread_entries()[0].unread_count, 1);
 
-    // Taskbar flash from Weixin.exe (no `(N)` in title) creates HWND-backed entry & alert.
+    // Taskbar flash from Weixin.exe (no `(N)` in title) creates HWND-backed entry & alert,
+    // labeled cleanly as "微信" (never "微信 #1") when only one WeChat instance exists.
     let flash1 = monitor
-        .ingest_window_flash(0x3001, "Weixin.exe", "微信")
+        .ingest_window_flash_at(0x3001, "Weixin.exe", "微信", 25384, t0)
         .expect("Weixin.exe flash should produce IM alert");
     assert_eq!(flash1.kind, IslandAlertKind::ImMessage);
+    assert_eq!(flash1.title, "微信");
     assert_eq!(flash1.action_label.as_deref(), Some("切到窗口"));
     assert_eq!(
         flash1.action_payload.as_deref(),
         Some(&format!("focus_im:{}", 0x3001usize)[..])
     );
 
-    // Second flash on same HWND increments unread_count.
+    // Continuous `FLASHW_TIMERNOFG` blink pulses every 500ms for 6 seconds (12 pulses) must
+    // coalesce into the same flash session without incrementing unread or emitting repeat toasts.
+    for tick in 1..=12u64 {
+        let pulse_at = t0 + Duration::from_millis(tick * 500);
+        assert!(
+            monitor
+                .ingest_window_flash_at(0x3001, "Weixin.exe", "微信", 25384, pulse_at)
+                .is_none(),
+            "continuous blink pulse #{tick} must be coalesced"
+        );
+    }
+
+    // A genuinely separate flash arriving after a quiet gap >= FLASH_BURST_QUIET_GAP increments.
     let flash2 = monitor
-        .ingest_window_flash(0x3001, "Weixin.exe", "微信")
-        .expect("second flash should increment unread");
+        .ingest_window_flash_at(
+            0x3001,
+            "Weixin.exe",
+            "微信",
+            25384,
+            t0 + Duration::from_secs(20),
+        )
+        .expect("second flash after quiet gap should increment unread");
     assert!(flash2.body.contains("2 条未读消息"));
 
     // Subsequent window poll with WeChat still background (title still "微信") keeps unread = 2.
-    let poll_alerts = monitor.reconcile_windows(&[ImWindowSample {
-        hwnd: 0x3001,
-        app: ImAppKind::WeChat,
-        class_name: "Qt51514QWindowIcon".to_owned(),
-        title: "微信".to_owned(),
-        is_foreground: false,
-        is_iconic: false,
-    }]);
+    let poll_alerts = monitor.reconcile_windows_with_pids(&[(
+        25384,
+        ImWindowSample {
+            hwnd: 0x3001,
+            app: ImAppKind::WeChat,
+            class_name: "Qt51514QWindowIcon".to_owned(),
+            title: "微信".to_owned(),
+            is_foreground: false,
+            is_iconic: false,
+        },
+    )]);
     assert!(poll_alerts.is_empty());
     let wechat_win = monitor
         .unread_entries()
@@ -827,26 +866,175 @@ fn im_window_flash_and_notification_ex_work_for_wechat4_and_qqnt() {
         .find(|e| e.target_hwnd == 0x3001)
         .expect("flash-backed WeChat entry should persist across polls");
     assert_eq!(wechat_win.unread_count, 2);
+    assert_eq!(wechat_win.account_label, "微信");
 
-    // Focusing the window clears unread, and flashing while foreground is ignored.
-    let _ = monitor.reconcile_windows(&[ImWindowSample {
-        hwnd: 0x3001,
-        app: ImAppKind::WeChat,
-        class_name: "Qt51514QWindowIcon".to_owned(),
-        title: "微信".to_owned(),
-        is_foreground: true,
-        is_iconic: false,
-    }]);
+    // Focusing the window clears BOTH the window-backed entry AND any standalone `wechat:notif`,
+    // and flashing while foreground is ignored.
+    let _ = monitor.reconcile_windows_with_pids(&[(
+        25384,
+        ImWindowSample {
+            hwnd: 0x3001,
+            app: ImAppKind::WeChat,
+            class_name: "Qt51514QWindowIcon".to_owned(),
+            title: "微信".to_owned(),
+            is_foreground: true,
+            is_iconic: false,
+        },
+    )]);
+    assert!(
+        monitor.unread_entries().is_empty(),
+        "focusing WeChat must clear both window and wechat:notif entries"
+    );
     assert!(
         monitor
-            .unread_entries()
-            .into_iter()
-            .all(|e| e.target_hwnd != 0x3001)
+            .ingest_window_flash_at(
+                0x3001,
+                "Weixin.exe",
+                "微信",
+                25384,
+                t0 + Duration::from_secs(30),
+            )
+            .is_none()
     );
-    assert!(monitor.ingest_window_flash(0x3001, "Weixin.exe", "微信").is_none());
 
     // Non-IM flash is ignored.
     assert!(monitor.ingest_window_flash(0x9999, "notepad.exe", "notes.txt").is_none());
+}
+
+#[test]
+fn single_wechat_account_never_shows_account_slot_or_duplicates_across_hwnds() {
+    use std::time::{Duration, Instant};
+
+    let mut monitor = ImMonitor::new(ImMonitorConfig::default());
+    let t0 = Instant::now();
+
+    // 1. Multiple windows of the SAME WeChat PID (main + helper/popout) collapse into ONE entry.
+    let _ = monitor.reconcile_windows_with_pids(&[
+        (
+            25384,
+            ImWindowSample {
+                hwnd: 0x1C0862,
+                app: ImAppKind::WeChat,
+                class_name: "Qt51514QWindowIcon".to_owned(),
+                title: "微信".to_owned(),
+                is_foreground: false,
+                is_iconic: true,
+            },
+        ),
+        (
+            25384,
+            ImWindowSample {
+                hwnd: 0x640742,
+                app: ImAppKind::WeChat,
+                class_name: "Qt51514QWindowIcon".to_owned(),
+                title: "Weixin".to_owned(),
+                is_foreground: false,
+                is_iconic: false,
+            },
+        ),
+    ]);
+    assert_eq!(monitor.tracked_windows().len(), 1);
+    assert_eq!(monitor.tracked_windows()[0].account_label, "微信");
+
+    // 2. Flash on main HWND + flash on sibling HWND of same PID stay on the single account.
+    let alert = monitor
+        .ingest_window_flash_at(0x1C0862, "Weixin.exe", "微信", 25384, t0)
+        .expect("initial WeChat flash alerts once");
+    assert_eq!(alert.title, "微信");
+    assert!(
+        monitor
+            .ingest_window_flash_at(
+                0x640742,
+                "Weixin.exe",
+                "Weixin",
+                25384,
+                t0 + Duration::from_millis(600),
+            )
+            .is_none(),
+        "sibling HWND flash of same PID must coalesce into the same single account"
+    );
+    assert_eq!(monitor.unread_entries().len(), 1);
+    assert_eq!(monitor.unread_entries()[0].unread_count, 1);
+
+    // 3. Closing to tray (HWND switches to tray host under same PID) migrates without `#2`.
+    let _ = monitor.reconcile_windows_with_pids(&[(
+        25384,
+        ImWindowSample {
+            hwnd: 0x3A07F6,
+            app: ImAppKind::WeChat,
+            class_name: "Qt51514WxTrayIconMessageWindowClass".to_owned(),
+            title: "微信".to_owned(),
+            is_foreground: false,
+            is_iconic: true,
+        },
+    )]);
+    assert_eq!(monitor.unread_entries().len(), 1);
+    assert_eq!(monitor.unread_entries()[0].account_label, "微信");
+    assert_eq!(monitor.unread_entries()[0].target_hwnd, 0x3A07F6);
+
+    // 4. Reopening WeChat into a fresh HWND under same PID keeps label "微信" and clears on focus.
+    let _ = monitor.reconcile_windows_with_pids(&[(
+        25384,
+        ImWindowSample {
+            hwnd: 0x2D0999,
+            app: ImAppKind::WeChat,
+            class_name: "Qt51514QWindowIcon".to_owned(),
+            title: "微信".to_owned(),
+            is_foreground: true,
+            is_iconic: false,
+        },
+    )]);
+    assert!(monitor.unread_entries().is_empty());
+    assert_eq!(monitor.tracked_windows().len(), 1);
+    assert_eq!(monitor.tracked_windows()[0].account_label, "微信");
+
+    // 5. Only when two DISTINCT WeChat PIDs run concurrently do `#1`/`#2` labels appear, and
+    //    closing the second instance strips `#1` back to plain "微信".
+    let _ = monitor.reconcile_windows_with_pids(&[
+        (
+            25384,
+            ImWindowSample {
+                hwnd: 0x2D0999,
+                app: ImAppKind::WeChat,
+                class_name: "Qt51514QWindowIcon".to_owned(),
+                title: "微信".to_owned(),
+                is_foreground: false,
+                is_iconic: false,
+            },
+        ),
+        (
+            99999,
+            ImWindowSample {
+                hwnd: 0x555500,
+                app: ImAppKind::WeChat,
+                class_name: "Qt51514QWindowIcon".to_owned(),
+                title: "微信".to_owned(),
+                is_foreground: false,
+                is_iconic: false,
+            },
+        ),
+    ]);
+    let two_labels: Vec<String> = monitor
+        .tracked_windows()
+        .into_iter()
+        .map(|w| w.account_label)
+        .collect();
+    assert!(two_labels.contains(&"微信 #1".to_owned()));
+    assert!(two_labels.contains(&"微信 #2".to_owned()));
+
+    let _ = monitor.reconcile_windows_with_pids(&[(
+        25384,
+        ImWindowSample {
+            hwnd: 0x2D0999,
+            app: ImAppKind::WeChat,
+            class_name: "Qt51514QWindowIcon".to_owned(),
+            title: "微信".to_owned(),
+            is_foreground: false,
+            is_iconic: false,
+        },
+    )]);
+    assert_eq!(monitor.tracked_windows().len(), 1);
+    assert_eq!(monitor.tracked_windows()[0].account_label, "微信");
 }
 
 #[test]

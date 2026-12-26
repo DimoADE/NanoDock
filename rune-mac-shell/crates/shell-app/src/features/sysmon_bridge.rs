@@ -8,6 +8,15 @@
 //! MenuBar telemetry capsule automatically. Never stores type-erased `dyn Any` inside
 //! `ShellRuntime.hooks.monitor_service_ctrl`.
 
+fn try_launch_sysmon_external(tab_index: Option<usize>) -> bool {
+    crate::features::tool_launcher::try_launch_for_active_runtime(
+        nano_shell_api::OutOfProcessToolKind::Sysmon,
+        |req| {
+            req.tab_index = tab_index;
+        },
+    )
+}
+
 #[cfg(feature = "feat-sysmon")]
 mod enabled {
     use std::path::PathBuf;
@@ -297,6 +306,7 @@ mod enabled {
         visible: bool,
         open_on_start: bool,
     ) -> (AnyWindowSpec, Arc<SysmonFeature>) {
+        crate::features::tool_launcher::bind_shell_runtime(runtime);
         let bridge: Arc<dyn SysmonHostBridge> =
             Arc::new(ShellRuntimeSysmonBridge::new(Arc::clone(runtime)));
         let (spec, host) = crate_build_monitor(
@@ -415,6 +425,10 @@ mod enabled {
 
     /// Opens or focuses NanoMonitor using the configured open behavior.
     pub fn open_monitor_window(tab: Option<MonitorTab>) {
+        let tab_idx = tab.and_then(|t| MonitorTab::ALL.iter().position(|&item| item == t));
+        if super::try_launch_sysmon_external(tab_idx) {
+            return;
+        }
         if let Some(host) = active_sysmon_host() {
             host.open_window(tab);
         }
@@ -422,6 +436,10 @@ mod enabled {
 
     /// Explicitly opens a new standalone NanoMonitor window.
     pub fn open_new_monitor_window(tab: Option<MonitorTab>) {
+        let tab_idx = tab.and_then(|t| MonitorTab::ALL.iter().position(|&item| item == t));
+        if super::try_launch_sysmon_external(tab_idx) {
+            return;
+        }
         if let Some(host) = active_sysmon_host() {
             host.open_new_window(tab);
         }
@@ -429,6 +447,9 @@ mod enabled {
 
     /// Feature-symmetric window opener accepting an optional zero-based tab index (`0..=10`).
     pub fn open_monitor_window_by_index(tab_index: Option<u32>, force_new: bool) {
+        if super::try_launch_sysmon_external(tab_index.map(|idx| idx as usize)) {
+            return;
+        }
         let tab = tab_index.map(tab_from_pref_index);
         if force_new {
             open_new_monitor_window(tab);
@@ -558,10 +579,11 @@ mod disabled {
     use crate::state::ShellRuntime;
 
     pub fn build_monitor_windows(
-        _runtime: &Arc<ShellRuntime>,
+        runtime: &Arc<ShellRuntime>,
         _visible: bool,
         _open_on_start: bool,
     ) -> Vec<AnyWindowSpec> {
+        crate::features::tool_launcher::bind_shell_runtime(runtime);
         Vec::new()
     }
 
@@ -587,7 +609,9 @@ mod disabled {
 
     pub fn set_menubar_telemetry_enabled(_enabled: bool) {}
 
-    pub fn open_monitor_window_by_index(_tab_index: Option<u32>, _force_new: bool) {}
+    pub fn open_monitor_window_by_index(tab_index: Option<u32>, _force_new: bool) {
+        let _ = super::try_launch_sysmon_external(tab_index.map(|idx| idx as usize));
+    }
 
     pub fn sync_monitor_appearance(
         _dark: bool,

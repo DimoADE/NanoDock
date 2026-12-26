@@ -297,6 +297,8 @@ fn forecast_to_rune_object(status: &str, is_loading: bool, d: &ParsedWeatherFore
     obj_insert(&mut obj, "hourly_icons", vec_str_rune(&d.hourly_icons));
     obj_insert(&mut obj, "next_hourly_labels", vec_str_rune(&d.next_hourly_labels));
     obj_insert(&mut obj, "next_hourly_icons", vec_str_rune(&d.next_hourly_icons));
+    obj_insert(&mut obj, "next_hourly_codes", vec_i64_rune(&d.next_hourly_codes));
+    obj_insert(&mut obj, "next_hourly_is_day", vec_bool_rune(&d.next_hourly_is_day));
     obj_insert(&mut obj, "next_hourly_temps_c", vec_i64_rune(&d.next_hourly_temps_c));
     obj_insert(&mut obj, "next_hourly_pop", vec_i64_rune(&d.next_hourly_pop));
     obj_insert(&mut obj, "next_hourly_rain_mm", vec_str_rune(&d.next_hourly_rain_mm));
@@ -306,10 +308,19 @@ fn forecast_to_rune_object(status: &str, is_loading: bool, d: &ParsedWeatherFore
     obj_insert(&mut obj, "daily_lows_c", vec_i64_rune(&d.daily_lows_c));
     obj_insert(&mut obj, "next_daily_dates", vec_str_rune(&d.next_daily_dates));
     obj_insert(&mut obj, "next_daily_icons", vec_str_rune(&d.next_daily_icons));
+    obj_insert(&mut obj, "next_daily_codes", vec_i64_rune(&d.next_daily_codes));
     obj_insert(&mut obj, "next_daily_lows_c", vec_i64_rune(&d.next_daily_lows_c));
     obj_insert(&mut obj, "next_daily_highs_c", vec_i64_rune(&d.next_daily_highs_c));
     obj_insert(&mut obj, "next_daily_pop", vec_i64_rune(&d.next_daily_pop));
     obj
+}
+
+fn vec_bool_rune(items: &[bool]) -> RuneVec {
+    let mut v = RuneVec::new();
+    for &item in items {
+        vec_push(&mut v, item);
+    }
+    v
 }
 
 fn vec_i64_rune(items: &[i64]) -> RuneVec {

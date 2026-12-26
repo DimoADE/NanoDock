@@ -1296,3 +1296,200 @@ fn file_drag_auto_expands_shelf_only_when_enabled_and_handles_leave_vs_drop() {
         assert!(st.leave_delay_secs.is_none());
     });
 }
+
+#[test]
+fn unconfigured_islands_show_quick_config_cta_and_expired_otp_hides_split_card() {
+    use std::sync::{Arc, Mutex};
+    use shell_island_core::OtpCard;
+
+    let opened: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let opened_cb = Arc::clone(&opened);
+
+    let mut s = NanoIslandState::new(NanoIslandConfig::default());
+    s.set_v2_config(NanoIslandV2Config::all_enabled());
+    s.callbacks.on_open_module_config = Some(Arc::new(move |page_id| {
+        opened_cb.lock().unwrap().push(page_id);
+    }));
+    s.phase = IslandPhase::Expanded;
+    s.expand_progress.snap(1.0);
+    let (cw, ch) = s.fixed_canvas_size_dip();
+    s.canvas_size_dip = (cw, ch);
+
+    // 1. Unconfigured Mail shows "island-mail-setup-btn" and hides expired/masked OTP card.
+    s.active_tab_widget_id = Some(ISLAND_PAGE_MAIL.into());
+    s.hub.mail.connected_accounts = 0;
+    s.hub.mail.active_otp = Some(OtpCard {
+        mail_id: "acc1:1".into(),
+        account_id: "acc1".into(),
+        code: "123456".into(),
+        sender: "GitHub".into(),
+        subject: "Verify".into(),
+        received_unix_secs: 0,
+        auto_hide_remaining_secs: 0,
+        masked: true,
+    });
+    let mut rt = rune::Runtime::new(
+        s,
+        nano_island_window_view,
+        (cw, ch),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("island-mail-otp-card").is_none(), "masked/expired OTP must NOT stay stuck on screen");
+    assert!(rt.find("island-mail-setup-btn").is_some(), "unconfigured mail quick-config button");
+    rt.click("island-mail-setup-btn");
+    rt.frame(0.016);
+
+    // 2. Unconfigured AI Quota shows "island-ai-quota-setup-btn" and dispatches its page ID.
+    rt.update(|st, _| {
+        st.active_tab_widget_id = Some(ISLAND_PAGE_AI_QUOTA.into());
+        st.hub.ai.quotas.clear();
+    });
+    rt.frame(0.016);
+    assert!(rt.find("island-ai-quota-setup-btn").is_some(), "unconfigured AI quick-config button");
+    rt.click("island-ai-quota-setup-btn");
+    rt.frame(0.016);
+
+    let log = opened.lock().unwrap().clone();
+    assert_eq!(log, vec![ISLAND_PAGE_MAIL.to_owned(), ISLAND_PAGE_AI_QUOTA.to_owned()]);
+}
+
+#[test]
+fn expand_animation_pins_inner_content_with_zero_jitter_across_all_docks_and_overshoot() {
+    use super::bridge_layer::{
+        MorphFrame, compute_compact_layer_geom, compute_expanded_layer_geom,
+    };
+
+    for shape in [IslandShapeStyle::Capsule, IslandShapeStyle::EdgeNotch] {
+        for dock in [
+            IslandDockMode::TopMenubarFusion,
+            IslandDockMode::TopFloating,
+            IslandDockMode::BottomEdge,
+            IslandDockMode::LeftVertical,
+            IslandDockMode::RightVertical,
+        ] {
+            let aligns = if dock.is_vertical() {
+                &[IslandAlign::Center][..]
+            } else {
+                &[IslandAlign::Left, IslandAlign::Center, IslandAlign::Right][..]
+            };
+            for &align in aligns {
+                let mut s = NanoIslandState::new(NanoIslandConfig {
+                    shape_style: shape,
+                    dock_mode: dock,
+                    horizontal_align: align,
+                    ..Default::default()
+                });
+                s.set_v2_config(NanoIslandV2Config::all_enabled());
+                s.sync_compact_width_target(true);
+                let (cw, ch) = s.fixed_canvas_size_dip();
+                s.canvas_size_dip = (cw, ch);
+                s.hover_swell.snap(0.75);
+
+                let settled_exp = s.settled_expanded_rect_dip(cw, ch);
+                let settled_com = s.settled_compact_rect_dip(cw, ch);
+
+                s.toggle_expand();
+                assert_eq!(s.phase, IslandPhase::Expanded);
+
+                let mut prev_exp_opacity = 0.0_f32;
+                let mut saw_w_overshoot = false;
+                let mut saw_h_overshoot = false;
+                let mut saw_visible_expanded = false;
+
+                for frame in 0..120 {
+                    let res = s.step(1.0 / 60.0);
+                    let shell = s.current_capsule_rect_dip(cw, ch);
+                    let m = MorphFrame::compute(&s, shell);
+                    let (exp_rect, exp_scale) = compute_expanded_layer_geom(&s, m);
+                    let (com_rect, com_scale) = compute_compact_layer_geom(&s, m);
+
+                    if s.expand_progress.value() > 1.005 {
+                        saw_w_overshoot = true;
+                    }
+                    if s.expand_height_progress.value() > 1.005 {
+                        saw_h_overshoot = true;
+                    }
+
+                    // Expanded layer must remain rock-steady in canvas space across every frame
+                    // (including width/height spring overshoot frames) with 1.0x scale & zero reflow.
+                    let canvas_x = shell[0] + exp_rect[0];
+                    let canvas_y = shell[1] + exp_rect[1];
+                    assert!(
+                        (canvas_x - settled_exp[0]).abs() < 1e-3
+                            && (canvas_y - settled_exp[1]).abs() < 1e-3,
+                        "frame {frame} ({shape:?}/{dock:?}/{align:?}): expanded canvas origin ({canvas_x}, {canvas_y}) drifted from settled ({}, {})",
+                        settled_exp[0],
+                        settled_exp[1]
+                    );
+                    assert!(
+                        (exp_rect[2] - settled_exp[2]).abs() < 1e-3
+                            && (exp_rect[3] - settled_exp[3]).abs() < 1e-3,
+                        "frame {frame}: expanded size ({}, {}) reflowed from settled ({}, {})",
+                        exp_rect[2],
+                        exp_rect[3],
+                        settled_exp[2],
+                        settled_exp[3]
+                    );
+                    assert!((exp_scale - 1.0).abs() < 1e-6, "expanded content must never scale-jitter");
+                    assert!(
+                        m.expanded_opacity + 1e-5 >= prev_exp_opacity,
+                        "frame {frame}: expanded opacity dipped from {prev_exp_opacity} to {}",
+                        m.expanded_opacity
+                    );
+                    prev_exp_opacity = m.expanded_opacity;
+                    if m.show_expanded {
+                        saw_visible_expanded = true;
+                    }
+                    if s.expand_progress.value() > 1.005 || s.expand_height_progress.value() > 1.005
+                    {
+                        assert!(
+                            (m.expanded_opacity - 1.0).abs() < 1e-4,
+                            "frame {frame}: expanded opacity ({}) must be fully settled during shell overshoot",
+                            m.expanded_opacity
+                        );
+                    }
+
+                    // Compact layer stays pinned during expand fade-out with zero scale wobble.
+                    if m.show_compact && (m.expand_t > 0.005 || m.content_t > 0.005) {
+                        assert!(
+                            ((shell[0] + com_rect[0]) - settled_com[0]).abs() < 1e-3
+                                && ((shell[1] + com_rect[1]) - settled_com[1]).abs() < 1e-3,
+                            "frame {frame}: compact layer drifted during expand fade-out"
+                        );
+                        assert!((com_scale - 1.0).abs() < 1e-6);
+                    }
+
+                    if !res.needs_frame {
+                        break;
+                    }
+                }
+                assert!(saw_visible_expanded);
+                assert!(saw_w_overshoot, "outer shell width spring should keep elastic overshoot");
+                assert!(saw_h_overshoot, "outer shell height spring should keep elastic overshoot");
+
+                // Collapse keeps expanded content pinned while fading monotonically out.
+                s.collapse();
+                let mut prev_collapse_opacity = 1.0_f32;
+                for frame in 0..90 {
+                    let res = s.step(1.0 / 60.0);
+                    let shell = s.current_capsule_rect_dip(cw, ch);
+                    let m = MorphFrame::compute(&s, shell);
+                    let (exp_rect, exp_scale) = compute_expanded_layer_geom(&s, m);
+                    assert!(((shell[0] + exp_rect[0]) - settled_exp[0]).abs() < 1e-3);
+                    assert!(((shell[1] + exp_rect[1]) - settled_exp[1]).abs() < 1e-3);
+                    assert!((exp_scale - 1.0).abs() < 1e-6);
+                    assert!(
+                        m.expanded_opacity <= prev_collapse_opacity + 1e-5,
+                        "collapse frame {frame}: opacity bounced up from {prev_collapse_opacity} to {}",
+                        m.expanded_opacity
+                    );
+                    prev_collapse_opacity = m.expanded_opacity;
+                    if !res.needs_frame {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}

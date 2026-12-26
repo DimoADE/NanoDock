@@ -1,9 +1,7 @@
 use std::cmp::Reverse;
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fs;
-use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -14,17 +12,16 @@ use shell_widget_ir::{
     WidgetManifest, WidgetSize, WidgetStressKind, WidgetTree,
 };
 
-use crate::builtins::find_builtin_source;
-use crate::compiler::{CompiledWidget, compile_widget_source};
+use crate::compiled_cache::{
+    CompiledCache, CompiledCacheKey, MAX_COMPILED_CACHE_ENTRIES, paths_match,
+    resolve_or_compile_widget,
+};
+use crate::compiler::CompiledWidget;
 use crate::host::storage::namespace_key;
 use crate::host::{HostAction, HostLogBuffer, HostTelemetrySnapshot, SwrNetService, WidgetKvStore};
 use crate::sandbox::{SandboxEvalRequest, eval_with_vm_and_source};
 
 const HOT_RELOAD_DEBOUNCE: Duration = Duration::from_millis(100);
-const MAX_COMPILED_CACHE_ENTRIES: usize = 64;
-
-type CompiledCacheKey = (String, PathBuf, u64, bool);
-type CompiledCache = HashMap<CompiledCacheKey, Arc<CompiledWidget>>;
 
 /// Registration spec for mounting one widget instance on `widget-worker`.
 #[derive(Clone, Debug)]
@@ -94,6 +91,7 @@ struct InstanceSlot {
     last_published_gen: u64,
     wake_seq: u64,
     compiled: Option<Arc<CompiledWidget>>,
+    compiled_cache_key: Option<CompiledCacheKey>,
     kv_source_dir: Option<PathBuf>,
     vm: Option<rune_script::Vm>,
     compile_errors: Vec<WidgetCompileError>,
@@ -252,7 +250,7 @@ impl WorkerState {
             telemetry: Arc::new(HostTelemetrySnapshot::default()),
             kv_store,
             net_service,
-            compiled_cache: HashMap::new(),
+            compiled_cache: CompiledCache::new(),
             instances: HashMap::new(),
             active_instances: None,
             pending_mounts: Vec::new(),
@@ -390,6 +388,10 @@ fn process_command(
         WidgetCommand::Mount(spec) => mount_instance(state, spec, batch),
         WidgetCommand::Unmount(id) => {
             state.instances.remove(&id);
+            if state.compiled_cache.len() > MAX_COMPILED_CACHE_ENTRIES {
+                let protected = collect_mounted_cache_keys(&state.instances, None);
+                state.compiled_cache.prune_unprotected(&protected, None);
+            }
         }
         WidgetCommand::Resize { instance_id, size } => {
             resize_or_update_slot_settings(state, instance_id, Some(size), None, batch);
@@ -453,6 +455,13 @@ fn process_command(
                     .filter(|id| state.instances.get(id).is_some_and(|slot| slot.dirty_eval))
                     .collect(),
             };
+            // Hibernate inactive VMs to reclaim heap immediately while preserving `last_tree`
+            // for instant 0-ms Frame-0 display when un-occluded or reopened.
+            for (&id, slot) in state.instances.iter_mut() {
+                if !next_active.contains(&id) {
+                    slot.vm = None;
+                }
+            }
             state.active_instances = Some(next_active);
             for id in newly_activated {
                 eval_and_push_slot(state, id, None, None, batch);
@@ -492,6 +501,17 @@ fn handle_clear_kv(
     }
 }
 
+fn collect_mounted_cache_keys(
+    instances: &HashMap<u64, InstanceSlot>,
+    exclude_id: Option<u64>,
+) -> HashSet<CompiledCacheKey> {
+    instances
+        .iter()
+        .filter(|&(&id, _)| exclude_id != Some(id))
+        .filter_map(|(_, slot)| slot.compiled_cache_key.clone())
+        .collect()
+}
+
 fn eval_and_push_slot(
     state: &mut WorkerState,
     instance_id: u64,
@@ -500,12 +520,16 @@ fn eval_and_push_slot(
     batch: &mut Vec<WidgetInstanceUpdate>,
 ) {
     let is_active = is_instance_active(&state.active_instances, instance_id);
+    let needs_reload = match state.instances.get(&instance_id) {
+        Some(slot) if !is_active && slot.generation == 0 => return,
+        Some(slot) => slot.dirty_reload,
+        None => return,
+    };
+    let protected_keys = needs_reload
+        .then(|| collect_mounted_cache_keys(&state.instances, Some(instance_id)));
     let Some(slot) = state.instances.get_mut(&instance_id) else {
         return;
     };
-    if !is_active && slot.generation == 0 {
-        return;
-    }
     if slot.dirty_reload {
         slot.dirty_reload = false;
         slot.generation = slot.generation.wrapping_add(1);
@@ -516,7 +540,12 @@ fn eval_and_push_slot(
             );
         }
         slot.vm = None;
-        compile_slot(slot, state.dev_mode, &mut state.compiled_cache);
+        compile_slot(
+            slot,
+            state.dev_mode,
+            &mut state.compiled_cache,
+            protected_keys.as_ref().unwrap_or(&HashSet::new()),
+        );
     }
     slot.dirty_eval = false;
     if let Some(upd) = evaluate_slot(
@@ -533,6 +562,9 @@ fn eval_and_push_slot(
         &mut state.next_wake_seq,
     ) {
         batch.push(upd);
+    }
+    if !is_active {
+        slot.vm = None;
     }
 }
 
@@ -655,6 +687,7 @@ fn mount_instance(
         last_published_gen: 0,
         wake_seq: 0,
         compiled: None,
+        compiled_cache_key: None,
         kv_source_dir: None,
         vm: None,
         compile_errors: Vec::new(),
@@ -700,18 +733,8 @@ fn handle_callback(
     eval_and_push_slot(state, token.instance_id, Some(token.slot_id.as_str()), None, batch);
 }
 
-fn paths_match(slot_path: &Path, changed: &Path) -> bool {
-    slot_path == changed
-        || slot_path
-            .file_name()
-            .zip(changed.file_name())
-            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-}
-
 fn invalidate_cache_for_paths(cache: &mut CompiledCache, changed_paths: &[PathBuf]) {
-    cache.retain(|(_, cached_path, _, _), _| {
-        !changed_paths.iter().any(|p| paths_match(cached_path, p))
-    });
+    cache.invalidate_paths(changed_paths);
 }
 
 fn reload_matching_instances(
@@ -778,71 +801,29 @@ fn drain_due_wakes(state: &mut WorkerState, batch: &mut Vec<WidgetInstanceUpdate
     }
 }
 
-fn hash_source_text(src: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    src.hash(&mut hasher);
-    hasher.finish()
-}
-
-fn compile_slot(slot: &mut InstanceSlot, dev_mode: bool, cache: &mut CompiledCache) {
-    let source_text = fs::read_to_string(&slot.spec.script_path)
-        .ok()
-        .or_else(|| find_builtin_source(&slot.spec.widget_id).map(str::to_string));
-
-    let Some(src) = source_text else {
-        slot.compiled = None;
-        slot.compile_errors = vec![WidgetCompileError {
-            file: slot.spec.script_path.display().to_string(),
-            line: 1,
-            col: 1,
-            message: format!("widget script not found: `{}`", slot.spec.widget_id),
-            snippet_lines: Vec::new(),
-        }];
-        return;
-    };
-
-    let is_builtin = find_builtin_source(&slot.spec.widget_id).is_some_and(|b| b == src);
-    slot.kv_source_dir = if is_builtin {
-        None
-    } else {
-        slot.spec
-            .script_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-    };
-
-    let cache_key = (
-        slot.spec.widget_id.clone(),
-        slot.spec.script_path.clone(),
-        hash_source_text(&src),
+fn compile_slot(
+    slot: &mut InstanceSlot,
+    dev_mode: bool,
+    cache: &mut CompiledCache,
+    protected_keys: &HashSet<CompiledCacheKey>,
+) {
+    match resolve_or_compile_widget(
+        &slot.spec.widget_id,
+        &slot.spec.script_path,
         dev_mode,
-    );
-    if let Some(cached) = cache.get(&cache_key) {
-        slot.compiled = Some(Arc::clone(cached));
-        slot.compile_errors.clear();
-        return;
-    }
-
-    let name = slot
-        .spec
-        .script_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&slot.spec.widget_id)
-        .to_string();
-    match compile_widget_source(&name, &slot.spec.widget_id, &src, dev_mode, Some(&slot.logs)) {
-        Ok(compiled) => {
-            let shared = Arc::new(compiled);
-            if cache.len() >= MAX_COMPILED_CACHE_ENTRIES {
-                cache.clear();
-            }
-            cache.insert(cache_key, Arc::clone(&shared));
-            slot.compiled = Some(shared);
+        &slot.logs,
+        cache,
+        protected_keys,
+    ) {
+        Ok(res) => {
+            slot.compiled = Some(res.compiled);
+            slot.compiled_cache_key = Some(res.cache_key);
+            slot.kv_source_dir = res.kv_source_dir;
             slot.compile_errors.clear();
         }
         Err(errs) => {
             slot.compiled = None;
+            slot.compiled_cache_key = None;
             slot.compile_errors = errs;
         }
     }
@@ -991,6 +972,10 @@ fn evaluate_slot(
         })
     }
 }
+
+#[cfg(test)]
+#[path = "worker_tests.rs"]
+mod worker_tests;
 
 #[cfg(test)]
 mod tests {

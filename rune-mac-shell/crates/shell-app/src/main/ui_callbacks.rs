@@ -156,6 +156,21 @@ fn wire_overlay_and_launcher_callbacks(surface: &ShellSurfaceApps, hosts: &Shell
         }
     }));
 
+    let rt_apps_idle_release = Arc::downgrade(runtime);
+    let apps_idle_release_ctrl = Arc::clone(&hosts.apps_launcher_controller);
+    runtime.set_apps_launcher_idle_release(Arc::new(move || {
+        let Some(rt_live) = rt_apps_idle_release.upgrade() else {
+            return;
+        };
+        let rt_ui = Arc::clone(&rt_live);
+        let apps_ui = Arc::clone(&apps_idle_release_ctrl);
+        rt_live.update_apps_launcher(move |_| {
+            if let Ok(mut ctrl) = apps_ui.lock() {
+                let _ = ctrl.release_idle_gpu_resources(&rt_ui);
+            }
+        });
+    }));
+
     let rt_bd_sync = Arc::downgrade(runtime);
     let pop_bd_sync = Arc::clone(&hosts.popover_controller);
     let sp_bd_sync = Arc::clone(&hosts.spotlight_controller);

@@ -6,6 +6,7 @@
 //! diagnostics. Zero dependency on UI `vendor/rune`, `wgpu`, or `HWND`.
 
 pub mod builtins;
+mod compiled_cache;
 pub mod compiler;
 pub mod dsl;
 pub mod host;

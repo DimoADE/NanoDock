@@ -8,6 +8,7 @@ mod monitor;
 mod radial_menu;
 mod search;
 mod shot;
+mod weather_island;
 mod widgets;
 
 pub use chrome_polish::*;
@@ -18,4 +19,5 @@ pub use monitor::*;
 pub use radial_menu::*;
 pub use search::*;
 pub use shot::*;
+pub use weather_island::*;
 pub use widgets::*;

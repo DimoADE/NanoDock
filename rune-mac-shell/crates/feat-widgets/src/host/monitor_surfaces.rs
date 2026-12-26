@@ -13,13 +13,17 @@ use shell_win32::{DisplayDescriptor, MonitorMetrics};
 
 use crate::ui::{DesktopWidgetCardView, DesktopWidgetsState, ExternalWidgetDragPreview};
 
-use super::backdrop_crop::hidden_widget_surface_rect_px;
+use super::backdrop_crop::{
+    canvas_origin_dip_for_window_rect, compute_tight_widgets_window_rect_px,
+    hidden_widget_surface_rect_px,
+};
 use super::bridge::{WidgetBackdropCaptureHandle, WidgetsHostBridge};
 use super::controller::DesktopWidgetsController;
 use super::layout_store::{
     PersistedWidgetCard, monitor_key_for_descriptor, reconcile_layout_cards_where,
     resolve_monitor_id_for_card_key,
 };
+use super::occlusion_park::parked_rect_px;
 
 /// Live per-display surface handles for one non-primary monitor's `desktop_widgets` GPU overlay.
 #[derive(Clone)]
@@ -81,14 +85,30 @@ fn squared_distance_to_rect(px: i32, py: i32, ox: i32, oy: i32, w: i32, h: i32) 
     dx * dx + dy * dy
 }
 
-fn compute_hit_rects_for_cards(cards: &[DesktopWidgetCardView]) -> Vec<[f32; 4]> {
+fn compute_hit_rects_for_cards(
+    cards: &[DesktopWidgetCardView],
+    canvas_origin_dip: [f32; 2],
+) -> Vec<[f32; 4]> {
     cards
         .iter()
         .map(|c| {
             let (w, h) = c.size.dimensions_dip();
-            [c.x_dip, c.y_dip, w, h]
+            [
+                c.x_dip - canvas_origin_dip[0],
+                c.y_dip - canvas_origin_dip[1],
+                w,
+                h,
+            ]
         })
         .collect()
+}
+
+struct MonitorSurfaceGeometry {
+    visible: bool,
+    rect_px: RectPx,
+    canvas_origin_dip: [f32; 2],
+    canvas_size_dip: [f32; 2],
+    hit_rects_dip: Vec<[f32; 4]>,
 }
 
 impl DesktopWidgetsController {
@@ -254,6 +274,13 @@ impl DesktopWidgetsController {
             if self.active_preview_monitor_id == Some(old_primary) {
                 self.active_preview_monitor_id = Some(monitor_id);
             }
+            if self.active_drag_monitor_id == Some(old_primary) {
+                self.active_drag_monitor_id = Some(monitor_id);
+            }
+            if self.occluded_monitors.remove(&old_primary) {
+                self.occluded_monitors.insert(monitor_id);
+            }
+            self.occlusion_park.remap_monitor(old_primary, monitor_id);
         }
     }
 
@@ -343,13 +370,131 @@ impl DesktopWidgetsController {
     /// intact in `self.layout.cards` so re-plugging restores them automatically.
     pub fn unregister_secondary_surface(&mut self, monitor_id: isize) {
         self.secondary_surfaces.remove(&monitor_id);
+        self.occluded_monitors.remove(&monitor_id);
+        self.occlusion_park.clear_monitor(monitor_id);
         if self.active_preview_monitor_id == Some(monitor_id) {
             self.active_preview_monitor_id = None;
+        }
+        if self.active_drag_monitor_id == Some(monitor_id) {
+            self.active_drag_monitor_id = None;
         }
         if self.last_active_widget_monitor_id == monitor_id {
             self.last_active_widget_monitor_id = self.primary_monitor_id;
         }
         self.sync_ui_and_surface();
+    }
+
+    /// Computes initial physical window bounds for the primary surface (tight AABB around visible
+    /// cards, or `2x2` when empty/hidden so cold start avoids allocating a full-screen swapchain).
+    pub(crate) fn primary_initial_window_rect_px(&self) -> RectPx {
+        let displays = self.active_displays();
+        let cards = if self.layout.show_desktop_widgets {
+            self.cards_for_monitor(self.primary_monitor_id, &displays)
+        } else {
+            Vec::new()
+        };
+        self.compute_monitor_surface_geometry(
+            self.primary_monitor_id,
+            self.work_area_dip,
+            self.work_area_origin_px,
+            self.dpi_scale,
+            &cards,
+        )
+        .rect_px
+    }
+
+    /// Computes initial physical window bounds for secondary monitor `monitor_id`.
+    pub(crate) fn secondary_initial_window_rect_px(&self, monitor_id: isize) -> Option<RectPx> {
+        let sec = self.secondary_surfaces.get(&monitor_id)?;
+        let displays = self.active_displays();
+        let cards = if self.layout.show_desktop_widgets {
+            self.cards_for_monitor(monitor_id, &displays)
+        } else {
+            Vec::new()
+        };
+        Some(
+            self.compute_monitor_surface_geometry(
+                monitor_id,
+                sec.work_area_dip,
+                sec.work_area_origin_px,
+                sec.dpi_scale,
+                &cards,
+            )
+            .rect_px,
+        )
+    }
+
+    /// Expands the dragged card's monitor surface to its full work area so the card can be
+    /// dragged anywhere on the desktop without clipping against a tight resting bounding box.
+    pub fn handle_card_drag_start(&mut self, card_id: u64) {
+        let mon_id = self
+            .card_monitor_id(card_id)
+            .unwrap_or(self.primary_monitor_id);
+        let unparked = self.occlusion_park.clear_monitor(mon_id);
+        if self.active_drag_monitor_id != Some(mon_id) {
+            let prev = self.active_drag_monitor_id.replace(mon_id);
+            if let Some(old_mon) = prev
+                && old_mon != mon_id
+            {
+                self.sync_single_monitor_surface(old_mon);
+            }
+            self.sync_single_monitor_surface(mon_id);
+        } else if unparked {
+            self.sync_single_monitor_surface(mon_id);
+        }
+    }
+
+    fn compute_monitor_surface_geometry(
+        &self,
+        monitor_id: isize,
+        work_area_dip: [f32; 4],
+        work_area_origin_px: (i32, i32),
+        dpi_scale: f32,
+        cards: &[DesktopWidgetCardView],
+    ) -> MonitorSurfaceGeometry {
+        let scale = dpi_scale.max(0.5);
+        let has_preview = self.active_preview_monitor_id == Some(monitor_id);
+        let is_dragging = self.active_drag_monitor_id == Some(monitor_id);
+        let expand_full = has_preview || is_dragging || self.virtual_desktop_mode;
+        let visible = !cards.is_empty() || has_preview;
+        let parked = visible && !expand_full && self.occlusion_park.is_parked(monitor_id);
+        let rect_px = if visible {
+            let tight = compute_tight_widgets_window_rect_px(
+                work_area_dip,
+                work_area_origin_px,
+                scale,
+                cards,
+                expand_full,
+            );
+            if parked { parked_rect_px(tight) } else { tight }
+        } else {
+            hidden_widget_surface_rect_px(work_area_origin_px)
+        };
+        let canvas_origin_dip = if visible {
+            canvas_origin_dip_for_window_rect(work_area_dip, work_area_origin_px, rect_px, scale)
+        } else {
+            [0.0, 0.0]
+        };
+        let canvas_size_dip = if visible {
+            [
+                (rect_px.width().max(1) as f32 / scale).max(1.0),
+                (rect_px.height().max(1) as f32 / scale).max(1.0),
+            ]
+        } else {
+            [work_area_dip[2].max(1.0), work_area_dip[3].max(1.0)]
+        };
+        let hit_rects_dip = if parked {
+            Vec::new()
+        } else {
+            compute_hit_rects_for_cards(cards, canvas_origin_dip)
+        };
+        MonitorSurfaceGeometry {
+            visible,
+            rect_px,
+            canvas_origin_dip,
+            canvas_size_dip,
+            hit_rects_dip,
+        }
     }
 
     /// Sets `external_drag_preview` on `target_monitor_id` (making even an empty target monitor
@@ -368,42 +513,38 @@ impl DesktopWidgetsController {
         };
         let prev_preview_mon = self.active_preview_monitor_id;
         self.active_preview_monitor_id = next_preview_mon;
+        let unparked_preview = next_preview_mon
+            .is_some_and(|mon_id| self.occlusion_park.clear_monitor(mon_id));
 
+        let displays = self.active_displays();
+        let show = self.layout.show_desktop_widgets;
         let primary_id = self.primary_monitor_id;
         if let Some(app) = &self.app_handle {
-            let p_for_primary = if next_preview_mon == Some(primary_id) {
-                preview.clone()
-            } else {
-                None
-            };
-            app.update_if(move |st, tx| {
-                if st.external_drag_preview != p_for_primary {
-                    st.external_drag_preview = p_for_primary;
-                    tx.wake_after(Duration::ZERO);
-                    true
-                } else {
-                    false
-                }
-            });
+            let p_for_primary = (next_preview_mon == Some(primary_id)).then(|| preview.clone()).flatten();
+            let cards = if show { self.cards_for_monitor(primary_id, &displays) } else { Vec::new() };
+            let geom = self.compute_monitor_surface_geometry(
+                primary_id,
+                self.work_area_dip,
+                self.work_area_origin_px,
+                self.dpi_scale,
+                &cards,
+            );
+            apply_preview_and_geometry(app, p_for_primary, geom.canvas_origin_dip, geom.canvas_size_dip);
         }
         for (&sec_id, sec) in &self.secondary_surfaces {
-            let p_for_sec = if next_preview_mon == Some(sec_id) {
-                preview.clone()
-            } else {
-                None
-            };
-            sec.app_handle.update_if(move |st, tx| {
-                if st.external_drag_preview != p_for_sec {
-                    st.external_drag_preview = p_for_sec;
-                    tx.wake_after(Duration::ZERO);
-                    true
-                } else {
-                    false
-                }
-            });
+            let p_for_sec = (next_preview_mon == Some(sec_id)).then(|| preview.clone()).flatten();
+            let cards = if show { self.cards_for_monitor(sec_id, &displays) } else { Vec::new() };
+            let geom = self.compute_monitor_surface_geometry(
+                sec_id,
+                sec.work_area_dip,
+                sec.work_area_origin_px,
+                sec.dpi_scale,
+                &cards,
+            );
+            apply_preview_and_geometry(&sec.app_handle, p_for_sec, geom.canvas_origin_dip, geom.canvas_size_dip);
         }
 
-        if prev_preview_mon != next_preview_mon {
+        if prev_preview_mon != next_preview_mon || unparked_preview {
             self.publish_all_surface_targets(false);
         }
     }
@@ -465,8 +606,23 @@ impl DesktopWidgetsController {
         } else {
             Vec::new()
         };
+        let primary_geom = self.compute_monitor_surface_geometry(
+            self.primary_monitor_id,
+            self.work_area_dip,
+            self.work_area_origin_px,
+            self.dpi_scale,
+            &primary_cards,
+        );
         if let Some(handle) = &self.app_handle {
-            apply_state_to_app_handle(handle, snapshot, primary_cards, self.work_area_dip);
+            apply_state_to_app_handle(
+                handle,
+                snapshot,
+                primary_cards,
+                self.work_area_dip,
+                primary_geom.canvas_origin_dip,
+                primary_geom.canvas_size_dip,
+                self.dpi_scale,
+            );
         }
 
         let sec_ids: Vec<isize> = self.secondary_surfaces.keys().copied().collect();
@@ -477,7 +633,22 @@ impl DesktopWidgetsController {
                 Vec::new()
             };
             if let Some(sec) = self.secondary_surfaces.get(&sec_id) {
-                apply_state_to_app_handle(&sec.app_handle, snapshot, sec_cards, sec.work_area_dip);
+                let sec_geom = self.compute_monitor_surface_geometry(
+                    sec_id,
+                    sec.work_area_dip,
+                    sec.work_area_origin_px,
+                    sec.dpi_scale,
+                    &sec_cards,
+                );
+                apply_state_to_app_handle(
+                    &sec.app_handle,
+                    snapshot,
+                    sec_cards,
+                    sec.work_area_dip,
+                    sec_geom.canvas_origin_dip,
+                    sec_geom.canvas_size_dip,
+                    sec.dpi_scale,
+                );
             }
         }
 
@@ -501,22 +672,28 @@ impl DesktopWidgetsController {
             } else {
                 Vec::new()
             };
-            let primary_hits = compute_hit_rects_for_cards(&primary_cards);
+            let geom = self.compute_monitor_surface_geometry(
+                self.primary_monitor_id,
+                self.work_area_dip,
+                self.work_area_origin_px,
+                self.dpi_scale,
+                &primary_cards,
+            );
             if let Some(handle) = &self.app_handle {
-                apply_state_to_app_handle(handle, snapshot, primary_cards, self.work_area_dip);
+                apply_state_to_app_handle(
+                    handle,
+                    snapshot,
+                    primary_cards,
+                    self.work_area_dip,
+                    geom.canvas_origin_dip,
+                    geom.canvas_size_dip,
+                    self.dpi_scale,
+                );
             }
-            let primary_has_preview =
-                self.active_preview_monitor_id == Some(self.primary_monitor_id);
-            let primary_visible = (show && !primary_hits.is_empty()) || primary_has_preview;
-            let primary_rect_px = if primary_visible {
-                self.work_area_window_rect_px()
-            } else {
-                hidden_widget_surface_rect_px(self.work_area_origin_px)
-            };
             self.surface_wake.publish_target(DesktopWidgetsSurfaceTarget {
-                visible: primary_visible,
-                rect_px: primary_rect_px,
-                hit_rects_dip: primary_hits,
+                visible: geom.visible,
+                rect_px: geom.rect_px,
+                hit_rects_dip: geom.hit_rects_dip,
                 reduce_transparency: snapshot.reduce_transparency,
                 force_zorder_check: false,
             });
@@ -528,28 +705,27 @@ impl DesktopWidgetsController {
         } else {
             Vec::new()
         };
-        let sec_hits = compute_hit_rects_for_cards(&sec_cards);
-        let sec_has_preview = self.active_preview_monitor_id == Some(monitor_id);
         if let Some(sec) = self.secondary_surfaces.get(&monitor_id) {
-            let sec_target = WidgetMonitorTarget {
-                monitor_id: sec.monitor_id,
-                is_primary: false,
-                monitor_key: Some(sec.monitor_key.clone()),
-                work_area_dip: sec.work_area_dip,
-                work_area_origin_px: sec.work_area_origin_px,
-                dpi_scale: sec.dpi_scale,
-            };
-            apply_state_to_app_handle(&sec.app_handle, snapshot, sec_cards, sec.work_area_dip);
-            let sec_visible = (show && !sec_hits.is_empty()) || sec_has_preview;
-            let sec_rect_px = if sec_visible {
-                sec_target.window_rect_px()
-            } else {
-                hidden_widget_surface_rect_px(sec.work_area_origin_px)
-            };
+            let geom = self.compute_monitor_surface_geometry(
+                monitor_id,
+                sec.work_area_dip,
+                sec.work_area_origin_px,
+                sec.dpi_scale,
+                &sec_cards,
+            );
+            apply_state_to_app_handle(
+                &sec.app_handle,
+                snapshot,
+                sec_cards,
+                sec.work_area_dip,
+                geom.canvas_origin_dip,
+                geom.canvas_size_dip,
+                sec.dpi_scale,
+            );
             sec.surface_wake.publish_target(DesktopWidgetsSurfaceTarget {
-                visible: sec_visible,
-                rect_px: sec_rect_px,
-                hit_rects_dip: sec_hits,
+                visible: geom.visible,
+                rect_px: geom.rect_px,
+                hit_rects_dip: geom.hit_rects_dip,
                 reduce_transparency: snapshot.reduce_transparency,
                 force_zorder_check: false,
             });
@@ -580,13 +756,14 @@ impl DesktopWidgetsController {
         if self.layout.show_desktop_widgets {
             let displays = self.active_displays();
             for pcard in &self.layout.cards {
-                if resolve_monitor_id_for_card_key(
+                let Some(mon_id) = resolve_monitor_id_for_card_key(
                     pcard.monitor_key.as_deref(),
                     &displays,
                     self.primary_monitor_id,
-                )
-                .is_none()
-                {
+                ) else {
+                    continue;
+                };
+                if self.occluded_monitors.contains(&mon_id) {
                     continue;
                 }
                 if pcard.entries.is_empty() {
@@ -647,18 +824,17 @@ impl DesktopWidgetsController {
         } else {
             Vec::new()
         };
-        let primary_hits = compute_hit_rects_for_cards(&primary_cards);
-        let primary_has_preview = self.active_preview_monitor_id == Some(self.primary_monitor_id);
-        let primary_visible = (show && !primary_hits.is_empty()) || primary_has_preview;
-        let primary_rect_px = if primary_visible {
-            self.work_area_window_rect_px()
-        } else {
-            hidden_widget_surface_rect_px(self.work_area_origin_px)
-        };
+        let primary_geom = self.compute_monitor_surface_geometry(
+            self.primary_monitor_id,
+            self.work_area_dip,
+            self.work_area_origin_px,
+            self.dpi_scale,
+            &primary_cards,
+        );
         self.surface_wake.publish_target(DesktopWidgetsSurfaceTarget {
-            visible: primary_visible,
-            rect_px: primary_rect_px,
-            hit_rects_dip: primary_hits,
+            visible: primary_geom.visible,
+            rect_px: primary_geom.rect_px,
+            hit_rects_dip: primary_geom.hit_rects_dip,
             reduce_transparency: self.reduce_transparency,
             force_zorder_check,
         });
@@ -669,26 +845,17 @@ impl DesktopWidgetsController {
             } else {
                 Vec::new()
             };
-            let sec_hits = compute_hit_rects_for_cards(&sec_cards);
-            let sec_has_preview = self.active_preview_monitor_id == Some(sec_id);
-            let sec_target = WidgetMonitorTarget {
-                monitor_id: sec.monitor_id,
-                is_primary: false,
-                monitor_key: Some(sec.monitor_key.clone()),
-                work_area_dip: sec.work_area_dip,
-                work_area_origin_px: sec.work_area_origin_px,
-                dpi_scale: sec.dpi_scale,
-            };
-            let sec_visible = (show && !sec_hits.is_empty()) || sec_has_preview;
-            let sec_rect_px = if sec_visible {
-                sec_target.window_rect_px()
-            } else {
-                hidden_widget_surface_rect_px(sec.work_area_origin_px)
-            };
+            let sec_geom = self.compute_monitor_surface_geometry(
+                sec_id,
+                sec.work_area_dip,
+                sec.work_area_origin_px,
+                sec.dpi_scale,
+                &sec_cards,
+            );
             sec.surface_wake.publish_target(DesktopWidgetsSurfaceTarget {
-                visible: sec_visible,
-                rect_px: sec_rect_px,
-                hit_rects_dip: sec_hits,
+                visible: sec_geom.visible,
+                rect_px: sec_geom.rect_px,
+                hit_rects_dip: sec_geom.hit_rects_dip,
                 reduce_transparency: self.reduce_transparency,
                 force_zorder_check,
             });
@@ -713,11 +880,35 @@ struct SurfaceSyncSnapshot {
     utc_offset_secs: i32,
 }
 
+fn apply_preview_and_geometry(
+    handle: &AppHandle<DesktopWidgetsState>,
+    preview: Option<ExternalWidgetDragPreview>,
+    origin: [f32; 2],
+    size: [f32; 2],
+) {
+    handle.update_if(move |st, tx| {
+        let geom_changed = st.canvas_origin_dip != origin || st.canvas_size_dip != size;
+        let preview_changed = st.external_drag_preview != preview;
+        if geom_changed || preview_changed {
+            st.external_drag_preview = preview;
+            st.canvas_origin_dip = origin;
+            st.canvas_size_dip = size;
+            tx.wake_after(Duration::ZERO);
+            true
+        } else {
+            false
+        }
+    });
+}
+
 fn apply_state_to_app_handle(
     handle: &AppHandle<DesktopWidgetsState>,
     snap: SurfaceSyncSnapshot,
     cards: Vec<DesktopWidgetCardView>,
     work_area: [f32; 4],
+    canvas_origin_dip: [f32; 2],
+    canvas_size_dip: [f32; 2],
+    dpi_scale: f32,
 ) {
     handle.update(move |st, tx| {
         st.reduce_motion = snap.reduce_motion;
@@ -737,7 +928,14 @@ fn apply_state_to_app_handle(
         st.dev_mode = snap.dev_mode;
         st.wireframe_on = snap.wireframe_on;
         st.work_area = work_area;
+        st.canvas_origin_dip = canvas_origin_dip;
+        st.canvas_size_dip = canvas_size_dip;
+        st.dpi_scale = dpi_scale.max(0.5);
         st.aod_mode = snap.aod_mode;
         tx.wake_after(Duration::ZERO);
     });
 }
+
+#[cfg(test)]
+#[path = "monitor_surfaces_tests.rs"]
+mod tests;

@@ -1163,3 +1163,59 @@ fn shell_item_bgra_to_premultiplied_rgba_preserves_pargb32_and_interior_black() 
     let out_24 = shell_item_bgra_to_premultiplied_rgba(2, 1, 24, &bpp24);
     assert_eq!(out_24, vec![0, 0, 0, 255, 30, 20, 10, 255]);
 }
+
+#[test]
+fn dock_icon_target_px_tiers_compact_128_and_hidpi_256() {
+    assert_eq!(DOCK_ICON_COMPACT_SIZE, 128);
+    assert_eq!(DOCK_ICON_SIZE, 256);
+
+    assert_eq!(dock_icon_target_px(1.0, 48.0, 72.0), 128);
+    assert_eq!(dock_icon_target_px(1.25, 48.0, 80.0), 128);
+    assert_eq!(dock_icon_target_px(1.5, 48.0, 80.0), 128);
+    assert_eq!(dock_icon_target_px(1.5, 64.0, 100.0), 256);
+    assert_eq!(dock_icon_target_px(2.0, 48.0, 64.0), 256);
+
+    // Boundary & defensive cases: exact 128px ceiling stays 128; >150% or NaN upgrades to 256.
+    assert_eq!(dock_icon_target_px(1.5, 85.0, 85.0), 128);
+    assert_eq!(dock_icon_target_px(1.5, 86.0, 86.0), 256);
+    assert_eq!(dock_icon_target_px(1.75, 48.0, 48.0), 256);
+    assert_eq!(dock_icon_target_px(f32::NAN, 48.0, 72.0), 256);
+    assert_eq!(dock_icon_target_px(0.5, 16.0, 16.0), 128);
+}
+
+#[test]
+fn dock_disk_cache_keys_separate_128_and_256_resolution_tiers() {
+    use crate::icon_cache::IconCacheKey;
+
+    let entry = DockAppEntry {
+        app_id: "demo.tier.app".into(),
+        title: "Demo".into(),
+        exe_path: Some(PathBuf::from(r"C:\Apps\Demo\demo.exe")),
+        launch_path: None,
+        hwnds: vec![],
+        windows: vec![],
+        is_pinned: true,
+        is_running: false,
+        is_active: false,
+        is_flashing: false,
+        unread_count: 0,
+        first_seen_seq: 0,
+    };
+
+    let k128_native = IconCacheKey::for_dock_entry(&entry, DOCK_ICON_COMPACT_SIZE, false, None);
+    let k256_native = IconCacheKey::for_dock_entry(&entry, DOCK_ICON_SIZE, false, None);
+    assert_ne!(k128_native, k256_native);
+
+    let k128_tile = IconCacheKey::for_dock_entry(&entry, DOCK_ICON_COMPACT_SIZE, true, None);
+    let k256_tile = IconCacheKey::for_dock_entry(&entry, DOCK_ICON_SIZE, true, None);
+    assert_ne!(k128_tile, k256_tile);
+
+    assert_ne!(
+        IconCacheKey::for_recycle_bin(true, DOCK_ICON_COMPACT_SIZE),
+        IconCacheKey::for_recycle_bin(true, DOCK_ICON_SIZE)
+    );
+    assert_ne!(
+        IconCacheKey::for_folder(Path::new(r"C:\Users\Demo\Downloads"), DOCK_ICON_COMPACT_SIZE),
+        IconCacheKey::for_folder(Path::new(r"C:\Users\Demo\Downloads"), DOCK_ICON_SIZE)
+    );
+}

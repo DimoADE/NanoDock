@@ -21,7 +21,7 @@ use super::pages::{
     render_ai_agents_page, render_ai_quota_page, render_calendar_page, render_clipboard_page,
     render_devices_page, render_health_page, render_mail_otp_page, render_media_lyrics_page,
     render_messages_page, render_network_page, render_privacy_page, render_shelf_page,
-    render_sys_perf_page, render_todos_page,
+    render_sys_perf_page, render_todos_page, weather_nodelane,
 };
 use super::state::{
     ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_RADIUS_DIP, ISLAND_DETACHED_W_DIP, ISLAND_PAGE_AI,
@@ -530,6 +530,11 @@ fn render_plugin_body(
     palette: &IslandPalette,
 ) -> El {
     if let Some(tree) = card.tree_expanded.as_ref().or(card.tree_compact.as_ref()) {
+        if card.widget_id == "weather_air"
+            && let Some(nw) = weather_nodelane::extract_nodelane_weather(tree)
+        {
+            return weather_nodelane::render_nodelane_weather_body(s, &nw);
+        }
         let (widget_bg, surface_dark) =
             widget_background_for_island_style(s.config.style_mode, s.effective_dark());
         let widget_palette = resolve_widget_palette(
@@ -657,6 +662,40 @@ pub fn render_island_full_card(s: &NanoIslandState, page_id: &str, card_w: f32) 
     } else {
         ISLAND_DETACHED_W_DIP
     };
+
+    if let Some(nw) = weather_nodelane::active_nodelane_weather(s, page_id) {
+        let shell = el()
+            .key(format!("island-full-card-{page_id}"))
+            .size(w, ISLAND_DETACHED_H_DIP)
+            .clip_rounded(ISLAND_DETACHED_RADIUS_DIP)
+            .motion(Spring::NONE)
+            .child(weather_nodelane::render_nodelane_weather_backdrop(
+                &nw,
+                s.reduce_transparency,
+            ))
+            .child(
+                col()
+                    .key(format!("island-full-card-inner-{page_id}"))
+                    .w_full()
+                    .h_full()
+                    .px(16.0)
+                    .py(14.0)
+                    .motion(Spring::NONE)
+                    .child(weather_nodelane::render_nodelane_weather_body(s, &nw)),
+            );
+        return island_surface_chrome_styled(
+            shell,
+            s.config.style_mode,
+            true,
+            s.reduce_transparency,
+            s.glass_tinted,
+            Some(s.blur_percent),
+            s.low_cost_igpu,
+            ISLAND_DETACHED_RADIUS_DIP,
+            &palette,
+        );
+    }
+
     let inner_w = (w - 28.0).max(160.0);
     let (title, dot_color) = page_meta(s, page_id, &palette, copy);
 
@@ -712,6 +751,16 @@ pub(crate) fn render_expanded_inner(s: &NanoIslandState, palette: &IslandPalette
     let multi_page = pages.len() > 1;
     let active_idx = s.active_page_index();
     let active_page = s.active_page_id();
+    let active_weather = weather_nodelane::active_nodelane_weather(s, &active_page);
+    let dark_weather_pal = active_weather.as_ref().map(|_| {
+        island_palette_for_style_tinted(
+            true,
+            s.config.style_mode,
+            s.reduce_transparency,
+            s.hub.album_accent_rgb,
+        )
+    });
+    let eff_palette = dark_weather_pal.as_ref().unwrap_or(palette);
     let side_arrow_w = if multi_page { 44.0 } else { 0.0 };
     let inner_w = (w - 28.0 - side_arrow_w).max(120.0);
 
@@ -719,7 +768,7 @@ pub(crate) fn render_expanded_inner(s: &NanoIslandState, palette: &IslandPalette
         && let Some(hud) = &s.system_hud
         && s.config.show_system_hud
     {
-        render_hud_body(hud, palette, copy, inner_w)
+        render_hud_body(hud, eff_palette, copy, inner_w)
     } else if !s.reduce_motion
         && s.fx.page_turn.is_active()
         && let Some(prev_page) = s.fx.page_turn.from_page.as_deref()
@@ -747,7 +796,7 @@ pub(crate) fn render_expanded_inner(s: &NanoIslandState, palette: &IslandPalette
                     .opacity(old_a)
                     .motion(Spring::NONE)
                     .inert()
-                    .child(render_page_body(s, prev_page, palette, inner_w)),
+                    .child(render_page_body(s, prev_page, eff_palette, inner_w)),
             );
         }
         let mut incoming = el()
@@ -757,13 +806,13 @@ pub(crate) fn render_expanded_inner(s: &NanoIslandState, palette: &IslandPalette
             .offset(in_dx, 0.0)
             .opacity(new_a)
             .motion(Spring::NONE)
-            .child(render_page_body(s, &active_page, palette, inner_w));
+            .child(render_page_body(s, &active_page, eff_palette, inner_w));
         if s.fx.page_turn.elapsed < 0.11 {
             incoming = incoming.inert();
         }
         stage.child(incoming)
     } else {
-        render_page_body(s, &active_page, palette, inner_w)
+        render_page_body(s, &active_page, eff_palette, inner_w)
     };
 
     let body_row = if multi_page {
@@ -774,12 +823,13 @@ pub(crate) fn render_expanded_inner(s: &NanoIslandState, palette: &IslandPalette
             .min_h(0.0)
             .gap(4.0)
             .center_y()
+            .motion(Spring::NONE)
             .child(page_arrow_button(
                 s,
                 "island-page-prev",
                 copy.prev_page,
                 &MacIcon::CHEVRON_LEFT,
-                palette,
+                eff_palette,
                 -1,
             ))
             .child(
@@ -795,7 +845,7 @@ pub(crate) fn render_expanded_inner(s: &NanoIslandState, palette: &IslandPalette
                 "island-page-next",
                 copy.next_page,
                 &MacIcon::CHEVRON_RIGHT,
-                palette,
+                eff_palette,
                 1,
             ))
     } else {
@@ -807,20 +857,40 @@ pub(crate) fn render_expanded_inner(s: &NanoIslandState, palette: &IslandPalette
         .w_full()
         .h_full()
         .px(if multi_page { 10.0 } else { 14.0 })
-        .py(12.0)
-        .gap(8.0)
-        .child(render_expanded_header(s, palette, copy, &active_page));
+        .py(if active_weather.is_some() { 8.0 } else { 12.0 })
+        .gap(if active_weather.is_some() { 4.0 } else { 8.0 })
+        .motion(Spring::NONE)
+        .child(render_expanded_header(s, eff_palette, copy, &active_page));
 
     if let Some(alert) = &s.hub.active_alert
         && alert.kind != shell_island_core::IslandAlertKind::AiAgentDone
     {
-        content = content.child(render_alert_banner(s, alert, palette));
+        content = content.child(render_alert_banner(s, alert, eff_palette));
     }
 
     content = content.child(body_row);
 
     if multi_page {
-        content = content.child(render_pagination_dots(s, &pages, active_idx, palette, copy));
+        content = content.child(render_pagination_dots(
+            s,
+            &pages,
+            active_idx,
+            eff_palette,
+            copy,
+        ));
+    }
+
+    if let Some(nw) = active_weather {
+        return el()
+            .key("island-expanded-weather-stage")
+            .w_full()
+            .h_full()
+            .motion(Spring::NONE)
+            .child(weather_nodelane::render_nodelane_weather_backdrop(
+                &nw,
+                s.reduce_transparency,
+            ))
+            .child(content);
     }
 
     content

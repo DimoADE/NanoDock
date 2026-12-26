@@ -107,6 +107,7 @@ pub(in crate::state) struct RuntimeCoreCallbacks {
     pub(in crate::state) dock_autohide_cb: Mutex<Option<DockAutoHideSyncFn>>,
     pub(in crate::state) dismiss_popovers_cb: Mutex<Option<SurfaceWakeFn>>,
     pub(in crate::state) apps_launcher_close_cb: Mutex<Option<SurfaceWakeFn>>,
+    pub(in crate::state) apps_launcher_idle_release_cb: Mutex<Option<SurfaceWakeFn>>,
     pub(in crate::state) apps_launcher_refresh_cb: Mutex<Option<SurfaceWakeFn>>,
     pub(in crate::state) overlay_backdrop_sync_cb: Mutex<Option<OverlayBackdropSyncFn>>,
 }
@@ -302,9 +303,15 @@ pub(in crate::state) struct DockClickGuardState {
     pub(in crate::state) launch_tx: crate::os_services::launch_tx::LaunchTransactionManager,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(in crate::state) struct FlashBounceRecord {
+    pub(in crate::state) last_bounce_ms: u64,
+    pub(in crate::state) last_pulse_ms: u64,
+}
+
 #[derive(Default)]
 pub(in crate::state) struct DockAttentionState {
-    pub(in crate::state) flash_debounce_ms: Mutex<HashMap<String, u64>>,
+    pub(in crate::state) flash_debounce_ms: Mutex<HashMap<String, FlashBounceRecord>>,
     pub(in crate::state) dock_attention_peek_until_ms: AtomicU64,
     pub(in crate::state) pending_bounce_apps: Mutex<HashSet<String>>,
 }

@@ -6,6 +6,17 @@
 //! [`feat_archive::ArchiveHostBridge`] implementation and feature-gated entry points so
 //! `shell-app` stays thin and compiles cleanly both with and without `--features feat-archive`.
 
+fn try_launch_archive_external(initial_path: &Option<std::path::PathBuf>) -> bool {
+    crate::features::tool_launcher::try_launch_for_active_runtime(
+        nano_shell_api::OutOfProcessToolKind::Archive,
+        |req| {
+            req.initial_path = initial_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+        },
+    )
+}
+
 #[cfg(feature = "feat-archive")]
 mod enabled {
     use std::path::PathBuf;
@@ -182,6 +193,9 @@ mod enabled {
 
     /// Opens NanoArchive Hub (`None`) or a specific archive file (`Some`).
     pub fn open_archive_window(initial_path: Option<PathBuf>) {
+        if super::try_launch_archive_external(&initial_path) {
+            return;
+        }
         if let Some(handle) = active_archive_host() {
             match initial_path {
                 Some(p) => handle.open_archive(p),
@@ -192,6 +206,10 @@ mod enabled {
 
     /// Opens NanoArchive loaded with `archive_path` and the Smart Extract drawer open.
     pub fn open_archive_smart_extract(archive_path: PathBuf) {
+        let path_opt = Some(archive_path.clone());
+        if super::try_launch_archive_external(&path_opt) {
+            return;
+        }
         if let Some(handle) = active_archive_host() {
             handle.open_archive_smart_extract(archive_path);
         }
@@ -270,6 +288,7 @@ mod enabled {
         headless: bool,
         initial_scene: Option<&str>,
     ) -> ([AnyWindowSpec; 3], Arc<ArchiveFeature>) {
+        crate::features::tool_launcher::bind_shell_runtime(runtime);
         let bridge: Arc<dyn ArchiveHostBridge> =
             Arc::new(ShellRuntimeArchiveBridge(Arc::clone(runtime)));
         let (specs, handle) = build_archive_windows(
@@ -399,18 +418,25 @@ mod disabled {
     use crate::state::ShellRuntime;
 
     pub fn build_archive_windows(
-        _runtime: &Arc<ShellRuntime>,
+        runtime: &Arc<ShellRuntime>,
         _archive_visible: bool,
         _wizard_visible: bool,
         _hud_visible: bool,
         _headless: bool,
         _initial_scene: Option<&str>,
     ) -> Vec<AnyWindowSpec> {
+        crate::features::tool_launcher::bind_shell_runtime(runtime);
         Vec::new()
     }
 
-    pub fn open_archive_window(_initial_path: Option<PathBuf>) {}
-    pub fn open_archive_smart_extract(_archive_path: PathBuf) {}
+    pub fn open_archive_window(initial_path: Option<PathBuf>) {
+        let _ = super::try_launch_archive_external(&initial_path);
+    }
+
+    pub fn open_archive_smart_extract(archive_path: PathBuf) {
+        let path_opt = Some(archive_path);
+        let _ = super::try_launch_archive_external(&path_opt);
+    }
     pub fn open_archive_compress_wizard(_sources: Vec<PathBuf>) {}
     pub fn trigger_archive_extract_mode(
         _archive_path: PathBuf,

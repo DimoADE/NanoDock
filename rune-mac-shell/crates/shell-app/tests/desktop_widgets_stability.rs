@@ -821,6 +821,43 @@ fn snapshot_weather_island_nodelane_views() {
     let compiled = compile_widget_source("weather_air.rn", "weather_air", src, true, None)
         .expect("compile weather_air");
     let net = Arc::new(SwrNetService::new_headless());
+    net.seed_cache_entry(
+        "https://api.open-meteo.com/v1/forecast?latitude=30.2741&longitude=120.1551&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,is_day,wind_speed_10m,wind_direction_10m,wind_gusts_10m,uv_index,visibility&hourly=temperature_2m,weather_code,is_day,precipitation_probability,rain,showers&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max&timezone=auto&forecast_days=7",
+        r#"{
+            "current": {
+                "time": "2026-06-12T14:15",
+                "temperature_2m": 23.1,
+                "apparent_temperature": 24.3,
+                "relative_humidity_2m": 78,
+                "weather_code": 80,
+                "is_day": 1,
+                "wind_speed_10m": 12.96,
+                "wind_direction_10m": 135,
+                "wind_gusts_10m": 22.32,
+                "uv_index": 3.0,
+                "visibility": 12600
+            },
+            "hourly": {
+                "time": ["2026-06-12T14:00","2026-06-12T15:00","2026-06-12T16:00","2026-06-12T17:00","2026-06-12T18:00","2026-06-12T19:00","2026-06-12T20:00"],
+                "temperature_2m": [23,23,22,21,21,20,19],
+                "weather_code": [80,63,65,80,2,1,0],
+                "is_day": [1,1,1,1,1,0,0],
+                "precipitation_probability": [70,85,90,65,45,30,15],
+                "rain": [1.5,2.1,2.6,1.2,0.7,0.2,0.0],
+                "showers": [0.0,0.3,1.0,0.0,0.1,0.0,0.0]
+            },
+            "daily": {
+                "time": ["2026-06-12","2026-06-13","2026-06-14","2026-06-15","2026-06-16","2026-06-17","2026-06-18"],
+                "weather_code": [80,61,2,0,1,95,80],
+                "temperature_2m_max": [27,25,28,30,31,29,26],
+                "temperature_2m_min": [18,19,20,21,23,22,20],
+                "sunrise": ["2026-06-12T04:56"],
+                "sunset": ["2026-06-12T19:01"],
+                "precipitation_probability_max": [90,75,30,5,15,80,60]
+            }
+        }"#,
+        900,
+    );
     let tel = Arc::new(HostTelemetrySnapshot {
         locale: "zh-CN".into(),
         year: 2026,
@@ -829,6 +866,12 @@ fn snapshot_weather_island_nodelane_views() {
         hour: 14,
         ..HostTelemetrySnapshot::default()
     });
+    let mut manual_cfg = std::collections::BTreeMap::new();
+    manual_cfg.insert("location_mode".to_string(), "manual".to_string());
+    manual_cfg.insert("city".to_string(), "杭州".to_string());
+    manual_cfg.insert("lat".to_string(), "30.2741".to_string());
+    manual_cfg.insert("lon".to_string(), "120.1551".to_string());
+    let settings = Arc::new(manual_cfg);
     let kv = Arc::new(WidgetKvStore::in_memory());
     let logs = HostLogBuffer::new(true);
 
@@ -841,7 +884,7 @@ fn snapshot_weather_island_nodelane_views() {
             dev_mode: true,
             stress_once: None,
             telemetry: Arc::clone(&tel),
-            settings: Arc::new(std::collections::BTreeMap::new()),
+            settings: Arc::clone(&settings),
             kv_store: Arc::clone(&kv),
             net_service: Arc::clone(&net),
             logs: logs.clone(),
@@ -857,6 +900,9 @@ fn snapshot_weather_island_nodelane_views() {
 
     const CARD_W: f32 = 460.0;
     const CARD_H: f32 = 268.0;
+    const SNAP_SCALE: f32 = 2.0;
+    let px_w = (CARD_W * SNAP_SCALE) as u32;
+    let px_h = (CARD_H * SNAP_SCALE) as u32;
     let variants = [
         ("island_weather_hourly_dark.png", true, false, tree_hourly.clone()),
         ("island_weather_hourly_light.png", false, false, tree_hourly.clone()),
@@ -888,11 +934,11 @@ fn snapshot_weather_island_nodelane_views() {
             s,
             |st, _cx| render_island_full_card(st, "weather_air", CARD_W),
             (CARD_W, CARD_H),
-            Env::new(dark, 1.0),
+            Env::new(dark, SNAP_SCALE),
         );
         rt.set_transparent(true);
         rt.frame(0.0);
-        let target = Offscreen::new(&gpu.device, CARD_W as u32, CARD_H as u32);
+        let target = Offscreen::new(&gpu.device, px_w, px_h);
         macos_optical::render_runtime_to_offscreen(
             &mut renderer,
             &gpu.device,
@@ -901,7 +947,7 @@ fn snapshot_weather_island_nodelane_views() {
             &mut rt,
         );
         let pixels = target.read(&gpu.device);
-        let img = image::RgbaImage::from_raw(CARD_W as u32, CARD_H as u32, pixels).expect("rgba");
+        let img = image::RgbaImage::from_raw(px_w, px_h, pixels).expect("rgba");
         img.save(dir.join(filename)).expect("save weather png");
     }
 }

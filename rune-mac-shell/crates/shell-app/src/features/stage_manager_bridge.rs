@@ -154,7 +154,10 @@ mod enabled {
                 .is_some_and(|rt| rt.effective_reduce_motion())
         }
 
-        fn on_config_changed(&self, _cfg: &feat_stage_manager::StageManagerConfig) {
+        fn on_config_changed(&self, cfg: &feat_stage_manager::StageManagerConfig) {
+            if !cfg.enabled {
+                let _ = feat_stage_manager::release_preview_device_now();
+            }
             if let Some(rt) = self.runtime.upgrade() {
                 let next_cc = build_control_center_state(&rt);
                 rt.windows.popover_handle.update_if(move |state, _| {
@@ -278,6 +281,7 @@ mod enabled {
 
     /// Tears down the cached [`StageManagerFeature`] reference on shell exit.
     pub fn shutdown_stage_manager() {
+        let _ = feat_stage_manager::release_preview_device_now();
         if let Some(feature) = ACTIVE_STAGE_FEATURE
             .lock()
             .unwrap_or_else(|e| e.into_inner())

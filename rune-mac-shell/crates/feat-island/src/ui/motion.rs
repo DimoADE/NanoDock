@@ -114,8 +114,7 @@ impl NanoIslandState {
     #[inline]
     pub(crate) fn effective_expand_height_t(&self) -> f32 {
         if !self.expand_progress.is_animating()
-            && !self.expand_height_progress.is_animating()
-            && (self.expand_progress.value() - self.expand_height_progress.value()).abs() > 0.01
+            && (self.expand_progress.value() - self.expand_height_progress.value()).abs() > 0.05
         {
             return self.expand_progress.value();
         }
@@ -407,7 +406,7 @@ impl NanoIslandState {
         let cw = canvas_w.max(1.0);
         let ch = canvas_h.max(1.0);
         let rect = self.current_capsule_rect_dip(cw, ch);
-        let m = MorphFrame::compute(self, rect[2], rect[3]);
+        let m = MorphFrame::compute(self, rect);
         let (compact_rect, compact_scale) = compute_compact_layer_geom(self, m);
         let (expanded_rect, expanded_scale) = compute_expanded_layer_geom(self, m);
         self.live_motion.shell_rect.snap(rect);
@@ -436,7 +435,7 @@ impl NanoIslandState {
         );
         let prev_rect = self.current_capsule_rect_dip(cw, ch);
         let prev_hidden = is_hidden_edge_strip_active(self);
-        let prev_topo = MorphTopology::of(self, prev_rect[2], prev_rect[3]);
+        let prev_topo = MorphTopology::of(self, prev_rect);
         let prev_morph_animating = self.expand_progress.is_animating()
             || self.expand_height_progress.is_animating()
             || self.hover_swell.is_animating()
@@ -482,6 +481,9 @@ impl NanoIslandState {
         structure_changed |= fx_changed;
         let desired_w = super::resident_bar::desired_compact_width_dip(self);
         if (self.compact_width_spring.target - desired_w).abs() > 0.25 {
+            if (self.compact_width_spring.target - desired_w).abs() > 2.0 {
+                self.reset_compact_idle_shrink();
+            }
             self.compact_width_spring
                 .set_target_with_motion(desired_w, rm);
             if rm {
@@ -498,7 +500,7 @@ impl NanoIslandState {
         if morph_moved || structure_changed {
             let next_rect = self.current_capsule_rect_dip(cw, ch);
             let next_hidden = is_hidden_edge_strip_active(self);
-            let next_topo = MorphTopology::of(self, next_rect[2], next_rect[3]);
+            let next_topo = MorphTopology::of(self, next_rect);
             let next_corner_r = self.capsule_corner_radius_dip(next_rect);
             let next_morph_animating = self.expand_progress.is_animating()
                 || self.expand_height_progress.is_animating()
@@ -817,6 +819,7 @@ impl NanoIslandState {
         start_rect_dip: [f32; 4],
         main_rect_dip: Option<[f32; 4]>,
     ) {
+        self.reset_compact_idle_shrink();
         self.hover_timer_secs = None;
         self.leave_delay_secs = None;
         self.auto_hide_timer_secs = None;
@@ -863,6 +866,7 @@ impl NanoIslandState {
         if !self.file_drag_hovering {
             self.file_drag_auto_expanded = self.phase != IslandPhase::Expanded;
         }
+        self.reset_compact_idle_shrink();
         self.file_drag_hovering = true;
         self.pointer_inside = true;
         self.hover_timer_secs = None;

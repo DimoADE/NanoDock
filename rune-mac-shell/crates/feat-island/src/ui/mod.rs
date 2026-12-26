@@ -17,12 +17,15 @@ pub(crate) mod motion_effects;
 pub mod overlays;
 pub mod pages;
 pub(crate) mod pet_face;
+pub(crate) mod pet_render;
 pub mod resident_bar;
 mod resident_rail;
 pub mod state;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_idle_shrink;
 #[cfg(test)]
 mod tests_v2;
 
@@ -48,14 +51,15 @@ pub use overlays::{
     ISLAND_ALERT_SWIPE_DISMISS_DIP, render_alert_banner, render_alert_banner_sized,
     should_render_piercing_banner,
 };
-pub use pet_face::PetMood;
+pub use pet_face::{PetMood, PetMusicPose};
 pub use resident_bar::{
     compute_oled_shift_dip, desired_compact_width_dip, render_resident_slots,
     render_vertical_resident_slots, resident_bar_has_overflow,
 };
 pub use state::{
     ISLAND_BRIDGE_ACTIVATE_GAP_DIP, ISLAND_BRIDGE_RELEASE_GAP_DIP, ISLAND_COMPACT_H_DIP,
-    ISLAND_COMPACT_MAX_W_DIP, ISLAND_COMPACT_MIN_W_DIP, ISLAND_COMPACT_W_DIP,
+    ISLAND_COMPACT_IDLE_SHRINK_SECS, ISLAND_COMPACT_MAX_W_DIP, ISLAND_COMPACT_MIN_W_DIP,
+    ISLAND_COMPACT_PARK_PAD_DIP, ISLAND_COMPACT_W_DIP,
     ISLAND_DETACH_HANDOFF_TIMEOUT_SECS, ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP,
     ISLAND_EDGE_STRIP_LONG_DIP, ISLAND_EDGE_STRIP_THICK_DIP, ISLAND_EXPANDED_H_DIP,
     ISLAND_EXPANDED_W_DIP, ISLAND_IM_WING_EXPANDED_W_DIP, ISLAND_IM_WING_GAP_DIP,

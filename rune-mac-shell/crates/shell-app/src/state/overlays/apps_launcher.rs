@@ -24,7 +24,7 @@ pub(crate) fn bump_launchpad_layout_cache_epoch() {
 }
 
 /// Keep the most recently used launcher tiles warm for quick reopens.
-pub const APPS_LAUNCHER_IDLE_RETAIN_ICONS: usize = 64;
+pub const APPS_LAUNCHER_IDLE_RETAIN_ICONS: usize = 16;
 pub const APPS_LAUNCHER_IDLE_TRIM_DELAY_MS: u64 = 60_000;
 
 impl ShellRuntime {
@@ -85,21 +85,34 @@ impl ShellRuntime {
         self.icon_store.trim_launcher_icons_to(retain)
     }
 
+    /// Clears cached Spotlight search result icons if Spotlight is currently closed.
+    /// Returns `true` when Spotlight was closed and its icon cache was cleared.
+    pub fn evict_idle_spotlight_icons_if_closed(&self) -> bool {
+        if self.spotlight_hwnd() != 0 {
+            return false;
+        }
+        self.icon_store.clear_spotlight_icons();
+        true
+    }
+
     /// Executes the scheduled idle Apps Launcher icon trim once its delay has elapsed and the
-    /// Launcher remains closed.
-    pub fn poll_due_apps_launcher_icon_trim(&self) -> usize {
+    /// Launcher remains closed. Also evicts unused Spotlight search result icons when Spotlight
+    /// is closed and invokes the UI-thread idle GPU resource release hook.
+    ///
+    /// Returns `Some(evicted_launcher_icons)` when the idle trim ran, or `None` when not due.
+    pub fn poll_due_apps_launcher_icon_trim(&self) -> Option<usize> {
         if self.is_apps_launcher_open() {
             self.core_flags
                 .apps_launcher_idle_trim_due_ms
                 .store(0, Ordering::Release);
-            return 0;
+            return None;
         }
         let deadline = self
             .core_flags
             .apps_launcher_idle_trim_due_ms
             .load(Ordering::Acquire);
         if deadline == 0 || monotonic_now_ms() < deadline {
-            return 0;
+            return None;
         }
         if self
             .core_flags
@@ -107,11 +120,42 @@ impl ShellRuntime {
             .compare_exchange(deadline, 0, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return 0;
+            return None;
         }
         let evicted = self.trim_launcher_icons_for_idle(APPS_LAUNCHER_IDLE_RETAIN_ICONS);
         self.icon_store.trim_async_loader_mem_lru(0);
-        evicted
+        let _ = self.evict_idle_spotlight_icons_if_closed();
+        self.trigger_apps_launcher_idle_release();
+        Some(evicted)
+    }
+
+    /// Installs a UI-thread callback invoked when the 60s idle Apps Launcher trim triggers so
+    /// lingering GPU surfaces and session icon handles are released cleanly.
+    pub fn set_apps_launcher_idle_release(&self, cb: SurfaceWakeFn) {
+        *self
+            .core_callbacks
+            .apps_launcher_idle_release_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    }
+
+    fn trigger_apps_launcher_idle_release(&self) {
+        let cb = self
+            .core_callbacks
+            .apps_launcher_idle_release_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(release) = cb {
+            release();
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::state) fn force_apps_launcher_idle_trim_due_now(&self) {
+        self.core_flags
+            .apps_launcher_idle_trim_due_ms
+            .store(1, Ordering::Release);
     }
     pub(crate) fn set_apps_launcher_refresh(&self, cb: SurfaceWakeFn) {
         *self.core_callbacks.apps_launcher_refresh_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);

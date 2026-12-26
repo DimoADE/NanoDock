@@ -55,13 +55,14 @@ pub fn classify_im_window(class_name: &str, title: &str) -> Option<ImAppKind> {
         return Some(ImAppKind::Feishu);
     }
 
-    if class_trim == "TXGuiFoundation"
-        || (is_electron_like_class(&class_low)
-            && (title_low == "qq"
-                || title_low.starts_with("qq ")
-                || title_low.starts_with("qq(")
-                || title_low.starts_with("qq（")
-                || title_low.contains(" - qq")))
+    if !is_non_im_qq_text(&title_low)
+        && (class_trim == "TXGuiFoundation"
+            || (is_electron_like_class(&class_low)
+                && (title_low == "qq"
+                    || title_low.starts_with("qq ")
+                    || title_low.starts_with("qq(")
+                    || title_low.starts_with("qq（")
+                    || title_low.contains(" - qq"))))
     {
         return Some(ImAppKind::Qq);
     }
@@ -81,7 +82,20 @@ pub fn classify_im_window_with_exe(
     if is_non_main_im_window_class(&class_low) {
         return None;
     }
+    let exe_trim = exe_name.trim();
+    let exe_low = exe_trim.to_ascii_lowercase();
+    if !exe_low.is_empty() && is_non_im_qq_text(&exe_low) {
+        return None;
+    }
     if let Some(app) = classify_im_window(class_name, title) {
+        // `TXGuiFoundation` is shared by Tencent sibling apps (e.g. `QQMusic.exe`). When we know
+        // the owning executable name, require it to be `QQ.exe` / `TIM.exe` before accepting Qq.
+        if app == ImAppKind::Qq
+            && !exe_trim.is_empty()
+            && classify_im_exe_name(exe_trim) != Some(ImAppKind::Qq)
+        {
+            return None;
+        }
         return Some(app);
     }
 
@@ -216,6 +230,9 @@ fn is_browser_app_id(id_low: &str) -> bool {
 
 fn is_non_im_qq_text(text_low: &str) -> bool {
     text_low.contains("qqmusic")
+        || text_low.contains("qq_music")
+        || text_low.contains("qq-music")
+        || text_low.contains("qmusic")
         || text_low.contains("qq音乐")
         || text_low.contains("qqbrowser")
         || text_low.contains("qq浏览器")
@@ -227,6 +244,10 @@ fn is_non_im_qq_text(text_low: &str) -> bool {
         || text_low.contains("qq输入法")
         || text_low.contains("qqgame")
         || text_low.contains("qq游戏")
+        || text_low.contains("qqpcmgr")
+        || text_low.contains("qq电脑管家")
+        || text_low.contains("qqlive")
+        || text_low.contains("腾讯视频")
 }
 
 /// Extracts an unread badge number embedded in a window title such as `"微信 (3)"`,

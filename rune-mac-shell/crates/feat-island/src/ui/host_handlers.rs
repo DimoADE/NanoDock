@@ -4,8 +4,8 @@
 #![forbid(unsafe_code)]
 
 use rune::{
-    BoolHandler, Drag, DragHandler, KeyEvent, KeyHandler, StateAccess, Tx, TxHandler, WheelEvent,
-    WheelHandler,
+    BoolHandler, Drag, DragHandler, KeyEvent, KeyHandler, PointerEvent, PointerHandler,
+    StateAccess, Tx, TxHandler, WheelEvent, WheelHandler,
 };
 
 use shell_ui::popover::gallery_window::Gallery;
@@ -46,6 +46,15 @@ pub(crate) fn island_hover(
 ) -> BoolHandler {
     BoolHandler::from_erased(move |sa, inside: bool, tx: &mut Tx| {
         let _ = with_island_mut(sa, |state| f(state, inside, tx));
+    })
+}
+
+#[inline]
+pub(crate) fn island_pointer_move(
+    f: impl Fn(&mut NanoIslandState, PointerEvent, &mut Tx) + 'static,
+) -> PointerHandler {
+    PointerHandler::from_erased(move |sa, ev: PointerEvent, tx: &mut Tx| {
+        let _ = with_island_mut(sa, |state| f(state, ev, tx));
     })
 }
 

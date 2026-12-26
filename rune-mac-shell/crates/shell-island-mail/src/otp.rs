@@ -65,6 +65,26 @@ impl OtpPrivacyManager {
         self.active = Some(card);
     }
 
+    /// Sets a newly received OTP card with a caller-clamped remaining lifetime (honoring explicit
+    /// code expiration and message age). Ignores already-expired (`remaining_secs == 0`) codes.
+    pub fn activate_with_limit(&mut self, mut card: OtpCard, remaining_secs: u32) {
+        let clamped = remaining_secs.min(self.policy.as_secs());
+        if clamped == 0 {
+            return;
+        }
+        card.auto_hide_remaining_secs = clamped;
+        card.masked = false;
+        self.active = Some(card);
+    }
+
+    /// Temporarily reveals a previously hidden or historical OTP card for `duration_secs`
+    /// (aligned with Daozai's 15-second explicit reveal window).
+    pub fn reveal_temporary(&mut self, mut card: OtpCard, duration_secs: u32) {
+        card.auto_hide_remaining_secs = duration_secs.clamp(5, self.policy.as_secs());
+        card.masked = false;
+        self.active = Some(card);
+    }
+
     /// Advances the countdown by `elapsed_secs`. Masks the code when the timer reaches 0.
     /// Returns `true` if the active OTP state changed.
     pub fn tick(&mut self, elapsed_secs: u32) -> bool {
@@ -145,6 +165,205 @@ pub fn display_otp_code(card: &OtpCard) -> String {
     } else {
         card.code.clone()
     }
+}
+
+/// Applies Daozai-aligned OTP display privacy to a cloned [`shell_island_core::MailDetail`]:
+/// when `otp_enabled` is true and the message's OTP is not currently active & unmasked, masks
+/// the code digits in subject/paragraphs and replaces `otp_code` with `"••••••"`.
+pub(crate) fn apply_detail_otp_privacy(
+    mut detail: shell_island_core::MailDetail,
+    otp_enabled: bool,
+    active_otp: Option<&OtpCard>,
+) -> shell_island_core::MailDetail {
+    if otp_enabled && let Some(code) = detail.otp_code.clone() {
+        let currently_visible = active_otp.is_some_and(|card| {
+            card.mail_id == detail.mail_id && !card.masked && card.auto_hide_remaining_secs > 0
+        });
+        if !currently_visible {
+            detail.subject = mask_otp_in_text(&detail.subject, &code);
+            for p in &mut detail.paragraphs {
+                *p = mask_otp_in_text(p, &code);
+            }
+            detail.otp_code = Some("••••••".to_owned());
+        }
+    }
+    detail
+}
+
+/// Masks occurrences of `code` (including full-width / hyphen / space / zero-width variants)
+/// inside `text` as `"••••••"` (aligned with Daozai's `mail_privacy::mask`).
+pub fn mask_otp_in_text(text: &str, code: &str) -> String {
+    let target: Vec<char> = code
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if target.is_empty() {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let mut j = i;
+        let mut matched = 0;
+        while j < chars.len() && matched < target.len() {
+            let ch = normalize_otp_char(chars[j]);
+            if ch == Some(target[matched]) {
+                matched += 1;
+                j += 1;
+            } else if matched > 0 && is_otp_separator(chars[j]) {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if matched == target.len() {
+            out.push_str("••••••");
+            i = j;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn normalize_otp_char(c: char) -> Option<char> {
+    let norm = match c {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+        _ => c,
+    };
+    norm.is_ascii_alphanumeric()
+        .then(|| norm.to_ascii_lowercase())
+}
+
+fn is_otp_separator(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '-'
+            | '\u{ff0d}'
+            | '\u{3000}'
+            | '\u{200b}'
+            | '\u{200c}'
+            | '\u{200d}'
+            | '\u{feff}'
+            | '\u{2060}'
+    )
+}
+
+/// Extracts an explicit relative OTP lifetime (in seconds, `1..=3600`) stated in the same short
+/// sentence as `code` (e.g. `"有效期30秒"`, `"5分钟内有效"`, `"valid for 5 minutes"`).
+/// Unrelated session/membership durations or conflicting values return `None`.
+pub fn extract_explicit_otp_lifetime_secs(subject: &str, body: &str, code: &str) -> Option<u32> {
+    let code_trim = code.trim();
+    if code_trim.is_empty() {
+        return None;
+    }
+    let mut values = Vec::new();
+    for sentence in subject
+        .split(['。', '!', '！', '\n', ';', '；'])
+        .chain(body.split(['。', '!', '！', '\n', ';', '；']))
+    {
+        if sentence.chars().count() > 240 || !sentence.contains(code_trim) {
+            continue;
+        }
+        let lower = sentence.to_ascii_lowercase();
+        let has_otp_ctx = sentence.contains("验证码")
+            || sentence.contains("驗證碼")
+            || lower.contains("verification code")
+            || lower.contains("one-time")
+            || lower.contains("otp")
+            || lower.contains("passcode");
+        if !has_otp_ctx {
+            continue;
+        }
+        if let Some(secs) = parse_sentence_lifetime_after_code(sentence, code_trim) {
+            values.push(secs);
+        }
+    }
+    let first = *values.first()?;
+    values.iter().all(|v| *v == first).then_some(first)
+}
+
+fn parse_sentence_lifetime_after_code(sentence: &str, code: &str) -> Option<u32> {
+    let idx = sentence.find(code)?;
+    let tail = &sentence[idx + code.len()..];
+    let tail_low = tail.to_ascii_lowercase();
+    if tail.contains("会员") || tail.contains("會員") || tail_low.contains("membership") {
+        return None;
+    }
+    let bytes = tail_low.as_bytes();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i - start > 3 {
+            continue;
+        }
+        let Ok(n) = tail_low[start..i].parse::<u32>() else {
+            continue;
+        };
+        let rest = tail_low[i..].trim_start();
+        let before = tail_low[..start].trim_end();
+        let (unit_mult, after_unit) = if let Some(r) = rest.strip_prefix("秒钟") {
+            (1u32, r)
+        } else if let Some(r) = rest.strip_prefix('秒') {
+            (1u32, r)
+        } else if let Some(r) = rest.strip_prefix("seconds") {
+            (1u32, r)
+        } else if let Some(r) = rest.strip_prefix("second") {
+            (1u32, r)
+        } else if let Some(r) = rest.strip_prefix("分钟") {
+            (60u32, r)
+        } else if let Some(r) = rest.strip_prefix("分鐘") {
+            (60u32, r)
+        } else if let Some(r) = rest.strip_prefix("minutes") {
+            (60u32, r)
+        } else if let Some(r) = rest.strip_prefix("minute") {
+            (60u32, r)
+        } else if let Some(r) = rest.strip_prefix("mins") {
+            (60u32, r)
+        } else if let Some(r) = rest.strip_prefix("min") {
+            (60u32, r)
+        } else if let Some(r) = rest.strip_prefix("小时") {
+            (3600u32, r)
+        } else if let Some(r) = rest.strip_prefix("小時") {
+            (3600u32, r)
+        } else if let Some(r) = rest.strip_prefix("hours") {
+            (3600u32, r)
+        } else if let Some(r) = rest.strip_prefix("hour") {
+            (3600u32, r)
+        } else {
+            continue;
+        };
+        let valid_cue = before.contains("有效")
+            || before.contains("valid for")
+            || before.contains("expires in")
+            || before.contains("expire in")
+            || after_unit.starts_with("内有效")
+            || after_unit.starts_with("內有效")
+            || after_unit.starts_with("后失效")
+            || after_unit.starts_with("後失效")
+            || after_unit.starts_with("内使用");
+        if !valid_cue {
+            continue;
+        }
+        let secs = n.checked_mul(unit_mult)?;
+        if secs == 0 || secs > 3600 {
+            return None;
+        }
+        found.push(secs);
+    }
+    let first = *found.first()?;
+    found.iter().all(|v| *v == first).then_some(first)
 }
 
 const ZH_OTP_KEYWORDS: &[&str] = &[

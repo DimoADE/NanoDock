@@ -36,7 +36,7 @@ use super::detached_pool::{
 };
 use super::main_drag::MainIslandDragState;
 use super::module_hub::IslandModuleHub;
-use super::placement::MainWindowOp;
+use super::placement::{CompactIdleState, MainWindowOp};
 
 /// Central `Send` controller coordinating the main NanoIsland overlay window and its detached
 /// floating module pool.
@@ -88,6 +88,7 @@ pub struct NanoIslandController {
     pub(super) last_media: Option<IslandMediaActivity>,
     pub(super) last_network: Option<IslandNetworkActivity>,
     im_app_icon_cache: ImAppIconCache,
+    pub(super) compact_idle: CompactIdleState,
 }
 
 impl NanoIslandController {
@@ -164,6 +165,7 @@ impl NanoIslandController {
             last_media: None,
             last_network: None,
             im_app_icon_cache: ImAppIconCache::default(),
+            compact_idle: CompactIdleState::default(),
         }
     }
 
@@ -325,6 +327,7 @@ impl NanoIslandController {
             self.phase = IslandPhase::Compact;
         }
         self.set_polled_cursor_inside(None);
+        self.clear_compact_idle_state();
         self.sync_cursor_hit_cache_active();
         if let Some(h) = &self.island_handle {
             h.update(|st, _| {
@@ -352,6 +355,7 @@ impl NanoIslandController {
         let prev_show_network = self.prefs.show_network_speed;
 
         self.prefs = next.clone();
+        self.clear_compact_idle_state();
         self.cached_compact_rect_dip = None;
         self.cached_expanded_rect_dip = None;
         self.refresh_cached_appearance(host.as_ref());
@@ -486,6 +490,7 @@ impl NanoIslandController {
                 host.sync_menubar_avoidance(None);
                 return self.hide_main_surface(false);
             }
+            let _ = self.unshrink_compact_canvas(host.as_ref());
             h.update(|st, tx| {
                 st.toggle_expand();
                 tx.wake_after(Duration::ZERO);
@@ -523,9 +528,10 @@ impl NanoIslandController {
             self.sync_cursor_hit_cache_active();
             return;
         }
-        if self.last_window_rect_px.is_none() {
+        let unshrunk = next != IslandPhase::Compact && self.unshrink_compact_canvas(host);
+        if !unshrunk && self.last_window_rect_px.is_none() {
             self.reposition_main_window(host, true);
-        } else {
+        } else if !unshrunk {
             self.sync_top_edge_exclusion(host);
             self.refresh_cursor_hit_cache(host);
         }
@@ -698,6 +704,7 @@ impl NanoIslandController {
         if !self.should_be_visible() || !self.prefs.show_system_hud {
             return (false, MainWindowOp::None);
         }
+        self.clear_compact_idle_state();
         if let Some(h) = &self.island_handle {
             h.update(move |st, _| st.trigger_system_hud(hud));
             let op = self.ensure_main_window_shown(host);
@@ -804,6 +811,7 @@ impl NanoIslandController {
     pub(crate) fn shutdown(&mut self, host: &dyn IslandHostBridge) -> MainWindowOp {
         self.bridge_session = None;
         self.main_drag = None;
+        self.clear_compact_idle_state();
         self.user_toggled_hidden = true;
         self.sync_shared_hud_visibility();
         if let Some(surf) = self.surface.as_ref() {
@@ -893,12 +901,33 @@ impl NanoIslandController {
     }
 
     /// Synchronizes the live top-edge NanoIsland horizontal footprint into `MenuBarState` so tray
-    /// icons skip or collect around the island (and immediately clear when hidden/disabled).
+    /// icons, quick launchers, and status capsules skip or collect around the island in BOTH
+    /// `Compact` and `Expanded` phases (and immediately clear when hidden/disabled).
     pub(super) fn sync_menubar_avoidance(&self, host: &dyn IslandHostBridge) {
-        let cap_px = if self.phase == IslandPhase::Compact {
-            self.live_capsule_screen_rect_px()
-        } else {
-            self.main_capsule_screen_rect_px(IslandPhase::Compact)
+        let cap_px = match self.phase {
+            IslandPhase::Expanded => {
+                let target = self.main_capsule_screen_rect_px(IslandPhase::Expanded);
+                let live = self.live_capsule_screen_rect_px();
+                match (live, target) {
+                    (Some(a), Some(b)) => Some(RectPx::new(
+                        a.left.min(b.left),
+                        a.top.min(b.top),
+                        a.right.max(b.right),
+                        a.bottom.max(b.bottom),
+                    )),
+                    (a, b) => a.or(b),
+                }
+            }
+            IslandPhase::Compact => {
+                let target = self.main_capsule_screen_rect_px(IslandPhase::Compact);
+                let live = self.live_capsule_screen_rect_px();
+                match (live, target) {
+                    (Some(l), Some(t)) if l.height() <= t.height() + 24 => Some(l),
+                    (_, Some(t)) => Some(t),
+                    (l, None) => l,
+                }
+            }
+            _ => self.main_capsule_screen_rect_px(IslandPhase::Compact),
         };
         let span = compute_island_menubar_avoidance_dip(
             self.prefs.enabled,

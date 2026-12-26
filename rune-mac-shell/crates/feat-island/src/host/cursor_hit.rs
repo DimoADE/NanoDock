@@ -366,11 +366,17 @@ impl NanoIslandController {
                 });
                 if self.last_polled_cursor_inside != Some(inside) {
                     self.set_polled_cursor_inside(Some(inside));
-                    if inside
-                        && !self.screenshot_yielded
-                        && let Some(surf) = self.surface.as_ref()
-                    {
-                        let _ = surf.ensure_topmost();
+                    if inside {
+                        if self.compact_idle.shrunk {
+                            let _ = self.unshrink_compact_canvas(host);
+                        } else {
+                            self.compact_idle.elapsed_secs = 0.0;
+                        }
+                        if !self.screenshot_yielded
+                            && let Some(surf) = self.surface.as_ref()
+                        {
+                            let _ = surf.ensure_topmost();
+                        }
                     }
                     if let Some(h) = &self.island_handle {
                         h.update(move |st, tx| {

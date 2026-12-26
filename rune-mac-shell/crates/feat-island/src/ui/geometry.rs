@@ -4,14 +4,14 @@
 use shell_island_core::IslandAlertKind;
 
 use super::model::{
-    ISLAND_COMPACT_H_DIP, ISLAND_COMPACT_MIN_W_DIP, ISLAND_EDGE_STRIP_LONG_DIP,
-    ISLAND_EDGE_STRIP_THICK_DIP, ISLAND_EXPANDED_H_DIP, ISLAND_EXPANDED_W_DIP,
-    ISLAND_MAIN_CANVAS_PAD_DIP, ISLAND_PAGE_AI_AGENTS, ISLAND_PAGE_AI_QUOTA, ISLAND_PAGE_CALENDAR,
-    ISLAND_PAGE_CLIPBOARD, ISLAND_PAGE_DEVICES, ISLAND_PAGE_HEALTH, ISLAND_PAGE_MAIL,
-    ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE,
-    ISLAND_PAGE_PRIVACY, ISLAND_PAGE_SHELF, ISLAND_PAGE_TODOS, ISLAND_VERTICAL_H_DIP,
-    ISLAND_VERTICAL_W_DIP, IslandAlign, IslandDockMode, IslandMediaActivity, IslandPhase,
-    NanoIslandV2Config,
+    ISLAND_COMPACT_H_DIP, ISLAND_COMPACT_IDLE_SHRINK_SECS, ISLAND_COMPACT_MIN_W_DIP,
+    ISLAND_COMPACT_PARK_PAD_DIP, ISLAND_EDGE_STRIP_LONG_DIP, ISLAND_EDGE_STRIP_THICK_DIP,
+    ISLAND_EXPANDED_H_DIP, ISLAND_EXPANDED_W_DIP, ISLAND_MAIN_CANVAS_PAD_DIP,
+    ISLAND_PAGE_AI_AGENTS, ISLAND_PAGE_AI_QUOTA, ISLAND_PAGE_CALENDAR, ISLAND_PAGE_CLIPBOARD,
+    ISLAND_PAGE_DEVICES, ISLAND_PAGE_HEALTH, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA,
+    ISLAND_PAGE_MESSAGES, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_PRIVACY,
+    ISLAND_PAGE_SHELF, ISLAND_PAGE_TODOS, ISLAND_VERTICAL_H_DIP, ISLAND_VERTICAL_W_DIP,
+    IslandAlign, IslandDockMode, IslandMediaActivity, IslandPhase, NanoIslandV2Config,
 };
 use super::overlays::should_render_compact_banner;
 use super::state::NanoIslandState;
@@ -34,6 +34,11 @@ impl NanoIslandState {
     /// Updates the elastic compact-width spring target to match active resident slots.
     pub fn sync_compact_width_target(&mut self, snap: bool) {
         let target = super::resident_bar::desired_compact_width_dip(self);
+        if (target - self.compact_width_spring.value()).abs() > 2.0
+            || (target - self.compact_width_spring.target).abs() > 2.0
+        {
+            self.reset_compact_idle_shrink();
+        }
         if snap {
             self.compact_width_spring.snap(target);
             let pet_ctx = super::pet_face::pet_context_for(self);
@@ -47,6 +52,7 @@ impl NanoIslandState {
     /// Replaces the v2 configuration, reconciles `active_tab_widget_id` against still-enabled
     /// pages, and updates the elastic compact-width spring target.
     pub fn set_v2_config(&mut self, v2: NanoIslandV2Config) {
+        self.reset_compact_idle_shrink();
         self.v2 = v2;
         if let Some(active) = &self.active_tab_widget_id {
             let pages = self.available_page_ids();
@@ -249,6 +255,101 @@ impl NanoIslandState {
         }
     }
 
+    /// Returns `true` ONLY when NanoIsland is settled in `Compact` phase with no hover, alert
+    /// banner, system HUD, file/bridge drag, IM side-wing, or active geometry spring motion.
+    #[inline]
+    pub fn can_shrink_compact_canvas(&self) -> bool {
+        self.phase == IslandPhase::Compact
+            && !self.pointer_inside
+            && !self.file_drag_hovering
+            && !self.alert_hovered
+            && self.hover_timer_secs.is_none()
+            && self.wake_banner_timer_secs.is_none()
+            && self.hub.active_alert.is_none()
+            && self.system_hud.is_none()
+            && self.bridge_drag.is_none()
+            && !super::im_wing::should_show_im_side_wing(self)
+            && !self.is_bounds_animating()
+            && self.expand_progress.value() <= 0.01
+            && self.edge_reveal.value() >= 0.99
+            && self.hover_swell.value() <= 0.01
+    }
+
+    /// Resets the compact idle countdown and immediately unshrinks a parked canvas.
+    /// Returns `true` when `compact_idle_shrunk` transitioned from `true` to `false`.
+    #[inline]
+    pub fn reset_compact_idle_shrink(&mut self) -> bool {
+        self.compact_idle_elapsed_secs = 0.0;
+        let was_shrunk = self.compact_idle_shrunk;
+        self.compact_idle_shrunk = false;
+        was_shrunk
+    }
+
+    /// Advances the 30-second compact idle shrink clock by `dt_secs` (driven by low-frequency
+    /// host ticks, preserving strict 0 FPS idle).
+    ///
+    /// Returns `true` ONLY when `compact_idle_shrunk` flips (`false -> true` at `>= 30s` or
+    /// `true -> false` immediately when eligibility is lost).
+    pub fn advance_compact_idle(&mut self, dt_secs: f32) -> bool {
+        let dt = if dt_secs.is_finite() {
+            dt_secs.max(0.0)
+        } else {
+            0.0
+        };
+        if !self.can_shrink_compact_canvas() {
+            return self.reset_compact_idle_shrink();
+        }
+        if self.compact_idle_shrunk {
+            return false;
+        }
+        self.compact_idle_elapsed_secs += dt;
+        if self.compact_idle_elapsed_secs >= ISLAND_COMPACT_IDLE_SHRINK_SECS {
+            self.compact_idle_shrunk = true;
+            return true;
+        }
+        false
+    }
+
+    /// Computes the tight parked transparent canvas `(width, height)` in DIP for settled compact
+    /// idle mode, preserving [`ISLAND_COMPACT_PARK_PAD_DIP`] shadow/swell headroom and keeping
+    /// the compact capsule at the exact same screen-space coordinates across all dock modes and
+    /// horizontal alignments.
+    pub fn compact_parked_canvas_size_dip(&self) -> (f32, f32) {
+        let (fixed_w, fixed_h) = self.fixed_canvas_size_dip();
+        let (compact_w, compact_h) = self.compact_size_dip();
+        let pad = ISLAND_COMPACT_PARK_PAD_DIP;
+        let notch = self.is_effective_edge_notch();
+        let align_even = |v: f32| (v * 0.5).ceil() * 2.0;
+
+        let (parked_w, parked_h) = if self.config.dock_mode.is_vertical() {
+            let pad_w = if notch { pad } else { pad * 2.0 };
+            (compact_w + pad_w, align_even(compact_h + pad * 2.0))
+        } else {
+            // Left/Right horizontal alignments anchor the capsule at `ISLAND_MAIN_CANVAS_PAD_DIP`
+            // inside the canvas (`place_capsule_in_canvas`), so keeping `ISLAND_MAIN_CANVAS_PAD_DIP`
+            // on horizontal flanks guarantees 0.0 DIP screen-space X drift on shrink/unshrink.
+            let pad_w = match self.config.horizontal_align {
+                IslandAlign::Center => pad * 2.0,
+                IslandAlign::Left | IslandAlign::Right => ISLAND_MAIN_CANVAS_PAD_DIP * 2.0,
+            };
+            let pad_h = if notch { pad } else { pad * 2.0 };
+            (align_even(compact_w + pad_w), compact_h + pad_h)
+        };
+        (parked_w.min(fixed_w), parked_h.min(fixed_h))
+    }
+
+    /// Returns the live effective main-window canvas `(width, height)` in DIP:
+    /// [`Self::compact_parked_canvas_size_dip`] when idle-parked in settled compact mode,
+    /// otherwise [`Self::fixed_canvas_size_dip`].
+    #[inline]
+    pub fn effective_canvas_size_dip(&self) -> (f32, f32) {
+        if self.compact_idle_shrunk && self.can_shrink_compact_canvas() {
+            self.compact_parked_canvas_size_dip()
+        } else {
+            self.fixed_canvas_size_dip()
+        }
+    }
+
     /// Computes the deterministic canvas-local `[x, y, w, h]` rect (DIP) of the external Daozai
     /// IM unread side-wing capsule when visible.
     ///
@@ -325,7 +426,39 @@ impl NanoIslandState {
             (raw_w * drag_sw).clamp(min_w, cw),
             (raw_h * drag_sh).clamp(min_h, ch),
         );
+        self.place_capsule_in_canvas(cw, ch, w, h, reveal)
+    }
 
+    /// Settled canvas-local `[x, y, w, h]` of the expanded card (`expand = 1.0, reveal = 1.0`,
+    /// zero spring overshoot / hover-swell / drag-squish). Used to pin expanded inner content
+    /// at fixed canvas coordinates while the elastic outer glass shell morphs around it.
+    pub fn settled_expanded_rect_dip(&self, canvas_w: f32, canvas_h: f32) -> [f32; 4] {
+        let cw = canvas_w.max(1.0);
+        let ch = canvas_h.max(1.0);
+        let (raw_exp_w, raw_exp_h) = self.expanded_size_dip();
+        let (ew, eh) = (raw_exp_w.min(cw), raw_exp_h.min(ch));
+        self.place_capsule_in_canvas(cw, ch, ew, eh, 1.0)
+    }
+
+    /// Settled canvas-local `[x, y, w, h]` of the compact capsule (`expand = 0.0, reveal = 1.0`,
+    /// zero hover-swell / drag-squish). Used to keep compact inner content anchored during
+    /// expand crossfade without jumping or reflowing.
+    pub fn settled_compact_rect_dip(&self, canvas_w: f32, canvas_h: f32) -> [f32; 4] {
+        let cw = canvas_w.max(1.0);
+        let ch = canvas_h.max(1.0);
+        let (raw_cw, raw_ch) = self.compact_size_dip();
+        let (w, h) = (raw_cw.min(cw), raw_ch.min(ch));
+        self.place_capsule_in_canvas(cw, ch, w, h, 1.0)
+    }
+
+    fn place_capsule_in_canvas(
+        &self,
+        cw: f32,
+        ch: f32,
+        w: f32,
+        h: f32,
+        reveal: f32,
+    ) -> [f32; 4] {
         let pad_in = ISLAND_MAIN_CANVAS_PAD_DIP
             .min(((cw - w) * 0.5).max(0.0));
 

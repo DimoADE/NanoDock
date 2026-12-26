@@ -2,6 +2,27 @@
 //! `feat-appmgr` vertical feature crate (`AppMgrHostBridge`, `AppMgrFeature`, and the lazy
 //! `"app_manager"` Rune `WindowSpec`).
 
+fn try_launch_appmgr_external(target: &Option<crate::state::AppMgrFocusTarget>) -> bool {
+    crate::features::tool_launcher::try_launch_for_active_runtime(
+        nano_shell_api::OutOfProcessToolKind::AppMgr,
+        |req| {
+            req.query = target.as_ref().and_then(|t| {
+                let title = t.title.trim();
+                if !title.is_empty() {
+                    Some(title.to_owned())
+                } else {
+                    t.app_id
+                        .as_deref()
+                        .or(t.aumid.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                }
+            });
+        },
+    )
+}
+
 #[cfg(feature = "feat-appmgr")]
 mod imp {
     use std::path::PathBuf;
@@ -163,6 +184,7 @@ mod imp {
         headless: bool,
         initial_scene: Option<&str>,
     ) -> AnyWindowSpec {
+        crate::features::tool_launcher::bind_shell_runtime(runtime);
         let bridge: Arc<dyn AppMgrHostBridge> =
             Arc::new(ShellRuntimeAppMgrBridge::new(Arc::clone(runtime)));
         let config = AppMgrLaunchConfig::from_bridge(bridge.as_ref(), headless, initial_scene);
@@ -205,6 +227,9 @@ mod imp {
 
     /// Opens or focuses NanoAppManager, returning `true` when the controller is mounted.
     pub fn open_app_manager(target: Option<AppMgrFocusTarget>, start_uninstall: bool) -> bool {
+        if super::try_launch_appmgr_external(&target) {
+            return true;
+        }
         let Some(weak) = active_controller_weak() else {
             return false;
         };
@@ -275,8 +300,8 @@ mod disabled {
 
     use crate::state::AppMgrFocusTarget;
 
-    pub fn open_app_manager(_target: Option<AppMgrFocusTarget>, _start_uninstall: bool) -> bool {
-        false
+    pub fn open_app_manager(target: Option<AppMgrFocusTarget>, _start_uninstall: bool) -> bool {
+        super::try_launch_appmgr_external(&target)
     }
 
     pub fn sync_appmgr_prefs(_prefs: &NanoAppManagerPreferences) {}

@@ -135,7 +135,12 @@ pub fn build_desktop_widgets_window_spec(
     }
 
     let (origin_px, win_rect_px) = if let Ok(ctrl) = controller.lock() {
-        (ctrl.work_area_origin_px, ctrl.work_area_window_rect_px())
+        let rect = if is_headless {
+            ctrl.work_area_window_rect_px()
+        } else {
+            ctrl.primary_initial_window_rect_px()
+        };
+        ((rect.left, rect.top), rect)
     } else {
         ((0, 0), shell_compositor::RectPx::new(0, 0, 1280, 800))
     };
@@ -298,6 +303,8 @@ impl DesktopWidgetsController {
             .ok()
             .and_then(|jh| jh.join().ok())
             .unwrap_or_default();
+        self.virtual_desktop_mode = true;
+        self.occlusion_park.clear_all();
         self.locale = locale;
         self.desktop_focused = true;
         self.cards = cards;

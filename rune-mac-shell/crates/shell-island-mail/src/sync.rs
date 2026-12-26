@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use shell_island_core::{
     CalendarEvent, IslandAlertBanner, IslandAlertKind, MailAccountConfig, MailDetail, MailSummary,
@@ -13,6 +14,7 @@ use crate::imap_client::{
     DEFAULT_FETCH_LIMIT, DEFAULT_IMAP_TIMEOUT, ImapClient, ImapError, ImapSession, InboxStatus,
     ProxyConfig, default_trash_mailbox, detect_unsupported_outlook_account, needs_pre_login_id,
 };
+use crate::otp::extract_explicit_otp_lifetime_secs;
 use crate::parser::parse_rfc822_message;
 use crate::service::{
     AccountRuntimeStatus, CachedMessage, MAX_CACHED_MESSAGES, MailServiceState,
@@ -235,10 +237,23 @@ fn sync_single_account(
         .map(|raw| (raw.uid, !raw.seen, parse_rfc822_message(&raw.raw_rfc822)))
         .collect();
     if let Ok(mut st) = state.lock() {
+        let is_initial_sync = !st.initialized_accounts.contains(&account.account_id);
+        st.initialized_accounts.insert(account.account_id.clone());
+        let is_new = !is_initial_sync;
         let mut inserted_any = false;
         for (uid, unread, parsed) in pre_parsed {
-            if insert_pre_parsed_message(&mut st, &account.account_id, &label, uid, unread, parsed, false)
-                .is_some()
+            if insert_pre_parsed_message(
+                &mut st,
+                &account.account_id,
+                &label,
+                uid,
+                unread,
+                parsed,
+                false,
+                is_new,
+                true,
+            )
+            .is_some()
             {
                 inserted_any = true;
             }
@@ -264,9 +279,20 @@ pub(crate) fn insert_parsed_message(
         return None;
     }
     let parsed = parse_rfc822_message(raw_rfc822);
-    insert_pre_parsed_message(st, account_id, account_label, uid, unread, parsed, true)
+    insert_pre_parsed_message(
+        st,
+        account_id,
+        account_label,
+        uid,
+        unread,
+        parsed,
+        true,
+        true,
+        false,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_pre_parsed_message(
     st: &mut MailServiceState,
     account_id: &str,
@@ -275,6 +301,8 @@ fn insert_pre_parsed_message(
     unread: bool,
     parsed: crate::parser::ParsedMail,
     sort_now: bool,
+    is_new: bool,
+    enforce_age: bool,
 ) -> Option<MailSummary> {
     let mail_id = format!("{account_id}:{uid}");
     if st.messages.iter().any(|m| m.summary.mail_id == mail_id) {
@@ -312,28 +340,50 @@ fn insert_pre_parsed_message(
         has_calendar_invite: !parsed.invites.is_empty(),
     };
 
-    if let Some(code) = &effective_otp {
-        let card = OtpCard {
-            mail_id: mail_id.clone(),
-            account_id: account_id.to_owned(),
-            code: code.clone(),
-            sender: summary.sender.clone(),
-            subject: summary.subject.clone(),
-            received_unix_secs: summary.received_unix_secs,
-            auto_hide_remaining_secs: st.otp_manager.policy().as_secs(),
-            masked: false,
+    if is_new && let Some(code) = &effective_otp {
+        let joined_body = detail.paragraphs.join("\n");
+        let explicit = extract_explicit_otp_lifetime_secs(&detail.subject, &joined_body, code);
+        let limit = st
+            .otp_manager
+            .policy()
+            .as_secs()
+            .min(explicit.unwrap_or(u32::MAX));
+        let remaining = if enforce_age && summary.received_unix_secs > 0 {
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            if now_unix >= summary.received_unix_secs {
+                let age = (now_unix - summary.received_unix_secs).min(u32::MAX as i64) as u32;
+                limit.saturating_sub(age)
+            } else {
+                limit
+            }
+        } else {
+            limit
         };
-        st.otp_manager.activate(card);
-        st.alerts.push(IslandAlertBanner {
-            id: format!("otp:{mail_id}"),
-            kind: IslandAlertKind::OtpVerification,
-            title: format!("验证码 {code}"),
-            body: format!("{} · {}", summary.sender, summary.subject),
-            action_label: Some(format!("复制 {code}")),
-            action_payload: Some(format!("copy_otp:{code}")),
-            ttl_secs: st.otp_manager.policy().as_secs().min(30),
-        });
-    } else if !st.otp_only_notify && unread {
+        if remaining > 0 {
+            let card = OtpCard {
+                mail_id: mail_id.clone(),
+                account_id: account_id.to_owned(),
+                code: code.clone(),
+                sender: summary.sender.clone(),
+                subject: summary.subject.clone(),
+                received_unix_secs: summary.received_unix_secs,
+                auto_hide_remaining_secs: remaining,
+                masked: false,
+            };
+            st.otp_manager.activate_with_limit(card, remaining);
+            st.alerts.push(IslandAlertBanner {
+                id: format!("otp:{mail_id}"),
+                kind: IslandAlertKind::OtpVerification,
+                title: format!("验证码 {code}"),
+                body: format!("{} · {}", summary.sender, summary.subject),
+                action_label: Some(format!("复制 {code}")),
+                action_payload: Some(format!("copy_otp:{code}")),
+                ttl_secs: remaining.min(30),
+            });
+        }
+    } else if is_new && !st.otp_only_notify && unread {
         st.alerts.push(IslandAlertBanner {
             id: format!("mail:{mail_id}"),
             kind: IslandAlertKind::Info,

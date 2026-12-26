@@ -13,9 +13,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GetForegroundWindow, GetWindowRect,
-    HSHELL_REDRAW, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED, IsIconic,
-    IsWindow, KillTimer, PostQuitMessage, SetTimer, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_NCDESTROY, WM_PAINT, WM_TIMER,
+    GetWindowThreadProcessId, HSHELL_REDRAW, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED,
+    HSHELL_WINDOWDESTROYED, IsIconic, IsWindow, IsWindowVisible, KillTimer, PostQuitMessage,
+    SetTimer, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_NCDESTROY, WM_PAINT, WM_TIMER,
 };
 
 use super::super::enumerate::read_window_title_nonblocking;
@@ -220,8 +220,27 @@ unsafe fn handle_shellhook_message(
     match code {
         HSHELL_FLASH => {
             if target_hwnd != 0 {
-                let live_fg = unsafe { GetForegroundWindow() }.0 as isize;
-                if live_fg != target_hwnd {
+                let fg_win = unsafe { GetForegroundWindow() };
+                let live_fg = fg_win.0 as isize;
+                let target_win = HWND(target_hwnd as *mut c_void);
+                let live_target = unsafe { IsWindow(Some(target_win)) }.as_bool();
+                let same_pid_as_fg = if live_target && live_fg != 0 {
+                    let mut target_pid = 0u32;
+                    let mut fg_pid = 0u32;
+                    unsafe {
+                        let _ = GetWindowThreadProcessId(target_win, Some(&mut target_pid));
+                        let _ = GetWindowThreadProcessId(fg_win, Some(&mut fg_pid));
+                    }
+                    target_pid != 0 && target_pid == fg_pid
+                } else {
+                    false
+                };
+                // Hidden non-iconic helper/tray message windows (e.g. WeChat 4.x
+                // `Qt51514WxTrayIconMessageWindowClass` / hidden Qt helper) are not taskbar windows.
+                let hidden_non_iconic = live_target
+                    && !unsafe { IsWindowVisible(target_win) }.as_bool()
+                    && !unsafe { IsIconic(target_win) }.as_bool();
+                if live_fg != target_hwnd && !same_pid_as_fg && !hidden_non_iconic {
                     state.inner.borrow_mut().flashing_hwnds.insert(target_hwnd);
                     let mut flash_event = {
                         let guard = state.snapshot.read().unwrap_or_else(|e| e.into_inner());

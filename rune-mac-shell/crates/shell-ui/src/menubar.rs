@@ -330,6 +330,7 @@ fn resolve_tray_avoidance<'a>(
     px_scale: f32,
     is_full_expand_mode: bool,
     tray_right_edge_in_bar: f32,
+    prefix_w: f32,
     active_island_span: Option<[f32; 2]>,
     drag_preview: Option<&TrayDragPreviewLayout>,
 ) -> ResolvedTrayAvoidance<'a> {
@@ -367,7 +368,9 @@ fn resolve_tray_avoidance<'a>(
                 };
             }
             TrayIslandAvoidanceMode::IconCollection => {
-                let avail_right_w = (tray_right_edge_in_bar - island_r).max(0.0);
+                // Reserve width for status capsules and quick launchers positioned immediately to
+                // the left of the tray strip so they stay clear of NanoIsland's right edge.
+                let avail_right_w = (tray_right_edge_in_bar - island_r - prefix_w).max(0.0);
                 let split = split_tray_for_icon_collection(
                     avail_right_w,
                     pinned_items.len(),
@@ -457,6 +460,81 @@ fn compute_max_expanded_tray(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_right_prefix_and_tray<'a>(
+    s: &MenuBarState,
+    theme: &MenuBarClusterTheme,
+    effective_bar_w: f32,
+    quick_launchers_w: f32,
+    status_cluster_w: f32,
+    tray_len: usize,
+    displayed_left_items: &'a [&'a TrayIconViewItem],
+    pinned_items: &'a [&'a TrayIconViewItem],
+    has_overflow_chevron: bool,
+    left_zone_progress: f32,
+    scale: f32,
+    is_full_expand_mode: bool,
+    tray_right_edge_in_bar: f32,
+    active_island_span: Option<[f32; 2]>,
+    drag_preview: Option<&TrayDragPreviewLayout>,
+) -> (Vec<El>, f32, ResolvedTrayAvoidance<'a>) {
+    // Build status capsules + quick launchers first so IconCollection reserves their width to the
+    // right of NanoIsland and SkipIsland cleanly skips any prefix items that would overlap it.
+    let raw_tray_w_est = if tray_len == 0 {
+        0.0
+    } else {
+        compute_dual_zone_tray_geometry_ex(
+            0.0,
+            pinned_items.len(),
+            displayed_left_items.len(),
+            has_overflow_chevron,
+            left_zone_progress,
+            scale,
+            false,
+            is_full_expand_mode,
+        )
+        .total_w()
+            + MENUBAR_RIGHT_GUTTER_DIP
+    };
+    let menu_reserve = if s.application_menus.is_empty() { 0.0 } else { 160.0 };
+    let island_span_w = active_island_span.map_or(0.0, |[l, r]| (r - l).max(0.0));
+    let capsule_budget = (effective_bar_w
+        - raw_tray_w_est.min((effective_bar_w * 0.55).max(0.0))
+        - quick_launchers_w
+        - status_cluster_w
+        - island_span_w
+        - MENUBAR_LEFT_CLUSTER_FULL_W_DIP
+        - menu_reserve)
+        .max(0.0);
+    let (mut prefix_items, capsules_w) = finder::capsule_items(s, theme, capsule_budget);
+    let launcher_items = clusters::build_launcher_items(s, theme);
+    let prefix_w = capsules_w + (launcher_items.len() as f32 * 24.0);
+    prefix_items.extend(launcher_items);
+
+    let resolved = resolve_tray_avoidance(
+        s,
+        displayed_left_items,
+        pinned_items,
+        has_overflow_chevron,
+        left_zone_progress,
+        scale,
+        is_full_expand_mode,
+        tray_right_edge_in_bar,
+        prefix_w,
+        active_island_span,
+        drag_preview,
+    );
+
+    let prefix_right_anchor_x = if tray_len > 0 {
+        (tray_right_edge_in_bar - resolved.tray_geom.total_w()).max(0.0)
+    } else {
+        tray_right_edge_in_bar
+    };
+    let (prefix_elements, prefix_laid_out_w) =
+        finder::layout_prefix_avoiding_island(prefix_items, prefix_right_anchor_x, active_island_span);
+    (prefix_elements, prefix_laid_out_w, resolved)
+}
+
 /// Declarative Rune view for the full-width `28 DIP` interactive macOS-style MenuBar.
 pub fn menubar_view(s: &MenuBarState, cx: &mut Cx<MenuBarState>) -> El {
     let motion_profile = ShellMotionProfile::from_config(&s.motion_config, s.reduce_motion);
@@ -540,15 +618,19 @@ pub fn menubar_view(s: &MenuBarState, cx: &mut Cx<MenuBarState>) -> El {
     let fallback_right_edge = (effective_bar_w
         - MENUBAR_SAFE_MARGIN_X_DIP
         - status_cluster_w
-        - MENUBAR_RIGHT_GUTTER_DIP)
-        .max(0.0);
+        - if tray_len > 0 {
+            MENUBAR_RIGHT_GUTTER_DIP
+        } else {
+            0.0
+        })
+    .max(0.0);
     let tray_right_edge_in_bar = s
         .right_of_tray_width_dip
-        .filter(|&w| w > 0.5)
+        .filter(|&w| w > 0.5 && tray_len > 0)
         .map(|w| (effective_bar_w - w).max(0.0))
         .or_else(|| {
             s.tray_strip_rect
-                .filter(|r| r[2] > 0.5)
+                .filter(|r| r[2] > 0.5 && tray_len > 0)
                 .map(|r| r[0] + r[2])
         })
         .unwrap_or(fallback_right_edge);
@@ -562,8 +644,14 @@ pub fn menubar_view(s: &MenuBarState, cx: &mut Cx<MenuBarState>) -> El {
             cx.env().scale,
         )
     });
-    let resolved = resolve_tray_avoidance(
+
+    let (prefix_elements, prefix_laid_out_w, resolved) = resolve_right_prefix_and_tray(
         s,
+        &theme,
+        effective_bar_w,
+        quick_launchers_w,
+        status_cluster_w,
+        tray_len,
         displayed_left_items,
         &pinned_items,
         has_overflow_chevron,
@@ -574,23 +662,21 @@ pub fn menubar_view(s: &MenuBarState, cx: &mut Cx<MenuBarState>) -> El {
         active_island_span,
         drag_preview.as_ref(),
     );
+
     let estimated_right_w = if tray_len == 0 {
         0.0
     } else {
         resolved.tray_geom.total_w() + MENUBAR_RIGHT_GUTTER_DIP
-    } + quick_launchers_w
+    } + prefix_laid_out_w
         + status_cluster_w;
-    let spare = (effective_bar_w - estimated_right_w - MENUBAR_LEFT_CLUSTER_FULL_W_DIP).max(0.0);
-    let menu_reserve = if s.application_menus.is_empty() { 0.0 } else { 160.0 };
-    let (capsules, capsules_width) = finder::capsules(s, &theme, (spare - menu_reserve).max(0.0));
-    let left_budget = effective_bar_w - estimated_right_w - capsules_width;
+    let left_budget = effective_bar_w - estimated_right_w;
     let title_budget = (left_budget - MENUBAR_LEFT_CLUSTER_FULL_W_DIP).max(0.0);
     let show_app_name = left_budget >= MENUBAR_LEFT_CLUSTER_FULL_W_DIP;
 
     let left = build_left_cluster(s, show_app_name, title_budget, &theme);
     let right = build_right_cluster(
         s,
-        capsules,
+        prefix_elements,
         tray_len,
         resolved.visible_left,
         resolved.visible_pinned,

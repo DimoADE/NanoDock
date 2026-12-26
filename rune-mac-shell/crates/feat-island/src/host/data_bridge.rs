@@ -290,34 +290,53 @@ pub(crate) fn dispatch_island_widget_action(token: CallbackToken, bridge: &dyn I
 
 const IM_ICON_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
 
+/// Returns `true` when `raw` (lowercased) clearly belongs to a non-IM sibling of `app` (for
+/// example `QQMusic.exe` / `"QQ音乐"` for `ImAppKind::Qq`, or `"企业微信"` for `ImAppKind::WeChat`).
+fn is_excluded_sibling_text(app: ImAppKind, lower: &str) -> bool {
+    match app {
+        ImAppKind::WeChat => {
+            lower.contains("wxwork") || lower.contains("wecom") || lower.contains("企业微信")
+        }
+        ImAppKind::Qq => {
+            lower.contains("music")
+                || lower.contains("qmusic")
+                || lower.contains("音乐")
+                || lower.contains("browser")
+                || lower.contains("浏览器")
+                || lower.contains("game")
+                || lower.contains("游戏")
+                || lower.contains("mail")
+                || lower.contains("邮箱")
+                || lower.contains("player")
+                || lower.contains("影音")
+                || lower.contains("pinyin")
+                || lower.contains("输入法")
+                || lower.contains("pcmgr")
+                || lower.contains("管家")
+                || lower.contains("qqlive")
+                || lower.contains("腾讯视频")
+        }
+        _ => false,
+    }
+}
+
 /// Returns `true` when an app ID, title, AUMID, or executable path matches `app` without
 /// cross-matching sibling apps (e.g., `WeCom` vs `WeChat` or `QQMusic` vs `QQ`).
 #[must_use]
 pub fn matches_im_app_text(app: ImAppKind, raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() {
+    if lower.is_empty() || is_excluded_sibling_text(app, &lower) {
         return false;
     }
     match app {
         ImAppKind::WeChat => {
-            !lower.contains("wxwork")
-                && !lower.contains("wecom")
-                && !lower.contains("企业微信")
-                && (lower.contains("wechat")
-                    || lower.contains("weixin")
-                    || lower.contains("微信"))
+            lower.contains("wechat") || lower.contains("weixin") || lower.contains("微信")
         }
         ImAppKind::Qq => {
-            !lower.contains("music")
-                && !lower.contains("音乐")
-                && !lower.contains("browser")
-                && !lower.contains("浏览器")
-                && !lower.contains("game")
-                && !lower.contains("游戏")
-                && (lower.contains("tencent.qq")
-                    || lower.contains("qqnt")
-                    || has_ascii_token(&lower, "qq")
-                    || has_ascii_token(&lower, "tim"))
+            lower.contains("tencent.qq")
+                || lower.contains("qqnt")
+                || has_ascii_token(&lower, "qq")
+                || has_ascii_token(&lower, "tim")
         }
         ImAppKind::Feishu => {
             lower.contains("feishu") || lower.contains("lark") || lower.contains("飞书")
@@ -327,6 +346,27 @@ pub fn matches_im_app_text(app: ImAppKind, raw: &str) -> bool {
             lower.contains("wxwork") || lower.contains("wecom") || lower.contains("企业微信")
         }
     }
+}
+
+/// Evaluates an entire app entry (`app_id`, `title`, `aumid`, `exe_path`, `launch_path`) together:
+/// if ANY field indicates a sibling app (such as `QQMusic.exe` or `"QQ音乐"` alongside an
+/// ambiguous ID/folder), the entire entry is rejected before positive matching.
+#[must_use]
+pub fn matches_im_app_entry(app: ImAppKind, fields: &[&str]) -> bool {
+    let mut matched = false;
+    for &raw in fields {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        if is_excluded_sibling_text(app, &lower) {
+            return false;
+        }
+        if matches_im_app_text(app, &lower) {
+            matched = true;
+        }
+    }
+    matched
 }
 
 /// Per-[`ImAppKind`] extraction cache with negative retry cooldown so real Win32 IM app icons are
@@ -474,5 +514,23 @@ mod tests {
         assert!(matches_im_app_text(ImAppKind::Feishu, "飞书"));
         assert!(matches_im_app_text(ImAppKind::DingTalk, "DingTalk.exe"));
         assert!(matches_im_app_text(ImAppKind::DingTalk, "钉钉"));
+
+        // Whole-entry matching rejects QQ Music even if one ambiguous field mentions "qq".
+        assert!(!matches_im_app_entry(
+            ImAppKind::Qq,
+            &["qq", "QQ音乐", r"C:\Tencent\QQMusic\QQMusic.exe", ""]
+        ));
+        assert!(!matches_im_app_entry(
+            ImAppKind::Qq,
+            &["tencent.qq", "QQ", r"C:\Program Files\QQMusic\QQMusic.exe", ""]
+        ));
+        assert!(matches_im_app_entry(
+            ImAppKind::Qq,
+            &["tencent.qq", "QQ", r"C:\Program Files\Tencent\QQNT\QQ.exe", ""]
+        ));
+        assert!(!matches_im_app_entry(
+            ImAppKind::WeChat,
+            &["wechat", "企业微信", r"C:\WXWork\WXWork.exe", ""]
+        ));
     }
 }

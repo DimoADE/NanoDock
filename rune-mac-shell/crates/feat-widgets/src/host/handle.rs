@@ -116,6 +116,12 @@ impl WidgetsHostHandle {
         self.lock().open_gallery_island(&self.bridge);
     }
 
+    /// Opens the Component Library directly on the NanoIsland studio pre-focused on `page_id`.
+    pub fn open_gallery_island_page(&self, page_id: &str) {
+        self.lock()
+            .open_gallery_island_page(&self.bridge, Some(page_id));
+    }
+
     /// Updates propagated global surface material style across all mounted monitors.
     pub fn set_surface_style(&self, style: GlobalSurfaceStyle) {
         self.lock().set_surface_style(style);

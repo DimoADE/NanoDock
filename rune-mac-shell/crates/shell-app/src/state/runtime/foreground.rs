@@ -259,8 +259,14 @@ impl ShellRuntime {
             return;
         }
         if fg != 0 && is_manageable(fg) {
-            self.active_foreground_hwnd.store(fg, Ordering::Release);
+            let prev = self.active_foreground_hwnd.swap(fg, Ordering::AcqRel);
             self.last_target_hwnd.store(fg, Ordering::Release);
+            for app in snap.apps.iter().filter(|a| a.is_active) {
+                self.clear_flash_debounce_for_app(&app.app_id);
+            }
+            if prev != fg {
+                crate::features::island_bridge::notify_im_window_topology_changed();
+            }
         } else {
             self.active_foreground_hwnd.store(0, Ordering::Release);
         }

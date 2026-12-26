@@ -6,6 +6,10 @@
 //!   so newly created duplication sessions never return an all-black frame.
 //! - Falls back to GDI for rotated displays or timeouts.
 
+use shell_win32::d3d11_shared::{
+    cached_shared_bgra_d3d11_device, invalidate_shared_bgra_d3d11_device, pack_adapter_luid,
+    shared_bgra_d3d11_device_for_luid, should_reuse_shared_device_for_adapter,
+};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
@@ -97,7 +101,13 @@ impl Drop for MappedTextureGuard<'_> {
     }
 }
 
-fn find_matching_output(device_name: &str) -> Result<(IDXGIAdapter, IDXGIOutput), String> {
+struct MatchedDxgiOutput {
+    adapter: IDXGIAdapter,
+    adapter_luid: Option<u64>,
+    output: IDXGIOutput,
+}
+
+fn find_matching_output(device_name: &str) -> Result<MatchedDxgiOutput, String> {
     let factory: IDXGIFactory1 =
         unsafe { CreateDXGIFactory1() }.map_err(|e| format!("CreateDXGIFactory1 failed: {e}"))?;
 
@@ -133,16 +143,67 @@ fn find_matching_output(device_name: &str) -> Result<(IDXGIAdapter, IDXGIOutput)
                     if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY {
                         return Err("rotated display uses GDI fallback".to_string());
                     }
+                    let adapter_luid = unsafe { adapter.GetDesc1() }.ok().map(|d| {
+                        pack_adapter_luid(d.AdapterLuid.HighPart, d.AdapterLuid.LowPart)
+                    });
                     let base_adapter: IDXGIAdapter = adapter
                         .cast()
                         .map_err(|e| format!("IDXGIAdapter cast failed: {e}"))?;
-                    return Ok((base_adapter, output));
+                    return Ok(MatchedDxgiOutput {
+                        adapter: base_adapter,
+                        adapter_luid,
+                        output,
+                    });
                 }
             }
         }
     }
 
     Err(format!("DXGI output `{device_name}` not found"))
+}
+
+/// Pure multi-GPU decision: DXGI `DuplicateOutput` requires the `ID3D11Device` to live on the
+/// exact same `IDXGIAdapter` as the target monitor's `IDXGIOutput`.
+#[inline]
+fn can_reuse_shared_device_for_output(
+    shared_actual_luid: Option<u64>,
+    output_adapter_luid: Option<u64>,
+) -> bool {
+    output_adapter_luid.is_some_and(|required| {
+        should_reuse_shared_device_for_adapter(true, shared_actual_luid, required)
+    })
+}
+
+/// Acquires an `ID3D11Device` + immediate context on `adapter`, reusing the process-wide shared
+/// multithreaded BGRA device whenever its backing DXGI adapter matches `output_adapter_luid`.
+///
+/// On hybrid multi-GPU laptops where the cached shared device lives on another physical adapter
+/// (e.g. Rune D3D12 on dGPU while the target monitor is driven by iGPU), this never evicts the
+/// shared device and instead creates a transient per-adapter `ID3D11Device` for this capture.
+fn acquire_dxgi_device(
+    adapter: &IDXGIAdapter,
+    output_adapter_luid: Option<u64>,
+) -> Result<(ID3D11Device, ID3D11DeviceContext, bool), String> {
+    if output_adapter_luid.is_some() {
+        if let Some(shared) = cached_shared_bgra_d3d11_device() {
+            if can_reuse_shared_device_for_output(shared.actual_adapter_luid, output_adapter_luid) {
+                return Ok((shared.device, shared.context, true));
+            }
+            // Different physical GPU adapter: keep the process-wide shared device intact and use
+            // a transient per-adapter device for this monitor.
+            let (dev, ctx) = create_transient_device(adapter)?;
+            return Ok((dev, ctx, false));
+        }
+
+        if let Ok(shared) = shared_bgra_d3d11_device_for_luid(None)
+            && can_reuse_shared_device_for_output(shared.actual_adapter_luid, output_adapter_luid)
+        {
+            return Ok((shared.device, shared.context, true));
+        }
+    }
+
+    let (dev, ctx) = create_transient_device(adapter)?;
+    Ok((dev, ctx, false))
 }
 
 fn create_transient_device(
@@ -387,13 +448,13 @@ fn read_texture_to_rgba(
     )
 }
 
-/// Captures a single valid frame via DXGI Desktop Duplication and immediately releases all GPU
-/// objects. Skips cursor-only / uninitialized black frames (`AccumulatedFrames == 0 ||
-/// LastPresentTime == 0`) so callers fall back cleanly to GDI `BitBlt` instead of showing black.
-pub(crate) fn capture_monitor_dxgi(desc: &MonitorDescriptor) -> Result<RgbaBuffer, String> {
-    let (adapter, output) = find_matching_output(&desc.device_name)?;
-    let (device, context) = create_transient_device(&adapter)?;
-    let dupl = create_duplication(&output, &device)?;
+fn capture_with_device(
+    output: &IDXGIOutput,
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    desc: &MonitorDescriptor,
+) -> Result<RgbaBuffer, String> {
+    let dupl = create_duplication(output, device)?;
 
     for _attempt in 0..3 {
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -411,7 +472,7 @@ pub(crate) fn capture_monitor_dxgi(desc: &MonitorDescriptor) -> Result<RgbaBuffe
                 let src_tex: ID3D11Texture2D = resource
                     .cast()
                     .map_err(|e| format!("ID3D11Texture2D cast failed: {e}"))?;
-                return read_texture_to_rgba(&device, &context, &src_tex, desc);
+                return read_texture_to_rgba(device, context, &src_tex, desc);
             }
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => continue,
             Err(e) => return Err(format!("AcquireNextFrame failed: {e}")),
@@ -419,6 +480,25 @@ pub(crate) fn capture_monitor_dxgi(desc: &MonitorDescriptor) -> Result<RgbaBuffe
     }
 
     Err("timed out acquiring valid non-empty DXGI frame".to_string())
+}
+
+/// Captures a single valid frame via DXGI Desktop Duplication, reusing the process-wide shared
+/// BGRA `ID3D11Device` when its backing DXGI adapter matches the target monitor (falling back to a
+/// transient per-adapter device on hybrid multi-GPU outputs). Skips cursor-only / uninitialized
+/// black frames (`AccumulatedFrames == 0 || LastPresentTime == 0`) so callers fall back cleanly to
+/// GDI `BitBlt` instead of showing black.
+pub(crate) fn capture_monitor_dxgi(desc: &MonitorDescriptor) -> Result<RgbaBuffer, String> {
+    let matched = find_matching_output(&desc.device_name)?;
+    let (device, context, used_shared) =
+        acquire_dxgi_device(&matched.adapter, matched.adapter_luid)?;
+    let result = capture_with_device(&matched.output, &device, &context, desc);
+    if result.is_err()
+        && used_shared
+        && unsafe { device.GetDeviceRemovedReason() }.is_err()
+    {
+        invalidate_shared_bgra_d3d11_device();
+    }
+    result
 }
 
 #[cfg(test)]
@@ -474,5 +554,16 @@ mod tests {
             convert_mapped_frame(&r10, 2, 1, 12, DXGI_FORMAT_R10G10B10A2_UNORM).unwrap();
         assert_eq!(out_r10.pixel_at(0, 0), Some([255, 255, 255, 255]));
         assert_eq!(out_r10.pixel_at(1, 0), Some([0, 0, 0, 255]));
+    }
+
+    #[test]
+    fn shared_device_reuse_for_dxgi_output_enforces_same_adapter_luid() {
+        let igpu = pack_adapter_luid(0, 0x8086_0001);
+        let dgpu = pack_adapter_luid(0, 0x10DE_0002);
+        assert!(can_reuse_shared_device_for_output(Some(igpu), Some(igpu)));
+        assert!(!can_reuse_shared_device_for_output(Some(dgpu), Some(igpu)));
+        assert!(!can_reuse_shared_device_for_output(None, Some(igpu)));
+        assert!(!can_reuse_shared_device_for_output(Some(igpu), None));
+        assert!(!can_reuse_shared_device_for_output(None, None));
     }
 }

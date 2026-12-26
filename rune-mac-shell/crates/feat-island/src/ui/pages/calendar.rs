@@ -21,7 +21,11 @@ use nano_i18n::UiLocale;
 use nano_i18n::island::loc4;
 use crate::ui::state::NanoIslandState;
 
-use super::{edit_calendar_draft, press_hub_action, submit_calendar_draft, wheel_scroll_list};
+use super::{
+    edit_calendar_draft, press_hub_action, render_quick_config_cta, submit_calendar_draft,
+    wheel_scroll_list,
+};
+use crate::ui::model::ISLAND_PAGE_CALENDAR;
 
 const WEEKDAY_HEADERS_ZH: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
 const WEEKDAY_HEADERS_EN: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -743,8 +747,8 @@ fn render_agenda_view(s: &NanoIslandState, palette: &IslandPalette) -> El {
             .key("island-daily-agenda-empty")
             .w_full()
             .grow(1.0)
-            .py(10.0)
-            .gap(4.0)
+            .py(8.0)
+            .gap(5.0)
             .center()
             .child(icon(&MacIcon::CALENDAR_DAY, 16.0).color(palette.text_muted))
             .child(
@@ -758,6 +762,13 @@ fn render_agenda_view(s: &NanoIslandState, palette: &IslandPalette) -> El {
                 .font(TextStyle::new(11.0, 500.0))
                 .color(palette.text_muted),
             )
+            .child(render_quick_config_cta(
+                "island-calendar-setup-btn",
+                loc4(locale, "接入云日历", "接入雲端行事曆", "接入雲端日曆", "Sync Calendar"),
+                ISLAND_PAGE_CALENDAR,
+                palette.accent_daily,
+                palette,
+            ))
     } else {
         let mut rows = col().w_full().gap(2.0);
         for (idx, ev) in visible.into_iter().enumerate() {

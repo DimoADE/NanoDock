@@ -8,6 +8,19 @@
 //! searching apps, windows, settings, and calculator, while NanoFiles falls back to local
 //! directory enumeration.
 
+fn try_launch_search_external(initial_query: &Option<String>) -> bool {
+    crate::features::tool_launcher::try_launch_for_active_runtime(
+        nano_shell_api::OutOfProcessToolKind::Search,
+        |req| {
+            req.query = initial_query
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        },
+    )
+}
+
 #[cfg(feature = "feat-search")]
 mod enabled {
     use std::path::PathBuf;
@@ -176,6 +189,7 @@ mod enabled {
         runtime: &Arc<ShellRuntime>,
         visible: bool,
     ) -> Option<AnyWindowSpec> {
+        crate::features::tool_launcher::bind_shell_runtime(runtime);
         let bridge: Arc<dyn SearchHostBridge> =
             Arc::new(ShellRuntimeSearchBridge::new(Arc::clone(runtime)));
         let (spec, host) = crate_build_search_window(bridge, visible);
@@ -288,9 +302,22 @@ mod enabled {
         runtime.shutdown_search_engine();
     }
 
+    /// Opens or focuses NanoSearch (dispatching out-of-process when configured, else in-process).
+    pub fn open_search_window(initial_query: Option<String>) {
+        if super::try_launch_search_external(&initial_query) {
+            return;
+        }
+        if let Some(host) = active_search_host() {
+            host.open_window(initial_query);
+        }
+    }
+
     fn wire_legacy_runtime_hooks(runtime: &Arc<ShellRuntime>, host: &SearchHostHandle) {
         let h_open = host.clone();
         runtime.register_open_search_cb(Arc::new(move |initial_query| {
+            if super::try_launch_search_external(&initial_query) {
+                return;
+            }
             h_open.open_window(initial_query);
         }));
 
@@ -317,7 +344,7 @@ mod enabled {
 #[cfg(feature = "feat-search")]
 pub use enabled::{
     ShellRuntimeSearchBridge, active_search_feature, active_search_host, build_search_window,
-    directory_search_service, files_index_search_provider, query_spotlight,
+    directory_search_service, files_index_search_provider, open_search_window, query_spotlight,
     register_search_feature, shutdown_search, shutdown_search_slots, spotlight_provider,
     start_indexing,
 };
@@ -338,13 +365,20 @@ mod disabled {
 
     use crate::state::ShellRuntime;
 
-    /// No-op window builder when `feat-search` is compiled out.
+    /// Registers out-of-process NanoSearch dispatch when `feat-search` is compiled out.
     #[must_use]
     pub fn build_search_window(
-        _runtime: &Arc<ShellRuntime>,
+        runtime: &Arc<ShellRuntime>,
         _visible: bool,
     ) -> Option<AnyWindowSpec> {
+        crate::features::tool_launcher::bind_shell_runtime(runtime);
+        runtime.register_open_search_cb(Arc::new(open_search_window));
         None
+    }
+
+    /// Launches out-of-process NanoSearch when available.
+    pub fn open_search_window(initial_query: Option<String>) {
+        let _ = super::try_launch_search_external(&initial_query);
     }
 
     /// No-op indexing entry point when `feat-search` is compiled out.
@@ -385,6 +419,7 @@ mod disabled {
 
 #[cfg(not(feature = "feat-search"))]
 pub use disabled::{
-    build_search_window, directory_search_service, files_index_search_provider, query_spotlight,
-    shutdown_search, shutdown_search_slots, spotlight_provider, start_indexing,
+    build_search_window, directory_search_service, files_index_search_provider,
+    open_search_window, query_spotlight, shutdown_search, shutdown_search_slots,
+    spotlight_provider, start_indexing,
 };

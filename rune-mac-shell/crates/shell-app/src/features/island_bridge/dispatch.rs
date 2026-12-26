@@ -327,6 +327,12 @@ pub fn ingest_im_window_flash(hwnd: isize, app_id_or_exe: &str, title: &str) {
     }
 }
 
+pub fn notify_im_window_topology_changed() {
+    if let Some(h) = active_island_handle() {
+        h.notify_im_window_topology_changed();
+    }
+}
+
 pub fn sync_wireless_devices(devices: Vec<RawWirelessDevice>) {
     if let Some(h) = active_island_handle() {
         h.sync_wireless_devices(devices);

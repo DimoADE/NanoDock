@@ -237,6 +237,9 @@ impl AppsLauncherController {
             // so restore `WS_VISIBLE` (`keep_visible = true`) without activating yet; focus and
             // focus-dismiss arm inside `on_frame_drawn` right after `cloak.lift()`.
             self.prepare_on_monitor_for_reveal(mon, runtime.current_dock_pill_height_dip(), true);
+            if self.dismiss_guard.is_none() {
+                self.arm_outside_click_dismiss_guard(runtime);
+            }
         } else if !self.is_open {
             let mon = self.resolved_monitor(runtime);
             let (compact_rect, _) =
@@ -278,11 +281,46 @@ impl AppsLauncherController {
             session.clear();
             session.shrink_to_fit();
         }
+        self.warm_priority_ids.clear();
+        self.warm_priority_ids.shrink_to_fit();
         if old_hwnd != 0 {
             runtime.set_apps_launcher_hwnd(0);
             runtime.unregister_own_hwnd(old_hwnd);
         }
         runtime.set_apps_launcher_surface_visible(false);
+    }
+
+    /// Releases any lingering Apps Launcher GPU surface (`WindowHandle` / HWND / DX12 SwapChain)
+    /// and cached GPU session icon handles once the launcher has been closed and idle.
+    ///
+    /// Strictly refuses to release while open, playing a close animation, or awaiting initial
+    /// window creation (`pending_open`). Returns `true` if any live window/session resource was
+    /// released.
+    pub fn release_idle_gpu_resources(&mut self, runtime: &ShellRuntime) -> bool {
+        if self.is_open || self.closing_anim || self.pending_open {
+            return false;
+        }
+        let has_session_icons = self
+            .session_icons
+            .lock()
+            .is_ok_and(|session| !session.is_empty());
+        let has_warm_ids = !self.warm_priority_ids.is_empty();
+        if self.window_handle.is_none() && self.hwnd == 0 && !has_session_icons && !has_warm_ids {
+            return false;
+        }
+        let _stage = enter_ui_stage(UiStage::WindowLifecycle);
+        if let Some(handle) = self.window_handle.take() {
+            handle.close();
+        } else if self.hwnd != 0 {
+            runtime.hide_apps_launcher_window();
+        }
+        if let Ok(mut session) = self.session_icons.lock() {
+            session.clear();
+            session.shrink_to_fit();
+        }
+        self.warm_priority_ids.clear();
+        self.warm_priority_ids.shrink_to_fit();
+        true
     }
 
     /// Invoked from the `"apps_launcher"` window's `on_frame_drawn` hook immediately after Rune
@@ -555,10 +593,11 @@ impl AppsLauncherController {
             if let Err(err) = hide_overlay_window(self.hwnd, self.backdrop.as_mut()) {
                 eprintln!("[shell-app] AppsLauncher hide_overlay_window failed: {err}");
             }
-            // When closing a fullscreen Launchpad while keeping the HWND warm for fast floating
-            // Start Menu wakeups, shrink the hidden surface back to compact floating size so no
-            // fullscreen swapchain lingers in VRAM.
-            if self.fullscreen {
+            // When closing a fullscreen Launchpad in non-releasing mode, shrink the hidden surface
+            // back to compact floating size so no fullscreen swapchain lingers in VRAM. When
+            // `release_on_close` is true, `hide_apps_launcher_window` tears down the HWND + DX12
+            // SwapChain directly via `.release_gpu_when_closed()`.
+            if self.fullscreen && !self.release_on_close {
                 let mon = self.resolved_monitor(runtime);
                 let (compact_rect, _) =
                     launcher_rects(mon, runtime.current_dock_pill_height_dip(), false);

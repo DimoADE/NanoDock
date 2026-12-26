@@ -45,6 +45,7 @@ pub struct IslandHostHandle {
     pub(super) top_edge_exclusion: Arc<RwLock<Option<(isize, i32, i32)>>>,
     pub(super) cursor_hit_cache: Arc<RwLock<IslandCursorHitCache>>,
     pub(super) shared_polled_inside: Arc<AtomicU8>,
+    pub(super) compact_idle_shrunk: Arc<AtomicBool>,
     pub(super) pending_media: Arc<Mutex<Option<Option<IslandMediaActivity>>>>,
     pub(super) pending_hud: Arc<Mutex<Option<IslandSystemHudActivity>>>,
     pub(super) pending_lyric: Arc<Mutex<Option<Option<String>>>>,
@@ -324,6 +325,38 @@ impl IslandHostHandle {
         }));
     }
 
+    /// Advances the low-frequency 30-second compact-idle canvas shrink clock from the module
+    /// hub's coordinator ticker. Lock-free no-op once shrunk (preserving strict 0-FPS idle).
+    pub(crate) fn on_compact_idle_tick(&self, dt_secs: f32) {
+        if !self.visible_for_hud.load(Ordering::Acquire)
+            || self.compact_idle_shrunk.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let ctrl_arc = Arc::clone(&self.controller);
+        let host_ui = Arc::clone(&self.host);
+        self.host.run_on_ui_thread(Box::new(move || {
+            if let Ok(mut ctrl) = ctrl_arc.lock() {
+                let _ = ctrl.advance_compact_idle(dt_secs, host_ui.as_ref());
+            }
+        }));
+    }
+
+    /// Immediately restores the fixed main canvas if currently compact-idle-shrunk (lock-free
+    /// no-op when not shrunk).
+    pub(crate) fn request_unshrink_if_shrunk(&self) {
+        if !self.compact_idle_shrunk.load(Ordering::Acquire) {
+            return;
+        }
+        let ctrl_arc = Arc::clone(&self.controller);
+        let host_ui = Arc::clone(&self.host);
+        self.host.run_on_ui_thread(Box::new(move || {
+            if let Ok(mut ctrl) = ctrl_arc.lock() {
+                let _ = ctrl.unshrink_compact_canvas(host_ui.as_ref());
+            }
+        }));
+    }
+
     /// Processes live cursor coordinates from `autohide_poller` with a lock-free geometric fast path.
     pub fn on_cursor_poller_tick(
         &self,
@@ -478,6 +511,10 @@ impl IslandHostHandle {
     pub fn ingest_im_window_flash(&self, hwnd: isize, app_id_or_exe: &str, title: &str) {
         self.module_hub
             .ingest_im_window_flash(hwnd, app_id_or_exe, title);
+    }
+
+    pub fn notify_im_window_topology_changed(&self) {
+        self.module_hub.notify_im_window_topology_changed();
     }
 
     pub fn sync_wireless_devices(&self, devices: Vec<RawWirelessDevice>) {

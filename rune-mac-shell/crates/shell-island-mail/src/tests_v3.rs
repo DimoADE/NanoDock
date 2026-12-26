@@ -416,3 +416,60 @@ A0006 OK [READ-WRITE] SELECT completed\r\n";
     let login_pos = wire.find("LOGIN ").expect("LOGIN");
     assert!(first_id < login_pos, "163/126 must attempt ID before LOGIN");
 }
+
+#[test]
+fn daozai_aligned_otp_explicit_lifetime_masking_and_detail_privacy() {
+    use crate::otp::{extract_explicit_otp_lifetime_secs, mask_otp_in_text};
+
+    // Explicit lifetime parsing aligns with Daozai's mail_privacy rules.
+    assert_eq!(
+        extract_explicit_otp_lifetime_secs("验证码 123456 有效期为30秒", "", "123456"),
+        Some(30)
+    );
+    assert_eq!(
+        extract_explicit_otp_lifetime_secs(
+            "",
+            "Your verification code 123456 is valid for 5 minutes.",
+            "123456"
+        ),
+        Some(300)
+    );
+    assert_eq!(
+        extract_explicit_otp_lifetime_secs("验证码 123456，会员有效期30分钟", "", "123456"),
+        None
+    );
+    assert_eq!(
+        extract_explicit_otp_lifetime_secs("验证码 123456 有效期999小时", "", "123456"),
+        None
+    );
+
+    // Masking covers full-width, zero-width, and hyphenated variants.
+    assert_eq!(mask_otp_in_text("验证码 １２３４５６", "123456"), "验证码 ••••••");
+    assert_eq!(mask_otp_in_text("验证码 12\u{200b}3456", "123456"), "验证码 ••••••");
+    assert_eq!(mask_otp_in_text("验证码 123-456", "123456"), "验证码 ••••••");
+
+    // Ingesting an OTP with explicit 30s lifetime clamps countdown to 30s even under 60s policy,
+    // and once expired its detail view masks the digits until explicitly revealed.
+    let svc = MailService::with_vault(Arc::new(MemoryVault::new()));
+    let mail = b"From: Test <noreply@test.com>\r\nSubject: Verify\r\nDate: Mon, 20 Apr 2026 09:00:00 +0000\r\n\r\nYour verification code 884422 is valid for 25 seconds.\r\n";
+    svc.ingest_raw_message("acc1", "Mail", 77, true, mail);
+    let active = svc.snapshot().active_otp.expect("active otp");
+    assert_eq!(active.auto_hide_remaining_secs, 25);
+
+    svc.handle_action(&IslandAction::Mail(MailAction::OpenMessage("acc1:77".into())));
+    assert_eq!(
+        svc.snapshot().selected_detail.as_ref().and_then(|d| d.otp_code.as_deref()),
+        Some("884422")
+    );
+
+    // Expire the countdown: detail masks the code and body paragraphs.
+    svc.tick_otp_countdown(30);
+    let hidden_detail = svc.snapshot().selected_detail.expect("detail");
+    assert_eq!(hidden_detail.otp_code.as_deref(), Some("••••••"));
+    assert!(hidden_detail.paragraphs.iter().all(|p| !p.contains("884422")));
+
+    // Explicit RevealOtp unmasks it again.
+    svc.handle_action(&IslandAction::Mail(MailAction::RevealOtp("acc1:77".into())));
+    let revealed_detail = svc.snapshot().selected_detail.expect("revealed detail");
+    assert_eq!(revealed_detail.otp_code.as_deref(), Some("884422"));
+}

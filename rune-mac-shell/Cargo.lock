@@ -2573,6 +2573,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanodock-tools"
+version = "0.3.1"
+dependencies = [
+ "feat-appmgr",
+ "feat-archive",
+ "feat-capture",
+ "feat-files",
+ "feat-search",
+ "feat-sysmon",
+ "libmimalloc-sys",
+ "macos-optical",
+ "mimalloc",
+ "nano-config",
+ "nano-i18n",
+ "nano-shell-api",
+ "rune 0.0.1",
+ "serde_json",
+ "shell-archive",
+ "shell-compositor",
+ "shell-files",
+ "shell-search",
+ "shell-ui",
+ "shell-win32",
+ "windows",
+]
+
+[[package]]
 name = "nanorand"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

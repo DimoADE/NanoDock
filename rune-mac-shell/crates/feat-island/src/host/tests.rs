@@ -628,3 +628,162 @@ fn fullscreen_avoidance_wakes_immediately_on_newly_arrived_piercing_service_aler
     );
     ctrl.module_hub().shutdown();
 }
+
+#[test]
+fn sync_menubar_avoidance_tracks_expanded_compact_and_hidden_spans() {
+    use std::sync::Mutex;
+
+    type AvoidanceSpan = Option<(isize, [f32; 2])>;
+
+    struct AvoidanceRecordingBridge {
+        inner: MockIslandHostBridge,
+        recorded: Mutex<Vec<AvoidanceSpan>>,
+    }
+
+    impl IslandHostBridge for AvoidanceRecordingBridge {
+        fn island_preferences(&self) -> NanoIslandPreferences {
+            self.inner.island_preferences()
+        }
+        fn commit_island_preferences(
+            &self,
+            edit: Box<dyn FnOnce(&mut NanoIslandPreferences) + Send>,
+        ) -> Result<NanoIslandPreferences, String> {
+            self.inner.commit_island_preferences(edit)
+        }
+        fn locale(&self) -> nano_i18n::UiLocale {
+            self.inner.locale()
+        }
+        fn sync_menubar_avoidance(&self, span: Option<(isize, [f32; 2])>) {
+            self.recorded.lock().unwrap().push(span);
+        }
+        fn current_monitor_topology(&self) -> shell_win32::MonitorTopology {
+            self.inner.current_monitor_topology()
+        }
+        fn current_overlay_layout(&self) -> crate::IslandOverlayLayout {
+            self.inner.current_overlay_layout()
+        }
+    }
+
+    let bridge = AvoidanceRecordingBridge {
+        inner: MockIslandHostBridge::new(),
+        recorded: Mutex::new(Vec::new()),
+    };
+    let mut ctrl = NanoIslandController::new(true);
+    ctrl.set_test_prefs(NanoIslandPreferences {
+        enabled: true,
+        auto_hide: true,
+        dock_mode: 0,
+        ..Default::default()
+    });
+    ctrl.active_monitor_hmon = 1;
+    ctrl.set_test_monitor_bounds(RectPx::new(0, 0, 1920, 1080), 1.0);
+
+    // Expanded phase must publish the full expanded width (not just compact pill width).
+    ctrl.on_phase_changed(IslandPhase::Expanded, &bridge);
+    let expanded_span = bridge
+        .recorded
+        .lock()
+        .unwrap()
+        .last()
+        .copied()
+        .flatten()
+        .expect("expanded phase must publish a menubar avoidance span");
+    let expanded_w = expanded_span.1[1] - expanded_span.1[0];
+    assert_eq!(expanded_span.0, 1);
+    assert!(
+        expanded_w >= 460.0,
+        "expanded avoidance span must cover the full expanded island card, got width {expanded_w:.1} ({expanded_span:?})"
+    );
+
+    // Compact phase narrows the avoidance span back down to compact pill width.
+    ctrl.on_phase_changed(IslandPhase::Compact, &bridge);
+    let compact_span = bridge
+        .recorded
+        .lock()
+        .unwrap()
+        .last()
+        .copied()
+        .flatten()
+        .expect("compact phase must publish a menubar avoidance span");
+    let compact_w = compact_span.1[1] - compact_span.1[0];
+    assert!(
+        compact_w > 120.0 && compact_w + 80.0 < expanded_w,
+        "compact avoidance width ({compact_w:.1}) must shrink well below expanded width ({expanded_w:.1})"
+    );
+
+    // HiddenEdge clears avoidance to None.
+    ctrl.on_phase_changed(IslandPhase::HiddenEdge, &bridge);
+    let hidden_span = bridge.recorded.lock().unwrap().last().copied().flatten();
+    assert!(
+        hidden_span.is_none(),
+        "hidden island must clear menubar avoidance span, got {hidden_span:?}"
+    );
+}
+
+#[test]
+fn controller_compact_idle_shrink_reduces_hwnd_and_unshrinks_before_hover_or_expand() {
+    let host = build_test_host();
+    let mut ctrl = NanoIslandController::new(true);
+    ctrl.set_test_prefs(NanoIslandPreferences {
+        enabled: true,
+        dock_mode: 0,
+        horizontal_align: 0,
+        shape_style: 1,
+        ..Default::default()
+    });
+    ctrl.set_test_monitor_bounds(RectPx::new(0, 0, 1920, 1080), 1.0);
+    ctrl.reposition_main_window(host.as_ref(), true);
+
+    let fixed_rect = ctrl
+        .last_window_rect_px()
+        .expect("initial fixed window rect");
+    let before_cap = ctrl
+        .main_capsule_screen_rect_px(IslandPhase::Compact)
+        .expect("compact capsule screen rect before shrink");
+    let flag = ctrl.compact_idle_shrunk_flag();
+    assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+
+    // Advance 28s: still full fixed canvas.
+    for _ in 0..14 {
+        assert!(!ctrl.advance_compact_idle(2.0, host.as_ref()));
+    }
+    assert_eq!(ctrl.last_window_rect_px(), Some(fixed_rect));
+    assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+
+    // Reaching 30s silently shrinks the HWND to tight parked bounds.
+    assert!(ctrl.advance_compact_idle(2.0, host.as_ref()));
+    assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+    let shrunk_rect = ctrl
+        .last_window_rect_px()
+        .expect("shrunk compact window rect");
+    let fixed_area = f64::from(fixed_rect.width()) * f64::from(fixed_rect.height());
+    let shrunk_area = f64::from(shrunk_rect.width()) * f64::from(shrunk_rect.height());
+    assert!(
+        shrunk_area / fixed_area <= 0.35,
+        "shrunk HWND {shrunk_rect:?} must be <= 35% area of fixed {fixed_rect:?}"
+    );
+
+    // Physical screen-space capsule rect stays pixel-locked across shrink.
+    let after_cap = ctrl
+        .main_capsule_screen_rect_px(IslandPhase::Compact)
+        .expect("compact capsule screen rect after shrink");
+    assert!((before_cap.left - after_cap.left).abs() <= 1);
+    assert!((before_cap.top - after_cap.top).abs() <= 1);
+    assert!((before_cap.right - after_cap.right).abs() <= 1);
+    assert!((before_cap.bottom - after_cap.bottom).abs() <= 1);
+
+    // Cursor entering the compact capsule immediately unshrinks back to fixed_rect.
+    let cx = (after_cap.left + after_cap.right) / 2;
+    let cy = (after_cap.top + after_cap.bottom) / 2;
+    ctrl.on_cursor_poller_tick(Some((cx, cy)), false, 31_000, host.as_ref());
+    assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(ctrl.last_window_rect_px(), Some(fixed_rect));
+
+    // Re-shrink after cursor leaves, then verify phase transition to Expanded restores fixed_rect.
+    ctrl.on_cursor_poller_tick(Some((10, 500)), false, 32_000, host.as_ref());
+    assert!(ctrl.advance_compact_idle(30.0, host.as_ref()));
+    assert_eq!(ctrl.last_window_rect_px(), Some(shrunk_rect));
+    ctrl.on_phase_changed(IslandPhase::Expanded, host.as_ref());
+    assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(ctrl.last_window_rect_px(), Some(fixed_rect));
+}

@@ -453,6 +453,9 @@ pub trait IslandHostBridge: Send + Sync + 'static {
 
     fn sync_island_preferences_now(&self) {}
     fn open_island_settings(&self) {}
+    fn open_island_module_config(&self, _page_id: &str) {
+        self.open_island_settings();
+    }
     fn open_gallery_workshop(&self) {}
     fn open_monitor_window(&self) {}
     fn open_files(&self, _dir: Option<PathBuf>) {}

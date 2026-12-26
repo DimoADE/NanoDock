@@ -367,6 +367,7 @@ fn classic_layout_cache_serves_warm_opens_and_invalidates_cleanly() {
 
 #[test]
 fn closing_apps_launcher_retains_priority_gpu_icon_handles_for_zero_upload_reopen() {
+    assert_eq!(super::catalog::APPS_LAUNCHER_WARM_GPU_ICONS, 36);
     let mut ctrl = AppsLauncherController::new(true);
     let mut priority = Vec::new();
     {
@@ -381,10 +382,10 @@ fn closing_apps_launcher_retains_priority_gpu_icon_handles_for_zero_upload_reope
     ctrl.clear_closed_catalog();
 
     let map = ctrl.session_icons.lock().unwrap_or_else(|e| e.into_inner());
-    assert_eq!(map.len(), 96, "closing retains up to 96 Page 1 GPU icon handles");
+    assert_eq!(map.len(), 36, "closing retains up to 36 Page 1 GPU icon handles");
     assert!(map.contains_key("app-0"));
-    assert!(map.contains_key("app-95"));
-    assert!(!map.contains_key("app-96"));
+    assert!(map.contains_key("app-35"));
+    assert!(!map.contains_key("app-36"));
 }
 
 #[test]
@@ -693,4 +694,95 @@ fn settings_launcher_mode_restores_floating_and_fullscreen_behavior() {
     assert!(state.classic.is_none());
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn release_idle_gpu_resources_guards_active_states_and_releases_when_closed_idle() {
+    use shell_ui::{DockState, MenuBarState, PopoverState, SpotlightState};
+    use shell_win32::{PinStore, ShellSettingsStore};
+
+    let pid = std::process::id();
+    let base = std::env::temp_dir().join(format!("rune_apps_idle_release_{pid}"));
+    let pin_path = base.with_extension("pins.json");
+    let settings_path = base.with_extension("settings.json");
+    let _ = std::fs::remove_file(&pin_path);
+    let _ = std::fs::remove_file(&settings_path);
+
+    let layout = crate::layout::compute_shell_layout_from_metrics(MonitorMetrics::from_raw(
+        0, 0, 1920, 1080, 96,
+    ));
+    let mb_app = rune::App::new(rune::AppSpec::new(
+        "Test MB",
+        layout.menubar_size_dip,
+        MenuBarState::default,
+        shell_ui::menubar_view,
+    ));
+    let dock_app = rune::App::new(rune::AppSpec::new(
+        "Test Dock",
+        layout.dock_size_dip,
+        DockState::default,
+        shell_ui::dock_view,
+    ));
+    let pop_app = rune::App::new(rune::AppSpec::new(
+        "Test Pop",
+        (320.0, 240.0),
+        PopoverState::default,
+        shell_ui::popover_view,
+    ));
+    let sp_app = rune::App::new(rune::AppSpec::new(
+        "Test Spotlight",
+        (640.0, 64.0),
+        SpotlightState::default,
+        shell_ui::spotlight_view,
+    ));
+    let runtime = ShellRuntime::new(
+        layout,
+        true,
+        Arc::new(crate::state::UiIconStore::default()),
+        mb_app.handle(),
+        dock_app.handle(),
+        pop_app.handle(),
+        sp_app.handle(),
+        Vec::new(),
+        PinStore::load_or_seed_at(pin_path.clone(), Vec::new),
+        ShellSettingsStore::load_or_default_at(settings_path.clone()),
+        UiLocale::EnUs,
+        false,
+        None,
+    );
+
+    let mut ctrl = AppsLauncherController::new(true);
+    {
+        let mut map = ctrl.session_icons.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert("app-0".into(), shell_ui::MipmapIconHandle::new());
+        map.insert("app-1".into(), shell_ui::MipmapIconHandle::new());
+    }
+    ctrl.warm_priority_ids = vec!["app-0".into(), "app-1".into()];
+
+    // Must never release while open, closing, or pending_open.
+    ctrl.is_open = true;
+    assert!(!ctrl.release_idle_gpu_resources(&runtime));
+    assert_eq!(ctrl.session_icons.lock().unwrap().len(), 2);
+    ctrl.is_open = false;
+
+    ctrl.closing_anim = true;
+    assert!(!ctrl.release_idle_gpu_resources(&runtime));
+    assert_eq!(ctrl.session_icons.lock().unwrap().len(), 2);
+    ctrl.closing_anim = false;
+
+    ctrl.pending_open = true;
+    assert!(!ctrl.release_idle_gpu_resources(&runtime));
+    assert_eq!(ctrl.session_icons.lock().unwrap().len(), 2);
+    ctrl.pending_open = false;
+
+    // Closed & idle: releases session GPU handles and warm priority IDs cleanly.
+    assert!(ctrl.release_idle_gpu_resources(&runtime));
+    assert!(ctrl.session_icons.lock().unwrap().is_empty());
+    assert!(ctrl.warm_priority_ids.is_empty());
+
+    // Subsequent call when already empty & detached is a no-op.
+    assert!(!ctrl.release_idle_gpu_resources(&runtime));
+
+    let _ = std::fs::remove_file(pin_path);
+    let _ = std::fs::remove_file(settings_path);
 }

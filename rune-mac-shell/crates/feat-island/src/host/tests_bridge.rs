@@ -277,6 +277,8 @@ fn alert_rect_dip_is_included_in_hit_rects_and_backdrop_regions() {
         alert_rect_dip: Some(alert),
         im_wing_rect_dip: Some([346.0, 16.0, 52.0, 34.0]),
         animating_bounds: false,
+        can_shrink_compact: false,
+        compact_size_dip: (260.0, 40.0),
     };
     let (hits, regions) = build_frame_hit_and_backdrop_regions(&snap, None);
     assert_eq!(hits.len(), 3);

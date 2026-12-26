@@ -3,8 +3,48 @@ pub const DEFAULT_ICON_SIZE: u32 = 256;
 /// Tiered Dock icon extraction resolution (`256x256` RGBA so full `256 -> 128 -> 64 -> 32 -> ... -> 1`
 /// linear-light premultiplied mipmap chains eliminate upscaling blur and scaling shimmer at 4K/HiDPI).
 pub const DOCK_ICON_SIZE: u32 = 256;
+/// Compact DPI-tiered Dock icon extraction resolution (`128x128` RGBA = 64 KiB/icon, 1/4 the
+/// memory of `256x256`) used on standard `100%–150%` DPI displays when magnified physical icon
+/// extent does not exceed `128 px`.
+pub const DOCK_ICON_COMPACT_SIZE: u32 = 128;
 /// Tiered Spotlight search result icon extraction resolution (`64x64` RGBA = 16 KB/icon).
 pub const SPOTLIGHT_ICON_SIZE: u32 = 64;
+
+/// Computes the physical extraction tier (`128` or `256` px) for Dock icons given the display
+/// `dpi_scale`, base `dock_icon_size_dip`, and peak `magnification_max_dip`.
+///
+/// - When `dpi_scale <= 1.50` and peak magnified physical size `<= 128 px`, returns `128`
+///   ([`DOCK_ICON_COMPACT_SIZE`]), cutting Dock icon CPU/GPU memory to 1/4 with identical
+///   sharpness at 100%–150% DPI.
+/// - Otherwise (high-DPI `> 150%`, or large icons/magnification exceeding `128` physical pixels),
+///   upgrades automatically to `256` ([`DOCK_ICON_SIZE`]).
+pub fn dock_icon_target_px(
+    dpi_scale: f32,
+    dock_icon_size_dip: f32,
+    magnification_max_dip: f32,
+) -> u32 {
+    if !dpi_scale.is_finite() {
+        return DOCK_ICON_SIZE;
+    }
+    let safe_icon = if dock_icon_size_dip.is_finite() {
+        dock_icon_size_dip
+    } else {
+        0.0
+    };
+    let safe_mag = if magnification_max_dip.is_finite() {
+        magnification_max_dip
+    } else {
+        0.0
+    };
+    let peak_logical_dip = safe_icon.max(safe_mag).max(32.0);
+    let clamped_dpi = dpi_scale.clamp(1.0, 4.0);
+    let peak_physical_px = (peak_logical_dip * clamped_dpi).ceil();
+    if clamped_dpi <= 1.50 + f32::EPSILON && peak_physical_px <= DOCK_ICON_COMPACT_SIZE as f32 {
+        DOCK_ICON_COMPACT_SIZE
+    } else {
+        DOCK_ICON_SIZE
+    }
+}
 /// Global continuous superellipse exponent matching `SQUIRCLE_EXPONENT` in `docs/MACOS_DESIGN_BASELINE.md`.
 pub const SQUIRCLE_EXPONENT: f32 = 4.0;
 /// Maximum timeout in milliseconds for cross-process `SendMessageTimeoutW(WM_GETICON, ...)`.

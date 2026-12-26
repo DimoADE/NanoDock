@@ -1038,3 +1038,131 @@ fn menubar_tray_island_avoidance_skip_collection_and_hidden_island() {
     assert_eq!(cleared, Some((None, Vec::new())));
     clear_menubar_trigger_rects_for_monitor(TEST_MON_ID);
 }
+
+#[test]
+fn tray_avoidance_keeps_status_capsules_and_quick_launchers_clear_of_expanded_island() {
+    use std::sync::{Arc, Mutex};
+
+    const TEST_MON_ID: isize = 0x7799_0022;
+    clear_menubar_trigger_rects_for_monitor(TEST_MON_ID);
+
+    let items: Vec<TrayIconViewItem> = (0..13)
+        .map(|i| {
+            TrayIconViewItem::with_straight_rgba(
+                format!("u{i}"),
+                format!("App {i}"),
+                1,
+                1,
+                vec![255, 255, 255, 255],
+            )
+            .with_promoted(true)
+        })
+        .collect();
+
+    type CollectionEvent = (Option<[f32; 4]>, Vec<String>);
+    let collected: Arc<Mutex<Vec<CollectionEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let collected_cb = Arc::clone(&collected);
+
+    // Mirror the user's real desktop bar: 13 tray icons + monitor/search/brightness + EN + MEM 28%
+    // alongside an Expanded NanoIsland occupying [490.0, 970.0] (480 DIP) on a 1600 DIP monitor.
+    let island = [490.0_f32, 970.0_f32];
+    let mut state = MenuBarState {
+        monitor_id: TEST_MON_ID,
+        window_width_dip: 1600.0,
+        active_app_name: "Finder".to_string(),
+        clock_text: "12月26日 周六 01:15".to_string(),
+        collapse_tray: false,
+        tray_zones_explicit: true,
+        monitor_icon: true,
+        spotlight_icon: true,
+        brightness_icon: true,
+        status_capsules: crate::menubar::StatusCapsules {
+            ime: Some("EN".to_string()),
+            memory: Some(28),
+            ..Default::default()
+        },
+        tray_island_avoidance: nano_config::TrayIslandAvoidanceMode::SkipIsland,
+        island_avoidance_span_dip: Some(island),
+        callbacks: MenuBarCallbacks {
+            on_tray_collection_rect: Some(Arc::new(move |rect, ids| {
+                collected_cb.lock().unwrap().push((rect, ids.to_vec()));
+            })),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    state.set_tray_items_explicit(items);
+
+    let mut rt = Runtime::new(
+        state,
+        menubar_view,
+        (1600.0, MENUBAR_HEIGHT_DIP),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    let check_no_overlap = |rt: &Runtime<MenuBarState>, mode_label: &str| {
+        for key in [
+            "menubar-ime-capsule",
+            "menubar-memory-capsule",
+            "quick-monitor",
+            "quick-search",
+            "quick-brightness",
+        ] {
+            if let Some((r, _)) = rt.presented(key) {
+                let overlaps = r[0] < island[1] - 0.5 && r[0] + r[2] > island[0] + 0.5;
+                assert!(
+                    !overlaps,
+                    "{mode_label}: `{key}` at [{}, {}] overlapped expanded island {island:?}",
+                    r[0],
+                    r[0] + r[2]
+                );
+            }
+        }
+        for i in 0..13 {
+            let key = format!("menubar-tray-item-u{i}");
+            if let Some((r, _)) = rt.presented(&key) {
+                let overlaps = r[0] < island[1] - 0.5 && r[0] + r[2] > island[0] + 0.5;
+                assert!(
+                    !overlaps,
+                    "{mode_label}: tray `{key}` at [{}, {}] overlapped expanded island {island:?}",
+                    r[0],
+                    r[0] + r[2]
+                );
+            }
+        }
+    };
+
+    // 1. SkipIsland: capsules, quick launchers, and tray icons all avoid [490, 970].
+    check_no_overlap(&rt, "SkipIsland");
+    let ime_skip = rt.presented("menubar-ime-capsule").expect("EN capsule").0;
+    assert!(
+        ime_skip[0] + ime_skip[2] <= island[0] + 0.5,
+        "EN capsule should jump left of expanded island in SkipIsland mode: {ime_skip:?}"
+    );
+
+    // 2. IconCollection: overflowing tray icons collect into [ ⊞ ] so capsules & launchers stay
+    //    strictly outside [490, 970] with zero overlap.
+    rt.update(|st, _| {
+        st.tray_island_avoidance = nano_config::TrayIslandAvoidanceMode::IconCollection;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    check_no_overlap(&rt, "IconCollection");
+    let coll = rt
+        .presented("menubar-tray-collection")
+        .expect("IconCollection [ ⊞ ] button must appear to make room for EN/MEM/launchers")
+        .0;
+    assert!(
+        coll[0] >= island[1] - 0.5,
+        "collection button must sit right of expanded island: {coll:?}"
+    );
+    let last = collected.lock().unwrap().last().cloned();
+    assert!(
+        matches!(last, Some((Some(_), ref ids)) if !ids.is_empty()),
+        "IconCollection must report collected overflow tray IDs: {last:?}"
+    );
+    clear_menubar_trigger_rects_for_monitor(TEST_MON_ID);
+}

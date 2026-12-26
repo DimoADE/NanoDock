@@ -11,7 +11,8 @@ use shell_widget_ir::WidgetDevAction;
 
 use crate::ui::{
     DesktopWidgetsCallbacks, ExternalWidgetDragPreview, WidgetCardDragEndCallback,
-    WidgetCardDragMoveCallback, WidgetContextMenuCallback, WidgetMoveCommitCallback,
+    WidgetCardDragMoveCallback, WidgetCardDragStartCallback, WidgetContextMenuCallback,
+    WidgetMoveCommitCallback,
 };
 
 use super::bridge::{WidgetPopoverSource, WidgetUiStage, WidgetsHostBridge};
@@ -116,8 +117,12 @@ impl DesktopWidgetsController {
         cancelled: bool,
         bridge: &dyn WidgetsHostBridge,
     ) -> bool {
+        let prev_drag_mon = self.active_drag_monitor_id.take();
         self.set_active_external_preview(None, None);
         if cancelled {
+            if let Some(mon_id) = prev_drag_mon {
+                self.sync_single_monitor_surface(mon_id);
+            }
             return false;
         }
         let Some((sx, sy)) = screen_px_opt else {
@@ -203,6 +208,15 @@ pub fn build_desktop_widgets_callbacks_for_monitor(
             ctrl.select_stack_page(card_id, page_idx);
         }
     }) as Arc<dyn Fn(u64, usize) + Send + Sync>);
+
+    let ctrl_drag_start = Arc::clone(&controller);
+    let b_drag_start = Arc::clone(&bridge);
+    let on_card_drag_start = Some(Arc::new(move |card_id| {
+        let _stage = b_drag_start.enter_ui_stage(WidgetUiStage::WindowLifecycle);
+        if let Ok(mut ctrl) = ctrl_drag_start.lock() {
+            ctrl.handle_card_drag_start(card_id);
+        }
+    }) as WidgetCardDragStartCallback);
 
     let ctrl_move = Arc::clone(&controller);
     let b_move = Arc::clone(&bridge);
@@ -311,6 +325,7 @@ pub fn build_desktop_widgets_callbacks_for_monitor(
     DesktopWidgetsCallbacks {
         on_node_action,
         on_select_stack_page,
+        on_card_drag_start,
         on_commit_card_move,
         on_card_drag_move,
         on_card_drag_end,

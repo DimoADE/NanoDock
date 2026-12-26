@@ -1473,7 +1473,7 @@ fn preview_suppresses_im_wing_clamps_narrow_expand_morph_and_fits_compact_slots(
     s.phase = IslandPhase::Expanded;
     s.expand_progress.snap(0.85);
     let rect_mid = s.current_capsule_rect_dip(392.0, 420.0);
-    let morph_mid = MorphFrame::compute(&s, rect_mid[2], rect_mid[3]);
+    let morph_mid = MorphFrame::compute(&s, rect_mid);
     let ([ex, _ey, ew, _eh], _) = compute_expanded_layer_geom(&s, morph_mid);
     assert!(
         ew <= 392.0 + 1e-3,

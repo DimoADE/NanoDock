@@ -9,7 +9,10 @@ mod tray_overflow;
 mod window_fan;
 
 #[allow(unused_imports)]
-pub(crate) use apps_launcher::{bump_launchpad_layout_cache_epoch, launchpad_layout_cache_epoch};
+pub(crate) use apps_launcher::{
+    APPS_LAUNCHER_IDLE_RETAIN_ICONS, bump_launchpad_layout_cache_epoch,
+    launchpad_layout_cache_epoch,
+};
 #[cfg(test)]
 pub(super) use notification_match::{
     NotificationActivatePlan, match_dock_entry_for_notification, plan_notification_activation,

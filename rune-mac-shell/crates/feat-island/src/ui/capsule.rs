@@ -13,7 +13,9 @@ use shell_ui::surface_material::{
 };
 
 use super::copy::island_copy;
-use super::host_handlers::{island_hover, island_main_drag, island_press, island_wheel};
+use super::host_handlers::{
+    island_hover, island_main_drag, island_pointer_move, island_press, island_wheel,
+};
 use super::state::{
     ISLAND_PAGE_MEDIA, ISLAND_PAGE_NETWORK, IslandDragPhase, IslandHudKind, IslandPhase,
     IslandStyleMode, NanoIslandState, format_network_rate,
@@ -704,6 +706,12 @@ pub fn render_compact_capsule(
             }
             tx.wake_after(std::time::Duration::ZERO);
         }))
+        .on_pointer_move_local_handler(island_pointer_move(move |state, ev, tx| {
+            if state.phase == super::state::IslandPhase::Compact {
+                state.set_pet_pointer_local(ev.x, ev.y, w, h);
+                tx.wake_after(std::time::Duration::ZERO);
+            }
+        }))
         .on_press(island_press(|state, tx| {
             state.toggle_expand();
             tx.wake_after(std::time::Duration::ZERO);
@@ -862,6 +870,12 @@ pub fn render_vertical_capsule(
                 state.on_pointer_leave();
             }
             tx.wake_after(std::time::Duration::ZERO);
+        }))
+        .on_pointer_move_local_handler(island_pointer_move(move |state, ev, tx| {
+            if state.phase == super::state::IslandPhase::Compact {
+                state.set_pet_pointer_local(ev.x, ev.y, w, h);
+                tx.wake_after(std::time::Duration::ZERO);
+            }
         }))
         .on_press(island_press(|state, tx| {
             state.toggle_expand();

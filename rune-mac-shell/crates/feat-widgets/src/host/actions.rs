@@ -34,6 +34,9 @@ use super::workshop_host::evaluate_preview_tree_with_disk;
 impl DesktopWidgetsController {
     /// Updates active visible page of Smart Stack `card_id`.
     pub fn select_stack_page(&mut self, card_id: u64, page_idx: usize) {
+        if let Some(mon_id) = self.card_monitor_id(card_id) {
+            self.occlusion_park.clear_monitor(mon_id);
+        }
         self.record_manual_stack_selection(card_id);
         if let Some(pcard) = self.layout.cards.iter_mut().find(|c| c.card_id == card_id)
             && !pcard.entries.is_empty()
@@ -57,6 +60,10 @@ impl DesktopWidgetsController {
         snapped_y: f32,
         merge_target: Option<u64>,
     ) {
+        self.active_drag_monitor_id = None;
+        if let Some(mon_id) = self.card_monitor_id(card_id) {
+            self.occlusion_park.clear_monitor(mon_id);
+        }
         if let Some(target_id) = merge_target
             && target_id != card_id
         {
