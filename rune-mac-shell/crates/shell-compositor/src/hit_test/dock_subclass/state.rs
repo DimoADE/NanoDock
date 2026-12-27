@@ -32,6 +32,7 @@ pub(super) struct SubclassState {
     pub(super) regions: InteractiveHitRegions,
     /// Ensures the subclass's `Arc` refcount is reclaimed exactly once across `WM_NCDESTROY` and `Drop`.
     pub(super) detached: AtomicBool,
+    pub(super) allow_mouse_activate: AtomicBool,
     pub(super) file_drop_enabled: AtomicBool,
     pub(super) long_press_enabled: AtomicBool,
     pub(super) dock_hovered: Arc<AtomicBool>,

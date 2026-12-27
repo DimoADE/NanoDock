@@ -244,17 +244,19 @@ impl DetachedIslandPool {
             surf.update_hit_regions(vec![detached_card_hit_rect_px(rect_px, mon_scale)]);
             if !entry.hidden_for_bridge {
                 let s = mon_scale.max(0.5);
-                let hide_for_lens = should_hide_island_host_backdrop_for_optical_lens(
-                    ctx.appearance.style_mode,
-                    ctx.appearance.reduce_transparency,
-                    entry.optical_probe.has_live_lens_frame(),
-                );
+                let hide_for_lens = ctx.appearance.blur_percent > 0
+                    && should_hide_island_host_backdrop_for_optical_lens(
+                        ctx.appearance.style_mode,
+                        ctx.appearance.reduce_transparency,
+                        entry.optical_probe.has_live_lens_frame(),
+                    );
                 let bd = PendingDetachedBackdrop {
                     card_dip: (rect_px.width() as f32 / s, rect_px.height() as f32 / s),
                     style_mode: ctx.appearance.style_mode,
                     reduce_transparency: ctx.appearance.reduce_transparency,
                     blur_percent: ctx.appearance.blur_percent,
                     hidden: hide_for_lens,
+                    keyboard_focusable: surf.is_keyboard_focusable() && !ctx.appearance.suppressed,
                 };
                 apply_suppressed_to_surface(
                     surf,
@@ -272,6 +274,7 @@ impl DetachedIslandPool {
             let want = !ctx.appearance.suppressed
                 && !entry.hidden_for_bridge
                 && hwnd != 0
+                && ctx.appearance.blur_percent > 0
                 && should_use_island_optical_lens(
                     ctx.appearance.style_mode,
                     ctx.appearance.reduce_transparency,
@@ -656,6 +659,7 @@ impl DetachedIslandPool {
                         reduce_transparency: entry.reduce_transparency,
                         blur_percent: entry.blur_percent,
                         hidden: true,
+                        keyboard_focusable: false,
                     },
                 );
             } else if !entry.suppressed.load(Ordering::Acquire) {
@@ -770,6 +774,7 @@ impl DetachedIslandPool {
                 && let Some(cap) = cg.as_mut()
                 && !entry.hidden_for_bridge
                 && !entry.suppressed.load(Ordering::Acquire)
+                && entry.blur_percent > 0
                 && should_use_island_optical_lens(entry.style_mode, entry.reduce_transparency)
             {
                 let hwnd = entry.current_hwnd();
@@ -816,6 +821,7 @@ impl DetachedIslandPool {
                     reduce_transparency: entry.reduce_transparency,
                     blur_percent: entry.blur_percent,
                     hidden: false,
+                    keyboard_focusable: surf.is_keyboard_focusable() && !suppressed,
                 };
                 apply_suppressed_to_surface(
                     surf,

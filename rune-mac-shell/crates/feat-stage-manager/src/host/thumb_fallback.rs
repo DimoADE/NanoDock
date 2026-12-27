@@ -14,13 +14,91 @@ use crate::ui::STAGE_GROUP_MAX_VISIBLE_CARDS;
 
 use super::bridge::StageManagerHostBridge;
 use super::bus::{BusEvent, LockFreeShellBus};
+use super::fullscreen_guard::is_monitor_fullscreen;
 use super::overlay_scene::StageGpuShared;
 use super::service::OrchestratorState;
-use super::wgc_capture::{STAGE_THUMB_H, STAGE_THUMB_W, is_valid_non_black_capture};
+use super::wgc_capture::{STAGE_FULL_RES_MAX_EDGE_PX, is_valid_non_black_capture};
 use super::wgc_session::capture_single_bgra_frame_with_device;
 
 const MAX_CONCURRENT_BACKFILL_TASKS: usize = 2;
 const BACKFILL_RETRY_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// Pure guard locking a landed incoming flight card to its pre-captured `1:1` `full_res_tex`
+/// during the brief post-landing handoff hold so newly restarted WGC streams never flash a
+/// transitional or lower-resolution frame right before the cover releases.
+#[inline]
+pub const fn should_lock_landed_flight_srv(
+    is_incoming: bool,
+    finished_committed: bool,
+    has_full_res: bool,
+) -> bool {
+    is_incoming && finished_committed && has_full_res
+}
+
+/// Pure size gate rejecting miniature/transitional WGC frames emitted right after `SC_RESTORE`
+/// (e.g. `160x28` minimized titlebar strips or scaled-down compositor surfaces) so they neither
+/// overwrite cached `1:1` `full_res_tex` nor drop the landing cover prematurely.
+#[inline]
+pub fn is_plausible_restored_frame_size(
+    frame_w: u32,
+    frame_h: u32,
+    win_w: u32,
+    win_h: u32,
+) -> bool {
+    if frame_w < 64 || frame_h < 64 {
+        return false;
+    }
+    if win_w >= 240 && frame_w.saturating_mul(2) < win_w {
+        return false;
+    }
+    if win_h >= 180 && frame_h.saturating_mul(2) < win_h {
+        return false;
+    }
+    true
+}
+
+/// Validates that an acquired WGC frame right after `SC_RESTORE` has plausible visible dimensions
+/// matching the live window rather than a miniature minimized transition strip.
+pub(super) fn verify_restored_wgc_frame_size(
+    hwnd: isize,
+    frame: &super::wgc_session::AcquiredWgcFrame,
+) -> bool {
+    let (cw, ch) = frame.content_size();
+    let vis_rc = super::filter::query_extended_or_window_rect(HWND(hwnd as *mut c_void));
+    let win_w = vis_rc.right.saturating_sub(vis_rc.left).max(0) as u32;
+    let win_h = vis_rc.bottom.saturating_sub(vis_rc.top).max(0) as u32;
+    let (_, _, vw, vh) = frame.visible_crop_for_hwnd(hwnd).unwrap_or((0, 0, cw, ch));
+    is_plausible_restored_frame_size(vw, vh, win_w, win_h)
+}
+
+/// Collects cached-thumbnail HWNDs on a fullscreen monitor so `sync_wgc_tiers` keeps them in
+/// `Frozen` tier (closing live WGC streams while retaining `full_res_tex` & `tex_512`).
+pub(super) fn collect_fullscreen_preserved_wgc_hwnds(
+    st: &OrchestratorState,
+    monitor: &str,
+    out: &mut Vec<isize>,
+) {
+    let Some(ws) = st.engine.workspaces.get(monitor) else {
+        return;
+    };
+    if let Some(active_id) = ws.active_stage
+        && let Some(g) = ws.groups.get(&active_id)
+    {
+        out.extend(g.windows.iter().copied().filter(|&h| st.wgc.has_valid_thumbnail(h)));
+    }
+    for sid in ws.visible_sidebar_ids() {
+        if let Some(g) = ws.groups.get(&sid) {
+            out.extend(
+                g.windows
+                    .iter()
+                    .rev()
+                    .take(STAGE_GROUP_MAX_VISIBLE_CARDS)
+                    .copied()
+                    .filter(|&h| st.wgc.has_valid_thumbnail(h)),
+            );
+        }
+    }
+}
 
 fn valid_capture(snap: WindowBgraSnapshot) -> Option<WindowBgraSnapshot> {
     if snap.width > 0
@@ -141,9 +219,9 @@ impl MinimizedThumbBackfill {
                 let Some((width, height, mut pixels)) = bridge_bg
                     .capture_minimized_dwm_thumbnail_rgba(
                         hwnd,
-                        STAGE_THUMB_W,
-                        STAGE_THUMB_H,
-                        Duration::from_millis(260),
+                        STAGE_FULL_RES_MAX_EDGE_PX,
+                        STAGE_FULL_RES_MAX_EDGE_PX,
+                        Duration::from_millis(320),
                     )
                 else {
                     return;
@@ -174,6 +252,9 @@ pub(super) fn schedule_missing_sidebar_thumbnails(st: &mut OrchestratorState, no
     }
     let mut missing = Vec::new();
     for m in &st.topo {
+        if is_monitor_fullscreen(st, m) {
+            continue;
+        }
         let Some(ws) = st.engine.workspaces.get(&m.device) else {
             continue;
         };
@@ -182,7 +263,7 @@ pub(super) fn schedule_missing_sidebar_thumbnails(st: &mut OrchestratorState, no
                 continue;
             };
             for &h in g.windows.iter().rev().take(STAGE_GROUP_MAX_VISIBLE_CARDS) {
-                if st.wgc.has_valid_thumbnail(h) {
+                if st.wgc.has_full_res_thumbnail(h) {
                     continue;
                 }
                 let raw = HWND(h as *mut c_void);

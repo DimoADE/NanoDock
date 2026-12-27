@@ -23,6 +23,7 @@ use super::cloak::{
     should_apply_landing_workarea_clamp,
 };
 use super::service::{OrchestratorState, now_epoch_ms};
+use super::filter::{compensate_dwm_frame_for_set_window_pos, query_extended_or_window_rect};
 use super::service_events::cloak_and_freeze_if_minimized;
 use super::topology::clamp_window_rect_to_monitor_work_area;
 use super::wgc_capture::WgcCapturePool;
@@ -99,6 +100,8 @@ pub(super) struct ActiveFlightWindow {
     pub(super) endpoints: WindowFlightEndpoints,
     pub(super) srv: ID3D11ShaderResourceView,
     pub(super) has_thumbnail: bool,
+    /// `true` when `srv` was bound from a `1:1` native `full_res_tex` rather than `512x384` mip.
+    pub(super) has_full_res: bool,
     pub(super) badges: Vec<StageBadgeLayout>,
     pub(super) finished_committed: bool,
     pub(super) landed_at: Option<Instant>,
@@ -243,7 +246,7 @@ impl ActiveFlightController {
         cards: &[StageCardInput],
         all_group_hwnds: &[isize],
         badges_in: &[StageBadgeInput],
-        srvs: &HashMap<isize, ID3D11ShaderResourceView>,
+        srvs: &HashMap<isize, (ID3D11ShaderResourceView, bool)>,
         policies: &HashMap<isize, FlightHandoffPolicy>,
         fallback_srv: &ID3D11ShaderResourceView,
         style: FlightLaunchStyle,
@@ -298,9 +301,12 @@ impl ActiveFlightController {
                 existing.arc_amp = style.arc_amp;
                 existing.endpoints = endpoints;
                 existing.badges = card_badges;
-                if let Some(s) = srvs.get(&card.hwnd) {
+                if let Some((s, is_full)) = srvs.get(&card.hwnd)
+                    && (*is_full || !existing.has_full_res)
+                {
                     existing.srv = s.clone();
                     existing.has_thumbnail = true;
+                    existing.has_full_res = *is_full;
                 }
                 existing.finished_committed = false;
                 existing.landed_at = None;
@@ -338,9 +344,9 @@ impl ActiveFlightController {
             if reduce_motion {
                 spring.snap(target_tc);
             }
-            let (srv, has_thumbnail) = match srvs.get(&card.hwnd) {
-                Some(s) => (s.clone(), true),
-                None => (fallback_srv.clone(), false),
+            let (srv, has_thumbnail, has_full_res) = match srvs.get(&card.hwnd) {
+                Some((s, is_full)) => (s.clone(), true, *is_full),
+                None => (fallback_srv.clone(), false, false),
             };
             self.flights.push(ActiveFlightWindow {
                 hwnd: card.hwnd,
@@ -353,6 +359,7 @@ impl ActiveFlightController {
                 endpoints,
                 srv,
                 has_thumbnail,
+                has_full_res,
                 badges: card_badges,
                 finished_committed: false,
                 landed_at: None,
@@ -749,7 +756,10 @@ pub(super) fn process_flight_arrivals(
             let min_fallback_set: HashSet<isize> = ordered_hwnds
                 .iter()
                 .copied()
-                .filter(|&h| st.cloaks.is_minimized_fallback(h))
+                .filter(|&h| {
+                    st.cloaks.is_minimized_fallback(h)
+                        || unsafe { IsIconic(HWND(h as *mut c_void)).as_bool() }
+                })
                 .collect();
             st.engine.on_flight_landing(&mon, &ordered_hwnds, now_ms);
             reveal_incoming_group_atomically(
@@ -864,14 +874,20 @@ fn apply_landing_workarea_clamp_for_hwnd(
             st.saved_desk_rect_px.get(&raw_hwnd).copied(),
             work_rect_phys,
         ) {
+            let ext_rc = query_extended_or_window_rect(hwnd);
+            let swp_px = compensate_dwm_frame_for_set_window_pos(
+                fix_px,
+                cur_px,
+                (ext_rc.left, ext_rc.top, ext_rc.right, ext_rc.bottom),
+            );
             unsafe {
                 let _ = SetWindowPos(
                     hwnd,
                     None,
-                    fix_px.0,
-                    fix_px.1,
-                    (fix_px.2 - fix_px.0).max(120),
-                    (fix_px.3 - fix_px.1).max(80),
+                    swp_px.0,
+                    swp_px.1,
+                    (swp_px.2 - swp_px.0).max(120),
+                    (swp_px.3 - swp_px.1).max(80),
                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
             }

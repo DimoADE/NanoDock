@@ -444,6 +444,11 @@ impl WgcCapturePool {
             };
             if entry.verify_post_cloak || entry.verify_post_restore {
                 let (cw, ch) = frame.content_size();
+                if entry.verify_post_restore
+                    && !super::thumb_fallback::verify_restored_wgc_frame_size(entry.hwnd, &frame)
+                {
+                    continue;
+                }
                 let visible = {
                     let _g = StageContextLockGuard::enter(&gpu.context);
                     check_frame_has_visible_content(&gpu.device, &gpu.context, &src_tex, cw, ch)
@@ -512,6 +517,15 @@ impl WgcCapturePool {
             .get(idx as usize)
             .and_then(|s| s.as_ref())
             .is_some_and(|e| e.has_frame)
+    }
+
+    #[inline]
+    pub(super) fn has_full_res_thumbnail(&self, hwnd: isize) -> bool {
+        self.hwnd_to_slot
+            .get(&hwnd)
+            .and_then(|&idx| self.slots.get(idx as usize))
+            .and_then(Option::as_ref)
+            .is_some_and(|e| e.has_frame && e.has_full_res && e.full_res_srv.is_some())
     }
 
     /// Captures a fresh native-resolution `full_res_tex` + `512x384` mipmapped thumbnail right

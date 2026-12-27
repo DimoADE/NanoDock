@@ -29,7 +29,9 @@ use super::grid::{
     CardRectDip, compute_stack_dot_center_x, find_merge_target_card,
     resolve_non_overlapping_position,
 };
-use super::stack_motion::{render_card_face_for_entry, render_stack_relay_body};
+use super::stack_motion::{
+    desktop_widget_surface_material, render_card_face_for_entry, render_stack_relay_body,
+};
 use super::{DesktopWidgetCardView, DesktopWidgetsState, StackRelayTransition, WidgetDragSession};
 
 /// Renders one standalone card or Smart Stack on the desktop layer (plus optional floating dots).
@@ -147,6 +149,13 @@ fn build_card_inner_surface(
         render_stack_relay_body(state, card, tr, active_entry, mode, rect.w, rect.h, outer_r)
     } else if let Some(entry) = active_entry {
         render_card_face_for_entry(state, card, entry, mode, hovered, rect.w, rect.h, outer_r).1
+    } else if state.card_style.is_liquid_glass() {
+        desktop_widget_surface_material(state, mode).apply(
+            el().w_full()
+                .h_full()
+                .radius(outer_r)
+                .continuous_corners(),
+        )
     } else {
         let palette = resolve_widget_palette_for_style(
             &WidgetBackground::SystemGlass,

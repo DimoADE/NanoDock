@@ -140,6 +140,40 @@ impl ShellRuntime {
         self.refresh_settings_window();
     }
 
+    /// Propagates live GPU/HostBackdrop capability flags detected on Dock Frame 0 across
+    /// Dock, Popover, and Desktop Widgets so all glass surfaces share one `GlobalSurfaceStyle`.
+    pub(crate) fn sync_detected_optical_flags(
+        &self,
+        dock: &shell_ui::DockState,
+        want_igpu: bool,
+        want_bd_unavail: bool,
+    ) {
+        let igpu_changed = self.set_low_cost_igpu(want_igpu);
+        if igpu_changed {
+            self.windows
+                .popover_handle
+                .update(move |st, _| st.set_low_cost_igpu(want_igpu));
+        }
+        let dock_flags_changed = dock.low_cost_igpu != want_igpu
+            || dock.host_backdrop_unavailable != want_bd_unavail;
+        if dock_flags_changed {
+            self.windows.dock_handle.update(move |st, _| {
+                st.low_cost_igpu = want_igpu;
+                st.host_backdrop_unavailable = want_bd_unavail;
+            });
+        }
+        if igpu_changed || dock_flags_changed {
+            let style = shell_ui::GlobalSurfaceStyle::from_flags(
+                dock.frosted,
+                dock.glass_tinted,
+                dock.blur_percent,
+            )
+            .with_low_cost_igpu(want_igpu)
+            .with_host_backdrop_unavailable(want_bd_unavail);
+            crate::app::core_hooks::sync_surface_style(style);
+        }
+    }
+
     /// Applies an externally hot-reloaded [`ShellSettings`] v4 snapshot immediately across
     /// `ShellRuntime`, `ShellWindowLayout`, `UiIconStore`, and `DockState`.
     pub fn apply_surface_preferences(&self, settings:&ShellSettings) {

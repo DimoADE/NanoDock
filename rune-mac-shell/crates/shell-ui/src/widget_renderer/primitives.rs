@@ -158,7 +158,7 @@ fn render_keyed_node_in(node: &KeyedWidgetNode, ctx: &PrimitiveCtx<'_>, in_row: 
         | WidgetNode::AnalogClock { .. }
         | WidgetNode::CalendarGrid { .. }
         | WidgetNode::TempRangeBar { .. } => render_visual_node(&key, &node.node, ctx, in_row),
-        _ => render_leaf_node(&key, &node.node, ctx),
+        _ => render_leaf_node(&key, &node.node, ctx, in_row),
     }
 }
 
@@ -306,7 +306,7 @@ fn render_visual_node(key: &str, node: &WidgetNode, ctx: &PrimitiveCtx<'_>, in_r
     }
 }
 
-fn render_leaf_node(key: &str, node: &WidgetNode, ctx: &PrimitiveCtx<'_>) -> El {
+fn render_leaf_node(key: &str, node: &WidgetNode, ctx: &PrimitiveCtx<'_>, in_row: bool) -> El {
     match node {
         WidgetNode::Text {
             value,
@@ -367,7 +367,7 @@ fn render_leaf_node(key: &str, node: &WidgetNode, ctx: &PrimitiveCtx<'_>) -> El 
             label,
             checked,
             token,
-        } => render_toggle(key, label, *checked, token.clone(), ctx),
+        } => render_toggle(key, label, *checked, token.clone(), ctx, in_row),
         WidgetNode::Badge {
             text: txt,
             icon: sym,
@@ -455,6 +455,7 @@ fn row_wants_full_width(children: &[KeyedWidgetNode]) -> bool {
         matches!(
             c.node,
             WidgetNode::Spacer { .. }
+                | WidgetNode::Toggle { .. }
                 | WidgetNode::LinearGauge { .. }
                 | WidgetNode::Sparkline { .. }
                 | WidgetNode::BarChart { .. }
@@ -514,6 +515,9 @@ fn render_layout_node(
             let has_spacer = children
                 .iter()
                 .any(|c| matches!(c.node, WidgetNode::Spacer { .. }));
+            let has_toggle = children
+                .iter()
+                .any(|c| matches!(c.node, WidgetNode::Toggle { .. }));
             let has_calendar = children
                 .iter()
                 .any(|c| matches!(c.node, WidgetNode::CalendarGrid { .. }));
@@ -538,13 +542,18 @@ fn render_layout_node(
                 let mut child_el = render_keyed_node_in(child, ctx, true);
                 if equal_buttons {
                     child_el = child_el.grow(1.0).min_w(0.0);
-                } else if (has_calendar || has_temp_bar)
+                } else if (has_toggle
                     && !matches!(
                         child.node,
-                        WidgetNode::CalendarGrid { .. }
-                            | WidgetNode::TempRangeBar { .. }
-                            | WidgetNode::Spacer { .. }
-                    )
+                        WidgetNode::Toggle { .. } | WidgetNode::Spacer { .. }
+                    ))
+                    || ((has_calendar || has_temp_bar)
+                        && !matches!(
+                            child.node,
+                            WidgetNode::CalendarGrid { .. }
+                                | WidgetNode::TempRangeBar { .. }
+                                | WidgetNode::Spacer { .. }
+                        ))
                 {
                     child_el = child_el.shrink_by(0.0);
                 } else if !has_spacer && matches!(child.node, WidgetNode::Column { .. }) {
@@ -772,6 +781,7 @@ fn render_toggle(
     checked: bool,
     token: CallbackToken,
     ctx: &PrimitiveCtx<'_>,
+    in_row: bool,
 ) -> El {
     let pri = resolve_role_color(ctx.palette, SemanticRole::Primary, ctx.dark)
         .alpha_scale(ctx.palette.aod_dim_alpha);
@@ -819,7 +829,6 @@ fn render_toggle(
         .key(key)
         .role("checkbox")
         .label(a11y_label)
-        .w_full()
         .min_h(26.0)
         .px(4.0)
         .gap(8.0)
@@ -835,6 +844,11 @@ fn render_toggle(
         }))
         .motion(Spring::NONE)
         .child(checkbox_circle);
+    container = if in_row {
+        container.grow(1.0).min_w(0.0)
+    } else {
+        container.w_full()
+    };
 
     if !label.is_empty() {
         container = container.child(
@@ -842,6 +856,8 @@ fn render_toggle(
                 .key(format!("{key}-lbl"))
                 .font(TextStyle::new(12.0, if checked { 450.0 } else { 520.0 }))
                 .color(if checked { sec } else { pri })
+                .grow(1.0)
+                .min_w(0.0)
                 .truncate(),
         );
     }

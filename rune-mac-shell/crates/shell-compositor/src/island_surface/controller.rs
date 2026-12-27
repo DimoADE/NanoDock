@@ -24,10 +24,11 @@ use crate::layered_input_mask::{
     clip_rects_to_mask_bounds, enable_layered_input_mask, publish_input_mask, rect_list_bbox,
     should_defer_anim_input_mask_publish,
 };
+use crate::popover::acquire_overlay_foreground_focus;
 use crate::window_style::{
     apply_overlay_styles, ensure_shell_overlay_topmost, get_hwnd_dpi_scale,
     is_shell_overlay_screenshot_yielded, notify_window_geometry_sync_at, record_set_window_pos,
-    validate_hwnd, yield_shell_overlay_below_screenshot,
+    set_window_no_activate_ex_style, validate_hwnd, yield_shell_overlay_below_screenshot,
 };
 use crate::{CompositorError, Result};
 
@@ -101,6 +102,7 @@ pub struct IslandSurfaceController {
     backdrop_style: BackdropStyle,
     backdrop_enabled: bool,
     capture_exclusion: CaptureExclusionCache,
+    keyboard_focusable: bool,
     visible: AtomicBool,
     animating: AtomicBool,
     bounds_cache: Mutex<CachedBoundsState>,
@@ -153,6 +155,7 @@ impl IslandSurfaceController {
             backdrop_style: style,
             backdrop_enabled: false,
             capture_exclusion: CaptureExclusionCache::new(),
+            keyboard_focusable: false,
             visible: AtomicBool::new(false),
             animating: AtomicBool::new(false),
             bounds_cache: Mutex::new(CachedBoundsState::default()),
@@ -453,6 +456,7 @@ impl IslandSurfaceController {
     /// Atomically clears `HostBackdrop`, disables hit-testing, suppresses `WM_PAINT`, and hides
     /// the NanoIsland HWND (`SW_HIDE`, `0 fps`).
     pub fn hide(&mut self) -> Result<()> {
+        let _ = self.set_keyboard_focusable(false);
         let _ = self.click_through.end_pointer_drag_capture();
         self.hit_regions.set_click_through_all(true);
         self.hit_regions.clear();
@@ -491,6 +495,33 @@ impl IslandSurfaceController {
     /// Temporarily yields Z-order below an active screenshot capture overlay.
     pub fn yield_below_screenshot(&self, target_hwnd: Option<isize>) -> Result<()> {
         yield_shell_overlay_below_screenshot(self.hwnd, target_hwnd)
+    }
+
+    /// Toggles on-demand Win32 keyboard & IME focusability for embedded text inputs inside
+    /// NanoIsland (e.g. Todo & Calendar quick-add fields) while keeping the surface strictly
+    /// non-activating (`WS_EX_NOACTIVATE` + `MA_NOACTIVATE`) during normal hover/compact/button
+    /// interactions.
+    ///
+    /// When transitioning `false -> true` while visible, strips `WS_EX_NOACTIVATE`, permits
+    /// `WM_MOUSEACTIVATE`, and acquires Win32 foreground/keyboard focus so typing and IME work
+    /// immediately on the first click. Cached to avoid Win32 churn when unchanged.
+    pub fn set_keyboard_focusable(&mut self, focusable: bool) -> Result<bool> {
+        if self.keyboard_focusable == focusable {
+            return Ok(false);
+        }
+        self.click_through.set_allow_mouse_activate(focusable);
+        let _ = set_window_no_activate_ex_style(self.hwnd, !focusable)?;
+        self.keyboard_focusable = focusable;
+        if focusable && self.is_visible() {
+            let _ = acquire_overlay_foreground_focus(self.hwnd);
+        }
+        Ok(true)
+    }
+
+    /// Returns `true` while Win32 keyboard & IME activation is enabled on this island surface.
+    #[inline]
+    pub fn is_keyboard_focusable(&self) -> bool {
+        self.keyboard_focusable
     }
 
     /// Toggles `WDA_EXCLUDEFROMCAPTURE` vs `WDA_NONE` via `SetWindowDisplayAffinity` so the
@@ -666,5 +697,80 @@ impl IslandSurfaceController {
     #[inline]
     pub fn backdrop(&self) -> Option<&HostBackdropController> {
         self.backdrop.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, MA_NOACTIVATE,
+        SendMessageW, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_POPUP,
+    };
+    use windows_core::w;
+
+    #[test]
+    fn island_surface_keyboard_focusable_toggles_noactivate_and_mouse_activate_and_resets_on_hide()
+    {
+        let hi = unsafe { GetModuleHandleW(None).expect("GetModuleHandleW") };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("island-kbd-focus"),
+                WS_POPUP,
+                0,
+                0,
+                320,
+                120,
+                None,
+                None,
+                Some(hi.into()),
+                None,
+            )
+            .expect("CreateWindowExW")
+        };
+
+        let mut ctrl =
+            IslandSurfaceController::attach(hwnd.0 as isize, BackdropStyle::clear_glass())
+                .expect("attach");
+
+        assert!(!ctrl.is_keyboard_focusable());
+        let ex_initial = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        assert_ne!(ex_initial & WS_EX_NOACTIVATE.0, 0);
+        let ma_initial =
+            unsafe { SendMessageW(hwnd, WM_MOUSEACTIVATE, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert_eq!(ma_initial.0, MA_NOACTIVATE as isize);
+
+        assert!(ctrl.set_keyboard_focusable(true).expect("enable focusable"));
+        assert!(ctrl.is_keyboard_focusable());
+        assert!(!ctrl.set_keyboard_focusable(true).expect("cached no-op"));
+        let ex_focusable = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        assert_eq!(ex_focusable & WS_EX_NOACTIVATE.0, 0);
+        let ma_focusable =
+            unsafe { SendMessageW(hwnd, WM_MOUSEACTIVATE, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert_ne!(ma_focusable.0, MA_NOACTIVATE as isize);
+
+        assert!(ctrl.set_keyboard_focusable(false).expect("disable focusable"));
+        assert!(!ctrl.is_keyboard_focusable());
+        let ex_restored = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        assert_ne!(ex_restored & WS_EX_NOACTIVATE.0, 0);
+        let ma_restored =
+            unsafe { SendMessageW(hwnd, WM_MOUSEACTIVATE, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert_eq!(ma_restored.0, MA_NOACTIVATE as isize);
+
+        assert!(ctrl.set_keyboard_focusable(true).expect("re-enable"));
+        ctrl.hide().expect("hide");
+        assert!(!ctrl.is_keyboard_focusable());
+        let ex_after_hide = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        assert_ne!(ex_after_hide & WS_EX_NOACTIVATE.0, 0);
+
+        drop(ctrl);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

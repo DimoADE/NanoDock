@@ -9,7 +9,7 @@ use rune::{
     Color, Drag, DragHandler, EditLens, El, Phase, TextEdit, TextStyle, Tx, TxHandler, WheelEvent,
     WheelHandler, icon, row, text,
 };
-use shell_island_core::{DailyAction, IslandAction, TodoRepeatRule};
+use shell_island_core::{DailyAction, DailyHealthSnapshot, IslandAction, TodoRepeatRule};
 use shell_ui::colors::IslandPalette;
 
 use crate::ui::detached::DetachedIslandState;
@@ -282,6 +282,48 @@ pub(crate) fn wheel_app_volume(group_id: u64, current_vol_01: f32) -> WheelHandl
     })
 }
 
+pub(crate) fn focus_todo_draft() -> TxHandler {
+    TxHandler::from_erased(|mut sa, tx: &mut Tx| {
+        if with_island_mut(sa.reborrow(), |state| {
+            state.todo_draft.focused = true;
+            state.todo_draft.anchor = state.todo_draft.text.len();
+            state.todo_draft.focus = state.todo_draft.text.len();
+            tx.wake_after(Duration::ZERO);
+        })
+        .is_some()
+        {
+            return;
+        }
+        if let Some(det) = sa.cast::<DetachedIslandState>() {
+            det.todo_draft.focused = true;
+            det.todo_draft.anchor = det.todo_draft.text.len();
+            det.todo_draft.focus = det.todo_draft.text.len();
+            tx.wake_after(Duration::ZERO);
+        }
+    })
+}
+
+pub(crate) fn focus_calendar_draft() -> TxHandler {
+    TxHandler::from_erased(|mut sa, tx: &mut Tx| {
+        if with_island_mut(sa.reborrow(), |state| {
+            state.calendar_draft.focused = true;
+            state.calendar_draft.anchor = state.calendar_draft.text.len();
+            state.calendar_draft.focus = state.calendar_draft.text.len();
+            tx.wake_after(Duration::ZERO);
+        })
+        .is_some()
+        {
+            return;
+        }
+        if let Some(det) = sa.cast::<DetachedIslandState>() {
+            det.calendar_draft.focused = true;
+            det.calendar_draft.anchor = det.calendar_draft.text.len();
+            det.calendar_draft.focus = det.calendar_draft.text.len();
+            tx.wake_after(Duration::ZERO);
+        }
+    })
+}
+
 pub(crate) fn edit_todo_draft() -> EditLens {
     EditLens::from_erased_opt(|mut sa| {
         if sa.reborrow().cast::<NanoIslandState>().is_some() {
@@ -296,12 +338,18 @@ pub(crate) fn edit_todo_draft() -> EditLens {
     })
 }
 
+fn clear_draft_preserving_focus(draft: &mut TextEdit) {
+    let keep_focus = draft.focused;
+    *draft = TextEdit::default();
+    draft.focused = keep_focus;
+}
+
 pub(crate) fn submit_todo_draft() -> TxHandler {
     TxHandler::from_erased(|mut sa, tx: &mut Tx| {
         if with_island_mut(sa.reborrow(), |state| {
             let title = state.todo_draft.text.trim().to_owned();
             if !title.is_empty() {
-                state.todo_draft = TextEdit::default();
+                clear_draft_preserving_focus(&mut state.todo_draft);
                 state.dispatch_hub_action(IslandAction::Daily(DailyAction::AddTodo {
                     title,
                     repeat: TodoRepeatRule::Once,
@@ -317,7 +365,7 @@ pub(crate) fn submit_todo_draft() -> TxHandler {
         if let Some(det) = sa.cast::<DetachedIslandState>() {
             let title = det.todo_draft.text.trim().to_owned();
             if !title.is_empty() {
-                det.todo_draft = TextEdit::default();
+                clear_draft_preserving_focus(&mut det.todo_draft);
                 det.dispatch_hub_action(IslandAction::Daily(DailyAction::AddTodo {
                     title,
                     repeat: TodoRepeatRule::Once,
@@ -344,21 +392,82 @@ pub(crate) fn edit_calendar_draft() -> EditLens {
     })
 }
 
-fn next_hour_unix_range() -> (i64, i64) {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(1_766_383_200, |d| d.as_secs() as i64);
-    let start = ((now / 3600) + 1) * 3600;
-    (start, start + 3600)
+fn unix_to_local_ymd(unix_secs: i64, tz_offset_secs: i64) -> (i32, u8, u8) {
+    let z = (unix_secs + tz_offset_secs).div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u8;
+    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+    (year, m, d)
+}
+
+fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let y = i64::from(year) - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month.clamp(1, 12));
+    let d = u64::from(day.clamp(1, 31));
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Computes `(start_unix_secs, end_unix_secs)` for a quick-added local calendar event so it
+/// always lands on the currently selected calendar date:
+/// - Selected date == today (or unset): next local hour, clamped to `23:00–23:59` late at night
+///   so the new event never spills into tomorrow and immediately shows up in today's agenda.
+/// - Selected date != today: `09:00–10:00` local time on `(selected_year, selected_month, selected_day)`.
+pub(crate) fn calendar_quick_add_unix_range(
+    daily: &DailyHealthSnapshot,
+    now_unix_secs: i64,
+) -> (i64, i64) {
+    let tz = daily.tz_offset_secs.map(i64::from).unwrap_or(8 * 3600);
+    let (today_y, today_m, today_d) = unix_to_local_ymd(now_unix_secs, tz);
+    let has_selected = daily.selected_year > 0
+        && (1..=12).contains(&daily.selected_month)
+        && (1..=31).contains(&daily.selected_day);
+
+    if has_selected
+        && (daily.selected_year, daily.selected_month, daily.selected_day)
+            != (today_y, today_m, today_d)
+    {
+        let day_start_local =
+            days_from_civil(daily.selected_year, daily.selected_month, daily.selected_day) * 86_400;
+        let start_utc = day_start_local + 9 * 3600 - tz;
+        return (start_utc, start_utc + 3600);
+    }
+
+    let now_local = now_unix_secs + tz;
+    let day_start_local = now_local.div_euclid(86_400) * 86_400;
+    let day_end_local = day_start_local + 86_400;
+    let next_hour_local = (now_local.div_euclid(3600) + 1) * 3600;
+    if next_hour_local >= day_end_local {
+        let start_utc = day_end_local - 3600 - tz;
+        let end_utc = day_end_local - 60 - tz;
+        (start_utc, end_utc)
+    } else {
+        let start_utc = next_hour_local - tz;
+        let end_utc = (next_hour_local + 3600).min(day_end_local - 60) - tz;
+        (start_utc, end_utc.max(start_utc + 60))
+    }
 }
 
 pub(crate) fn submit_calendar_draft() -> TxHandler {
     TxHandler::from_erased(|mut sa, tx: &mut Tx| {
-        let (start_unix_secs, end_unix_secs) = next_hour_unix_range();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1_766_383_200, |d| d.as_secs() as i64);
         if with_island_mut(sa.reborrow(), |state| {
             let title = state.calendar_draft.text.trim().to_owned();
             if !title.is_empty() {
-                state.calendar_draft = TextEdit::default();
+                let (start_unix_secs, end_unix_secs) =
+                    calendar_quick_add_unix_range(&state.hub.daily, now);
+                clear_draft_preserving_focus(&mut state.calendar_draft);
                 state.dispatch_hub_action(IslandAction::Daily(DailyAction::AddLocalEvent {
                     title,
                     start_unix_secs,
@@ -375,7 +484,9 @@ pub(crate) fn submit_calendar_draft() -> TxHandler {
         if let Some(det) = sa.cast::<DetachedIslandState>() {
             let title = det.calendar_draft.text.trim().to_owned();
             if !title.is_empty() {
-                det.calendar_draft = TextEdit::default();
+                let (start_unix_secs, end_unix_secs) =
+                    calendar_quick_add_unix_range(&det.hub.daily, now);
+                clear_draft_preserving_focus(&mut det.calendar_draft);
                 det.dispatch_hub_action(IslandAction::Daily(DailyAction::AddLocalEvent {
                     title,
                     start_unix_secs,

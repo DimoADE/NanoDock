@@ -22,8 +22,8 @@ use nano_i18n::island::loc4;
 use crate::ui::state::NanoIslandState;
 
 use super::{
-    edit_calendar_draft, press_hub_action, render_quick_config_cta, submit_calendar_draft,
-    wheel_scroll_list,
+    edit_calendar_draft, focus_calendar_draft, press_hub_action, render_quick_config_cta,
+    submit_calendar_draft, wheel_scroll_list,
 };
 use crate::ui::model::ISLAND_PAGE_CALENDAR;
 
@@ -694,6 +694,7 @@ fn render_quick_add_bar(s: &NanoIslandState, palette: &IslandPalette) -> El {
         "New event title…",
     );
     let add_lbl = loc4(s.locale, "新建日程", "新增行程", "新增日程", "Add Event");
+    let focused = s.calendar_draft.focused;
     row()
         .key("island-cal-quick-add")
         .w_full()
@@ -702,7 +703,17 @@ fn render_quick_add_bar(s: &NanoIslandState, palette: &IslandPalette) -> El {
         .gap(5.0)
         .radius(7.5)
         .fill(palette.card_subtle_bg)
+        .border(
+            1.0,
+            if focused {
+                palette.accent_daily.alpha(0.75)
+            } else {
+                Color::TRANSPARENT
+            },
+        )
         .center_y()
+        .hit()
+        .on_press(focus_calendar_draft())
         .child(
             text_input(&s.calendar_draft, TextStyle::new(11.0, 480.0))
                 .key("island-cal-draft-input")

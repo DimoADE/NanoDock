@@ -275,6 +275,7 @@ mod handoff_tests {
             animating_bounds: false,
             can_shrink_compact: true,
             compact_size_dip: (260.0, 44.0),
+            text_input_focused: false,
         };
         ctrl.sync_frame_backdrop(&snap, &host);
 

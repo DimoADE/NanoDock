@@ -92,6 +92,7 @@ pub(crate) struct PendingDetachedBackdrop {
     pub(crate) reduce_transparency: bool,
     pub(crate) blur_percent: u32,
     pub(crate) hidden: bool,
+    pub(crate) keyboard_focusable: bool,
 }
 
 #[inline]
@@ -121,6 +122,7 @@ pub(super) trait DetachedSurfaceOps {
         style: BackdropStyle,
         enable: bool,
     );
+    fn set_keyboard_focusable_surface(&mut self, focusable: bool);
 }
 
 impl DetachedSurfaceOps for IslandSurfaceController {
@@ -141,6 +143,9 @@ impl DetachedSurfaceOps for IslandSurfaceController {
     ) {
         let _ = self.sync_backdrop_regions(regions, style, enable);
     }
+    fn set_keyboard_focusable_surface(&mut self, focusable: bool) {
+        let _ = self.set_keyboard_focusable(focusable);
+    }
 }
 
 #[inline]
@@ -148,6 +153,7 @@ pub(super) fn sync_detached_backdrop<S: DetachedSurfaceOps>(
     surf: &mut S,
     bd: PendingDetachedBackdrop,
 ) {
+    surf.set_keyboard_focusable_surface(bd.keyboard_focusable);
     let style = island_backdrop_style(bd.blur_percent, bd.style_mode);
     if !bd.hidden && should_enable_island_backdrop(bd.style_mode, bd.reduce_transparency) {
         let reg = BackdropRegion::new(
@@ -200,6 +206,7 @@ fn sync_detached_capture_state(
     shared: &DetachedSharedState,
     style_mode: IslandStyleMode,
     reduce_transparency: bool,
+    blur_percent: u32,
     hidden: bool,
 ) {
     let Ok(mut g) = shared.capture.try_lock() else {
@@ -212,6 +219,7 @@ fn sync_detached_capture_state(
     let want = !hidden
         && !shared.suppressed.load(Ordering::Acquire)
         && hwnd != 0
+        && blur_percent > 0
         && should_use_island_optical_lens(style_mode, reduce_transparency);
     if want
         && let Ok(win) = shared.last_win_rect_px.lock()
@@ -260,6 +268,7 @@ pub(super) fn handle_detached_window_attached(
                         reduce_transparency: appearance.reduce_transparency,
                         blur_percent: appearance.blur_percent,
                         hidden: true,
+                        keyboard_focusable: false,
                     },
                 );
             }
@@ -286,24 +295,29 @@ pub(super) fn handle_detached_frame_drawn(
         shared,
         st.style_mode,
         st.reduce_transparency,
+        st.blur_percent,
         st.hidden_for_bridge,
     );
-    let hide_for_lens = should_hide_island_host_backdrop_for_optical_lens(
-        st.style_mode,
-        st.reduce_transparency,
-        shared.optical_probe.has_live_lens_frame(),
-    );
+    let hide_for_lens = st.blur_percent > 0
+        && should_hide_island_host_backdrop_for_optical_lens(
+            st.style_mode,
+            st.reduce_transparency,
+            shared.optical_probe.has_live_lens_frame(),
+        );
     let mut bd = PendingDetachedBackdrop {
         card_dip: st.size_dip(),
         style_mode: st.style_mode,
         reduce_transparency: st.reduce_transparency,
         blur_percent: st.blur_percent,
         hidden: st.hidden_for_bridge || hide_for_lens,
+        keyboard_focusable: st.has_focused_text_input() && !st.hidden_for_bridge,
     };
     if let Ok(mut g) = shared.surface.try_lock() {
         clear_pending_backdrop(&shared.pending_backdrop);
         if let Some(surf) = g.as_mut() {
-            bd.hidden |= shared.suppressed.load(Ordering::Acquire);
+            let suppressed = shared.suppressed.load(Ordering::Acquire);
+            bd.hidden |= suppressed;
+            bd.keyboard_focusable &= !suppressed;
             sync_detached_backdrop(surf, bd);
         }
     } else if queue_pending_backdrop(&shared.pending_backdrop, bd) {
@@ -317,7 +331,9 @@ pub(super) fn handle_detached_frame_drawn(
                 && let Ok(mut g) = s_flush.surface.lock()
                 && let Some(surf) = g.as_mut()
             {
-                latest.hidden |= s_flush.suppressed.load(Ordering::Acquire);
+                let suppressed = s_flush.suppressed.load(Ordering::Acquire);
+                latest.hidden |= suppressed;
+                latest.keyboard_focusable &= !suppressed;
                 sync_detached_backdrop(surf, latest);
             }
         }));
@@ -379,6 +395,7 @@ mod tests {
         hit_regions: Vec<Vec<RectPx>>,
         bounds_calls: Vec<(RectPx, bool)>,
         backdrop_calls: Vec<(Vec<BackdropRegion>, BackdropStyle, bool)>,
+        keyboard_focusable_calls: Vec<bool>,
     }
 
     struct RecordingDetachedSurface(Mutex<RecordedSurfaceCalls>);
@@ -405,6 +422,13 @@ mod tests {
                 .backdrop_calls
                 .push((regions.to_vec(), style, enable));
         }
+        fn set_keyboard_focusable_surface(&mut self, focusable: bool) {
+            self.0
+                .lock()
+                .unwrap()
+                .keyboard_focusable_calls
+                .push(focusable);
+        }
     }
 
     #[test]
@@ -417,6 +441,7 @@ mod tests {
             reduce_transparency: false,
             blur_percent: 60,
             hidden: false,
+            keyboard_focusable: false,
         };
         let mut surf = RecordingDetachedSurface(Mutex::new(RecordedSurfaceCalls::default()));
 
@@ -464,6 +489,7 @@ mod tests {
                     reduce_transparency: rt,
                     blur_percent: 80,
                     hidden: false,
+                    keyboard_focusable: false,
                 },
                 false,
             );
@@ -485,6 +511,7 @@ mod tests {
             reduce_transparency: false,
             blur_percent: 40,
             hidden: false,
+            keyboard_focusable: false,
         };
         let second = PendingDetachedBackdrop {
             card_dip: (460.0, 268.0),
@@ -492,6 +519,7 @@ mod tests {
             reduce_transparency: true,
             blur_percent: 90,
             hidden: true,
+            keyboard_focusable: true,
         };
         assert!(queue_pending_backdrop(&slot, first));
         assert!(!queue_pending_backdrop(&slot, second));
@@ -499,5 +527,24 @@ mod tests {
         clear_pending_backdrop(&slot);
         assert!(slot.lock().unwrap().is_none());
         assert!(queue_pending_backdrop(&slot, first));
+    }
+
+    #[test]
+    fn sync_detached_backdrop_preserves_keyboard_focusable_when_optical_lens_hides_host_backdrop() {
+        let mut surf = RecordingDetachedSurface(Mutex::new(RecordedSurfaceCalls::default()));
+        sync_detached_backdrop(
+            &mut surf,
+            PendingDetachedBackdrop {
+                card_dip: (460.0, 268.0),
+                style_mode: IslandStyleMode::LiquidGlass,
+                reduce_transparency: false,
+                blur_percent: 60,
+                hidden: true,
+                keyboard_focusable: true,
+            },
+        );
+        let rec = surf.0.lock().unwrap();
+        assert_eq!(rec.keyboard_focusable_calls, vec![true]);
+        assert!(rec.backdrop_calls[0].0.is_empty() && !rec.backdrop_calls[0].2);
     }
 }

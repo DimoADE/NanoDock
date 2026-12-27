@@ -167,6 +167,41 @@ pub fn self_heal_cloaked_window_before_remove(
     table.clean_orig_ex_styles.remove(&raw_hwnd);
 }
 
+/// Pure policy deciding whether restoring a minimized window should explicitly invoke
+/// `ShowWindowAsync(SW_SHOWMAXIMIZED)` before falling back to `restore_minimized_window_atomic`.
+///
+/// Non-elevated maximized windows (`was_maximized || restore_to_max_armed`) restore deterministically
+/// via `SW_SHOWMAXIMIZED` without risking `SC_RESTORE`/`SW_RESTORE` unmaximizing custom-chrome apps.
+#[inline]
+pub const fn should_restore_via_show_maximized(
+    is_elevated_uipi: bool,
+    was_maximized: bool,
+    restore_to_max_armed: bool,
+) -> bool {
+    !is_elevated_uipi && (was_maximized || restore_to_max_armed)
+}
+
+fn restore_minimized_respecting_maximized(raw: isize, hwnd: HWND, was_maximized: bool) {
+    let _min_sup = MinAnimateSuppressor::acquire_with_delay(MIN_ANIMATE_ASYNC_OP_DELAY);
+    let mut wp = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    let restore_to_max_armed = unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok()
+        && (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0;
+    if should_restore_via_show_maximized(
+        is_window_uipi_elevated(raw),
+        was_maximized,
+        restore_to_max_armed,
+    ) {
+        allow_set_foreground_window_any();
+        if unsafe { ShowWindowAsync(hwnd, SW_SHOWMAXIMIZED).as_bool() } {
+            return;
+        }
+    }
+    let _ = restore_minimized_window_atomic(raw);
+}
+
 fn restore_cloaked_or_iconic_states(live: &[isize], table: &WindowCloakTable) -> Vec<isize> {
     let mut async_restored = Vec::new();
     for &raw in live {
@@ -185,29 +220,13 @@ fn restore_cloaked_or_iconic_states(live: &[isize], table: &WindowCloakTable) ->
             }
             Some(CloakMethod::MinimizedFallback { was_maximized, .. }) => {
                 if unsafe { IsIconic(hwnd).as_bool() } {
-                    let _min_sup =
-                        MinAnimateSuppressor::acquire_with_delay(MIN_ANIMATE_ASYNC_OP_DELAY);
-                    let mut wp = WINDOWPLACEMENT {
-                        length: size_of::<WINDOWPLACEMENT>() as u32,
-                        ..Default::default()
-                    };
-                    let restore_to_max_armed =
-                        unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok()
-                            && (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0;
-                    if !is_window_uipi_elevated(raw) && was_maximized && !restore_to_max_armed {
-                        allow_set_foreground_window_any();
-                        let _ = unsafe { ShowWindowAsync(hwnd, SW_SHOWMAXIMIZED) };
-                    } else {
-                        let _ = restore_minimized_window_atomic(raw);
-                    }
+                    restore_minimized_respecting_maximized(raw, hwnd, was_maximized);
                     async_restored.push(raw);
                 }
             }
             Some(CloakMethod::LayeredAlpha { .. }) | None => {
                 if unsafe { IsIconic(hwnd).as_bool() } {
-                    let _min_sup =
-                        MinAnimateSuppressor::acquire_with_delay(MIN_ANIMATE_ASYNC_OP_DELAY);
-                    let _ = restore_minimized_window_atomic(raw);
+                    restore_minimized_respecting_maximized(raw, hwnd, false);
                     async_restored.push(raw);
                 }
             }

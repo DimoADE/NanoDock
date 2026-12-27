@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, FindWindowW, GW_HWNDNEXT, GWL_EXSTYLE, GetClassNameW,
+    EnumChildWindows, FindWindowW, GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GetClassNameW,
     GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, LWA_ALPHA, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
@@ -395,6 +395,58 @@ fn find_progman_hwnd() -> Option<isize> {
     (!hwnd.0.is_null()).then_some(hwnd.0 as isize)
 }
 
+/// Returns `true` when any visible, non-transient external application window sits **above**
+/// `target_hwnd` in Win32 Z-order (`GW_HWNDPREV`) and overlaps `lens`. Used by `wallpaper_only`
+/// surfaces (Desktop Widgets) so live-wallpaper `Source::Monitor` capture activates ONLY when the
+/// live wallpaper is unobstructed behind the cards and yields immediately when an app covers them.
+fn has_overlying_window_for_lens(target_hwnd: isize, lens: [i32; 4], self_pid: u32) -> bool {
+    if target_hwnd == 0 {
+        return true;
+    }
+    let mut hwnd = HWND(target_hwnd as *mut c_void);
+    for _ in 0..MAX_ZORDER_WALK_STEPS {
+        let Ok(prev) = (unsafe { GetWindow(hwnd, GW_HWNDPREV) }) else {
+            break;
+        };
+        hwnd = prev;
+        if hwnd.0.is_null() {
+            break;
+        }
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+            continue;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == 0
+            || (pid == self_pid && !shell_win32::is_own_app_window(hwnd.0 as isize))
+        {
+            continue;
+        }
+        if is_dwm_cloaked(hwnd) || is_non_occluding_layered(hwnd) {
+            continue;
+        }
+        let class_name = read_class_name(hwnd);
+        if is_non_occluding_transient_class(&class_name)
+            || is_desktop_wallpaper_class(&class_name)
+        {
+            continue;
+        }
+        if is_nanodock_shell_overlay_title(&read_window_title(hwnd)) {
+            continue;
+        }
+        let Some((_, visible)) = query_window_raw_and_extended_rects(hwnd) else {
+            continue;
+        };
+        if visible.right <= visible.left || visible.bottom <= visible.top {
+            continue;
+        }
+        if rect_intersects_lens(visible, lens) {
+            return true;
+        }
+    }
+    false
+}
+
 impl Source {
     /// Monitor capture needs display exclusion. With screenshots allowed, walk the Z-order
     /// immediately behind the Dock and build the true visual background covering the glass pill
@@ -403,14 +455,20 @@ impl Source {
     pub(super) fn resolve(target: Target) -> Option<Self> {
         if target.wallpaper_only {
             // Desktop-layer surfaces (e.g. Desktop Widgets) sit strictly below all normal and
-            // fullscreen app windows. They must NEVER use `Source::Monitor` (which captures
-            // foreground/fullscreen app frames and leaves stale app ghosts on close) and never
-            // composite overlying application windows — only the desktop wallpaper (or yielding
-            // to DWM HostBackdrop when a live wallpaper engine owns the desktop).
+            // fullscreen app windows. For static wallpapers they render straight from
+            // `IDesktopWallpaper` without ever capturing overlying app windows. When a third-party
+            // live wallpaper engine (Wallpaper Engine / Lively / Sucrose) owns the desktop, allow
+            // `Source::Monitor` ONLY while `!allow_screenshots` and ZERO external app windows
+            // overlap `lens`, yielding cleanly to DWM `HostBackdrop` the moment any app overlaps.
             let lens = effective_lens(target);
             let progman = find_progman_hwnd();
             let self_pid = std::process::id();
             if detect_live_wallpaper_for_lens(progman, progman, lens, self_pid) {
+                if !target.allow_screenshots
+                    && !has_overlying_window_for_lens(target.hwnd, lens, self_pid)
+                {
+                    return Some(Self::Monitor);
+                }
                 return None;
             }
             return Some(Self::Composite {

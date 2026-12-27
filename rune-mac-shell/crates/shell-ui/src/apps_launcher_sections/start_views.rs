@@ -220,10 +220,11 @@ pub(super) fn build_grouped_category_view(s: &AppsLauncherState, ctx: &LauncherT
     }
 
     let folder_active = s.presented_category_group().is_some();
-    let mut scroll = el()
+    let mut scroll = col()
         .key(START_GROUPED_SCROLL_KEY)
         .w_full()
         .h_full()
+        .min_h(0.0)
         .origin(0.5, 0.5)
         .live_opacity(&s.group_grid_live_opacity)
         .live_scale(&s.group_grid_live_scale)
@@ -415,7 +416,8 @@ pub(super) fn build_grouped_folder_overlay(
     )
     .child(row().w_full().h(28.0).center().child(title_input))
     .child(
-        el().key("start-group-folder-scroll")
+        col()
+            .key("start-group-folder-scroll")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
@@ -647,12 +649,18 @@ pub(super) fn build_list_view(s: &AppsLauncherState, ctx: &LauncherThemeCtx) -> 
         .min_h(0.0)
         .gap(4.0)
         .child(
-            el().key(START_LIST_SCROLL_KEY)
+            col()
+                .key(START_LIST_SCROLL_KEY)
                 .grow(1.0)
                 .min_w(0.0)
                 .h_full()
+                .min_h(0.0)
                 .scroll(ScrollSpec::default())
                 .scroll_fade(ScrollFade::feather(14.0))
+                .on_wheel(|_state: &mut AppsLauncherState, _ev, tx: &mut Tx| {
+                    tx.wake_after(Duration::ZERO);
+                    false
+                })
                 .child(list_col),
         )
         .child(jump_bar)

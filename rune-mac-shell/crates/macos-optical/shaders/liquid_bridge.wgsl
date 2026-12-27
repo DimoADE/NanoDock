@@ -88,6 +88,114 @@ fn blend_over_srgba(base: vec4<f32>, cs: vec3<f32>, a_s_in: f32) -> vec4<f32> {
     return vec4<f32>(clamp(pm / a_o, vec3<f32>(0.0), vec3<f32>(1.0)), a_o);
 }
 
+fn lum_w3c(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.30, 0.59, 0.11));
+}
+
+fn clip_color(c_in: vec3<f32>) -> vec3<f32> {
+    var c = c_in;
+    let l = lum_w3c(c);
+    let n = min(c.r, min(c.g, c.b));
+    let x = max(c.r, max(c.g, c.b));
+    if (n < 0.0) {
+        c = vec3<f32>(l) + (c - vec3<f32>(l)) * (l / max(l - n, 1e-6));
+    }
+    if (x > 1.0) {
+        c = vec3<f32>(l) + (c - vec3<f32>(l)) * ((1.0 - l) / max(x - l, 1e-6));
+    }
+    return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn set_lum(c: vec3<f32>, l: f32) -> vec3<f32> {
+    let d = l - lum_w3c(c);
+    return clip_color(c + vec3<f32>(d));
+}
+
+fn apply_luminosity_srgba(base: vec4<f32>, cs: vec3<f32>, a_s_in: f32) -> vec4<f32> {
+    let a_s = clamp(a_s_in, 0.0, 1.0);
+    if (a_s <= 0.0) { return base; }
+    let a_b = clamp(base.a, 0.0, 1.0);
+    let a_o = a_s + a_b * (1.0 - a_s);
+    if (a_o <= 1e-5) { return vec4<f32>(0.0); }
+    let blended = set_lum(base.rgb, lum_w3c(cs));
+    let pm = a_s * (1.0 - a_b) * cs
+        + a_s * a_b * blended
+        + (1.0 - a_s) * a_b * base.rgb;
+    return vec4<f32>(clamp(pm / a_o, vec3<f32>(0.0), vec3<f32>(1.0)), a_o);
+}
+
+fn phys_smootherstep_deriv(u_in: f32) -> vec2<f32> {
+    let t = clamp(u_in, 0.0, 1.0);
+    let omt = 1.0 - t;
+    let s = t * t * t * (10.0 - 15.0 * t + 6.0 * t * t);
+    let ds = 30.0 * t * t * omt * omt;
+    return vec2<f32>(s, ds);
+}
+
+fn phys_eval_convex_squircle(u_in: f32) -> vec2<f32> {
+    let t = clamp(u_in, 0.0, 1.0);
+    let w = 1.0 - t;
+    let w2 = w * w;
+    let m = max(1.0 - w2 * w2, 1e-4);
+    let z = pow(m, 0.25);
+    let dz = select((w2 * w) / pow(m, 0.75), 0.0, t >= 1.0);
+    return vec2<f32>(z, dz);
+}
+
+fn phys_eval_lip_profile(u_in: f32) -> vec2<f32> {
+    let t = clamp(u_in, 0.0, 1.0);
+    let sq = phys_eval_convex_squircle(t);
+    let sd = phys_smootherstep_deriv(t);
+    let g = 1.0 - 0.12 * sd.x;
+    let dg = -0.12 * sd.y;
+    let dz_lip = max(sq.y * g + sq.x * dg, -0.04);
+    return vec2<f32>(sq.x * g, dz_lip);
+}
+
+fn phys_eval_snell_shift(n_out: vec2<f32>, z: f32, dz_du: f32, bezel_px: f32, thick_px: f32, ch_ior: f32) -> vec2<f32> {
+    let slope = (thick_px / max(bezel_px, 1.0)) * dz_du;
+    let n_3d = normalize(vec3<f32>(n_out * slope, 1.0));
+    let i_vec = vec3<f32>(0.0, 0.0, -1.0);
+    let eta = 1.0 / max(ch_ior, 1.0);
+    let r_vec = refract(i_vec, n_3d, eta);
+    let z_h = thick_px * (0.78 + 0.36 * z);
+    return (r_vec.xy / max(-r_vec.z, 1e-4)) * z_h;
+}
+
+fn desktop_frost_dock(p: vec2<f32>) -> vec4<f32> {
+    let uv = (p - u.pyramid_place.xy) / max(u.pyramid_place.zw, vec2<f32>(1.0));
+    let sample = textureSampleLevel(blurred, smp, uv, 0.0);
+    var rgb = sample.rgb;
+    let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    rgb = clamp(mix(vec3<f32>(luma), rgb, 1.18), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(rgb, sample.a * 0.88);
+}
+
+fn stabilize_tinted_desktop_base(sample: vec4<f32>, safe_rgb: vec3<f32>) -> vec4<f32> {
+    let valid = smoothstep(0.02, 0.25, sample.a);
+    return vec4<f32>(mix(safe_rgb, sample.rgb, valid), valid);
+}
+
+fn filtered_lip_dock(p: vec2<f32>, scale: f32) -> vec3<f32> {
+    let vp = max(u.viewport_flags.xy, vec2<f32>(1.0));
+    let uv = p / vp;
+    let step = scale / vp;
+    let a = vec2<f32>(0.35, 1.05) * step;
+    let b = vec2<f32>(1.05, -0.35) * step;
+    let c = vec2<f32>(1.80, 0.65) * step;
+    let e = vec2<f32>(0.65, -1.80) * step;
+    return 0.125 * (
+        textureSampleLevel(backdrop, smp, uv + a, 0.0).rgb +
+        textureSampleLevel(backdrop, smp, uv - a, 0.0).rgb +
+        textureSampleLevel(backdrop, smp, uv + b, 0.0).rgb +
+        textureSampleLevel(backdrop, smp, uv - b, 0.0).rgb +
+        textureSampleLevel(backdrop, smp, uv + c, 0.0).rgb +
+        textureSampleLevel(backdrop, smp, uv - c, 0.0).rgb +
+        textureSampleLevel(backdrop, smp, uv + e, 0.0).rgb +
+        textureSampleLevel(backdrop, smp, uv - e, 0.0).rgb
+    );
+}
+
 // Fast Abramowitz-Stegun erf (max error < 1.5e-7) for Gaussian drop shadow.
 fn erf_fast(x: f32) -> f32 {
     let sgn = select(-1.0, 1.0, x >= 0.0);
@@ -259,6 +367,8 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let has_blur = (flags & 8u) != 0u;
     let desktop_lens = (flags & 16u) != 0u;
     let notch_edge = (flags >> 5u) & 7u;
+    let dock_optics = (flags & 256u) != 0u;
+    let dock_tinted = (flags & 512u) != 0u;
     let low_cost_igpu = (flags & 16384u) != 0u;
     let has_notch = notch_edge >= 1u && notch_edge <= 4u;
     let pres = clamp(u.optics.w, 0.0, 1.0);
@@ -333,6 +443,136 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         let out_rgb = select(to_lin3(col.rgb), col.rgb, u.viewport_flags.z > 0.5);
         let a = col.a * cov;
         return vec4<f32>(out_rgb * a * clip_a, (a + shadow_a) * clip_a);
+    }
+
+    // Path 2.5: Dock-Unified Physical Liquid Glass (`dock_optics == true`, bit-exact with
+    // `liquid_glass.wgsl` `SurfaceMaterial::dock`: 3D Lip Snell-Descartes refraction, W3C
+    // Luminosity Tinted / Clear body stack, 8-tap `filtered_lip`, and ambient-saturated
+    // directional clear-coat specular rim).
+    if (dock_optics) {
+        let min_a_d = select(1e6, min(u.rect_a_px.z, u.rect_a_px.w) * 0.5, u.rect_a_px.z > 0.0 && u.rect_a_px.w > 0.0);
+        let min_b_d = select(1e6, min(u.rect_b_px.z, u.rect_b_px.w) * 0.5, u.rect_b_px.z > 0.0 && u.rect_b_px.w > 0.0);
+        let half_min_d = max(min(min_a_d, min_b_d), 4.0 * s);
+        let raw_bezel_d = max(11.2 * s, 2.0);
+        let eff_bezel_d = min(raw_bezel_d, max(half_min_d * 0.92, 2.0));
+        let geom_ratio_d = eff_bezel_d / raw_bezel_d;
+        let eff_thick_d = max(14.9333 * s * geom_ratio_d, 0.0);
+        let u_bevel_d = clamp(h_in / eff_bezel_d, 0.0, 1.0);
+        let desktop_d = desktop_lens && has_blur && u.optics.y > 0.001;
+        let tint_col_d = select(vec3<f32>(1.0), vec3<f32>(0.0), dark_mode);
+        let fill0_rgb_d = select(
+            vec3<f32>(172.5 / 255.0),
+            vec3<f32>(30.0 / 255.0, 30.0 / 255.0, 34.0 / 255.0),
+            dark_mode,
+        );
+        let fill0_a_d = select(4.0 / 11.0, 0.42, dark_mode);
+        let safe_tinted_rgb_d = mix(tint_col_d, fill0_rgb_d, fill0_a_d);
+        let clear_tint_a_d = select(0.065, 0.10, dark_mode);
+
+        if (desktop_d && u_bevel_d >= 1.0) {
+            var body = desktop_frost_dock(p);
+            if (dock_tinted) {
+                body = stabilize_tinted_desktop_base(body, safe_tinted_rgb_d);
+                body = apply_luminosity_srgba(body, fill0_rgb_d, fill0_a_d * pres);
+                if (dark_mode) {
+                    body = blend_over_srgba(body, vec3<f32>(20.0 / 255.0, 20.0 / 255.0, 24.0 / 255.0), 0.14 * pres);
+                }
+            } else {
+                body = blend_over_srgba(body, tint_col_d, clear_tint_a_d * pres);
+            }
+            let out_rgb_b = select(to_lin3(body.rgb), body.rgb, u.viewport_flags.z > 0.5);
+            let a_b = body.a * cov;
+            return vec4<f32>(out_rgb_b * a_b * clip_a, (a_b + shadow_a) * clip_a);
+        }
+
+        let prof_d = phys_eval_lip_profile(u_bevel_d);
+        let ior_g_d = 1.50;
+        let ior_r_d = 1.45;
+        let ior_b_d = 1.55;
+        let shift_r_d = phys_eval_snell_shift(n_out, prof_d.x, prof_d.y, eff_bezel_d, eff_thick_d, ior_r_d) * pres;
+        let shift_g_d = phys_eval_snell_shift(n_out, prof_d.x, prof_d.y, eff_bezel_d, eff_thick_d, ior_g_d) * pres;
+        let shift_b_d = phys_eval_snell_shift(n_out, prof_d.x, prof_d.y, eff_bezel_d, eff_thick_d, ior_b_d) * pres;
+
+        var glass_d: vec4<f32>;
+        if (desktop_d) {
+            let wall_d = 1.0 - smoothstep(0.0, 0.78, u_bevel_d);
+            let ray_d = p + shift_g_d - n_out * (eff_thick_d * wall_d * pres);
+            glass_d = desktop_frost_dock(ray_d);
+            if (wall_d > 0.0) {
+                var detail_d: vec3<f32>;
+                if (low_cost_igpu) {
+                    let vp_d = max(u.viewport_flags.xy, vec2<f32>(1.0));
+                    let uv_d = clamp(ray_d / vp_d, vec2<f32>(0.0), vec2<f32>(1.0));
+                    detail_d = textureSampleLevel(backdrop, smp, uv_d, 0.0).rgb;
+                } else {
+                    detail_d = filtered_lip_dock(ray_d, s);
+                }
+                glass_d = vec4<f32>(mix(glass_d.rgb, detail_d, 0.22 * wall_d), glass_d.a);
+            }
+            if (dock_tinted) {
+                glass_d = stabilize_tinted_desktop_base(glass_d, safe_tinted_rgb_d);
+            }
+        } else if (low_cost_igpu) {
+            glass_d = sample_backdrop_srgba(p + shift_g_d, false, false);
+        } else {
+            let sr_d = sample_backdrop_srgba(p + shift_r_d, false, false);
+            let sg_d = sample_backdrop_srgba(p + shift_g_d, false, false);
+            let sb_d = sample_backdrop_srgba(p + shift_b_d, false, false);
+            glass_d = vec4<f32>(sr_d.r, sg_d.g, sb_d.b, sg_d.a);
+        }
+
+        let refracted_rgb_d = glass_d.rgb;
+        if (dock_tinted) {
+            glass_d = apply_luminosity_srgba(glass_d, fill0_rgb_d, fill0_a_d * pres);
+            if (dark_mode) {
+                glass_d = blend_over_srgba(glass_d, vec3<f32>(20.0 / 255.0, 20.0 / 255.0, 24.0 / 255.0), 0.14 * pres);
+            }
+        } else {
+            glass_d = blend_over_srgba(glass_d, tint_col_d, clear_tint_a_d * pres);
+        }
+
+        // Exact Dock ambient-saturated directional clear-coat specular + opposite rim + 0.5pt contour.
+        let spec_op_d = 0.30 * pres;
+        if (spec_op_d > 1e-4) {
+            let luma_d = dot(refracted_rgb_d, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let sat_rgb_d = max(
+                vec3<f32>(luma_d) + (refracted_rgb_d - vec3<f32>(luma_d)) * 1.45,
+                vec3<f32>(0.0),
+            );
+            let spec_col_d = mix(vec3<f32>(1.0), clamp(sat_rgb_d, vec3<f32>(0.0), vec3<f32>(1.0)), 0.42);
+            let l_dir_d = vec2<f32>(0.70710678, -0.70710678);
+            let facing_d = dot(n_out, l_dir_d);
+            let primary_d = pow(max(facing_d, 0.0), 5.0);
+            let opposite_d = 0.24 * pow(max(dot(n_out, -l_dir_d), 0.0), 6.0);
+            let rim_band_d = exp(-pow(u_bevel_d * eff_bezel_d / (1.25 * s), 2.0));
+            var spec_w_d = (primary_d + opposite_d) * rim_band_d * spec_op_d;
+            if (!dock_tinted) {
+                let shoulder_dist_d = (u_bevel_d - 0.18) / 0.13;
+                let shoulder_d = exp(-shoulder_dist_d * shoulder_dist_d);
+                let shade_d = shoulder_d * (0.18 - 0.12 * facing_d) * spec_op_d * rim_edge_mask;
+                glass_d = blend_over_srgba(glass_d, vec3<f32>(0.0), shade_d);
+            }
+            let rim_gain_d = select(0.24 + 0.68 * facing_d * facing_d, 0.16 + 0.44 * facing_d * facing_d, dock_tinted);
+            spec_w_d += rim_band_d * rim_gain_d * spec_op_d;
+
+            let stroke_w_d = 0.5 * s;
+            let inner_rim_d = smooth_inner_ring(d, stroke_w_d)
+                * (0.14 + 0.48 * (primary_d + opposite_d))
+                * spec_op_d;
+            let spec_m_d = clamp(spec_w_d + inner_rim_d, 0.0, 1.0) * rim_edge_mask;
+            glass_d = blend_over_srgba(glass_d, spec_col_d, spec_m_d);
+
+            if (!dark_mode && !dock_tinted) {
+                let dark_edge_d = smooth_inner_ring(d, stroke_w_d) * 0.11 * spec_op_d * rim_edge_mask;
+                if (dark_edge_d > 1e-4) {
+                    glass_d = vec4<f32>(max(glass_d.rgb - vec3<f32>(dark_edge_d), vec3<f32>(0.0)), glass_d.a);
+                }
+            }
+        }
+
+        let out_rgb_d = select(to_lin3(glass_d.rgb), glass_d.rgb, u.viewport_flags.z > 0.5);
+        let glass_a_d = glass_d.a * cov;
+        return vec4<f32>(out_rgb_d * glass_a_d * clip_a, (glass_a_d + shadow_a) * clip_a);
     }
 
     // Path 3: Liquid Glass — Snell bevel refraction + Kawase blur + directional specular rim.

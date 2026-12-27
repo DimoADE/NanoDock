@@ -198,6 +198,12 @@ fn preview_slider(rt: &ShellRuntime, label: Label, value: Option<u32>) {
             let next_style = host.lock().surface_style().with_blur_percent(next);
             host.set_surface_style(next_style);
         }
+        #[cfg(feature = "feat-island")]
+        if let Some(island) = crate::features::island_bridge::active_island_handle() {
+            island.app_handle().update(move |st, _| {
+                st.blur_percent = next;
+            });
+        }
     }
     if let Some(blur) = popover_blur {
         let visible = rt.is_popover_open();

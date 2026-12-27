@@ -28,8 +28,11 @@ pub struct LiquidBridgeSpec {
     pub reduce_transparency: bool,
     /// Snell bevel refraction strength (`1.0` default).
     pub refract_strength: f32,
-    /// Kawase blurred backdrop blend factor (`0.85` default).
+    /// Kawase blurred backdrop blend factor (`0.85` default; `1.0` for pure Dock-matched frost).
     pub blur_mix: f32,
+    /// Optional explicit Kawase frost blur radius in logical points (`<= 0.0` uses the built-in
+    /// default: `24.0` for Frosted, `12.0` for Liquid Glass).
+    pub frost_radius_override_pt: f32,
     /// Specular rim highlight intensity multiplier (`1.0` default).
     pub rim_intensity: f32,
     /// Pre-tuned straight sRGB tint / matte / obsidian ink fill `[r, g, b, a]`.
@@ -39,6 +42,13 @@ pub struct LiquidBridgeSpec {
     /// Edge Notch silhouette mode (`0` = rounded capsule, `1` = Top, `2` = Bottom, `3` = Left,
     /// `4` = Right).
     pub notch_edge: u8,
+    /// When `true`, renders using the exact Dock `SurfaceMaterial::dock` 3D Lip Snell-Descartes
+    /// optics, W3C Luminosity Tinted / Clear body stack, 8-tap `filtered_lip`, and ambient-
+    /// saturated directional clear-coat specular rim (`flags & 256u`).
+    pub dock_optics: bool,
+    /// Selects Tinted (`true`) vs Clear (`false`) body coating when `dock_optics == true`
+    /// (`flags & 512u`).
+    pub dock_tinted: bool,
 }
 
 impl Default for LiquidBridgeSpec {
@@ -59,10 +69,13 @@ impl PartialEq for LiquidBridgeSpec {
             && self.reduce_transparency == other.reduce_transparency
             && f32_eq(self.refract_strength, other.refract_strength)
             && f32_eq(self.blur_mix, other.blur_mix)
+            && f32_eq(self.frost_radius_override_pt, other.frost_radius_override_pt)
             && f32_eq(self.rim_intensity, other.rim_intensity)
             && arr_eq(&self.fill_rgba, &other.fill_rgba)
             && arr_eq(&self.rim_rgba, &other.rim_rgba)
             && self.notch_edge == other.notch_edge
+            && self.dock_optics == other.dock_optics
+            && self.dock_tinted == other.dock_tinted
     }
 }
 
@@ -80,10 +93,13 @@ impl Hash for LiquidBridgeSpec {
         self.reduce_transparency.hash(state);
         hash_f32(self.refract_strength, state);
         hash_f32(self.blur_mix, state);
+        hash_f32(self.frost_radius_override_pt, state);
         hash_f32(self.rim_intensity, state);
         hash_arr(&self.fill_rgba, state);
         hash_arr(&self.rim_rgba, state);
         self.notch_edge.hash(state);
+        self.dock_optics.hash(state);
+        self.dock_tinted.hash(state);
     }
 }
 
@@ -115,10 +131,13 @@ impl LiquidBridgeSpec {
             reduce_transparency,
             refract_strength: if reduce_transparency { 0.0 } else { 1.0 },
             blur_mix: if reduce_transparency { 0.0 } else { 0.85 },
+            frost_radius_override_pt: 0.0,
             rim_intensity: 1.0,
             fill_rgba,
             rim_rgba,
             notch_edge: 0,
+            dock_optics: false,
+            dock_tinted: false,
         }
     }
 
@@ -150,10 +169,13 @@ impl LiquidBridgeSpec {
             reduce_transparency,
             refract_strength: 0.0,
             blur_mix: if reduce_transparency { 0.0 } else { 1.0 },
+            frost_radius_override_pt: 0.0,
             rim_intensity: 0.62,
             fill_rgba,
             rim_rgba,
             notch_edge: 0,
+            dock_optics: false,
+            dock_tinted: false,
         }
     }
 
@@ -185,10 +207,13 @@ impl LiquidBridgeSpec {
             reduce_transparency,
             refract_strength: 0.0,
             blur_mix: 0.0,
+            frost_radius_override_pt: 0.0,
             rim_intensity: 1.0,
             fill_rgba,
             rim_rgba,
             notch_edge: 0,
+            dock_optics: false,
+            dock_tinted: false,
         }
     }
 
@@ -229,6 +254,29 @@ impl LiquidBridgeSpec {
         self
     }
 
+    /// Enables exact Dock `SurfaceMaterial::dock` physical Liquid Glass optics (3D Lip Snell
+    /// refraction, W3C Luminosity Tinted/Clear fill stack, 8-tap `filtered_lip`, and ambient-
+    /// saturated directional clear-coat rim) inside `liquid_bridge.wgsl`.
+    #[inline]
+    pub const fn with_dock_glass_optics(mut self, tinted: bool) -> Self {
+        self.dock_optics = true;
+        self.dock_tinted = tinted;
+        self
+    }
+
+    /// Sets an explicit Kawase frost blur radius in logical points (e.g. matching Dock's
+    /// `frost_radius_for_blur(blur_percent)`). Values `<= 0.0` or non-finite restore the built-in
+    /// default radius.
+    #[inline]
+    pub fn with_frost_radius_pt(mut self, radius_pt: f32) -> Self {
+        self.frost_radius_override_pt = if radius_pt.is_finite() && radius_pt > 0.0 {
+            radius_pt
+        } else {
+            0.0
+        };
+        self
+    }
+
     /// Whether this bridge samples the live backdrop texture (`false` for Reduce Transparency and
     /// Obsidian OLED modes).
     #[inline]
@@ -247,6 +295,9 @@ impl LiquidBridgeSpec {
     pub fn frost_radius_pt(&self) -> f32 {
         if !self.needs_pyramid() {
             return 0.0;
+        }
+        if self.frost_radius_override_pt > 0.0 {
+            return self.frost_radius_override_pt;
         }
         if self.refract_strength <= 0.001 && self.blur_mix > 0.9 {
             24.0
@@ -308,6 +359,12 @@ impl LiquidBridgeSpec {
             flags |= 16;
         }
         flags |= u32::from(self.notch_edge.min(4)) << 5;
+        if self.dock_optics {
+            flags |= 256;
+            if self.dock_tinted {
+                flags |= 512;
+            }
+        }
         LiquidBridgeUniform {
             rect_px,
             rect_a_px,

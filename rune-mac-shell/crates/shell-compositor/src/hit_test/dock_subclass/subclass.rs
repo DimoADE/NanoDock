@@ -89,6 +89,7 @@ impl ClickThroughSubclass {
         let state = Arc::new(SubclassState {
             regions,
             detached: AtomicBool::new(false),
+            allow_mouse_activate: AtomicBool::new(false),
             file_drop_enabled: AtomicBool::new(enable_file_drop),
             long_press_enabled: AtomicBool::new(true),
             dock_hovered: Arc::new(AtomicBool::new(false)),
@@ -248,6 +249,24 @@ impl ClickThroughSubclass {
     /// Returns `true` if `DragAcceptFiles` is currently enabled on this subclass.
     pub fn is_file_drop_enabled(&self) -> bool {
         self.state.file_drop_enabled.load(Ordering::Acquire)
+    }
+
+    /// Enables or disables Win32 window activation on `WM_MOUSEACTIVATE`.
+    ///
+    /// Defaults to `false` (`MA_NOACTIVATE`) so overlay surfaces never steal focus during normal
+    /// hover or button taps. Enable temporarily while an embedded text input has keyboard focus.
+    #[inline]
+    pub fn set_allow_mouse_activate(&self, allow: bool) {
+        self.state
+            .allow_mouse_activate
+            .store(allow, Ordering::Release);
+    }
+
+    /// Returns `true` when `WM_MOUSEACTIVATE` forwards to `DefSubclassProc` instead of returning
+    /// `MA_NOACTIVATE`.
+    #[inline]
+    pub fn is_allow_mouse_activate(&self) -> bool {
+        self.state.allow_mouse_activate.load(Ordering::Acquire)
     }
 
     /// Enables or disables 450ms long-press timer detection on Dock left-button presses.
@@ -608,7 +627,15 @@ unsafe fn subclass_proc_inner(
     dw_ref_data: usize,
 ) -> LRESULT {
     match umsg {
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE => {
+            if dw_ref_data != 0 {
+                let state = unsafe { &*(dw_ref_data as *const SubclassState) };
+                if state.allow_mouse_activate.load(Ordering::Acquire) {
+                    return unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) };
+                }
+            }
+            LRESULT(MA_NOACTIVATE as isize)
+        }
         WM_NCHITTEST => handle_nchittest(hwnd, lparam, dw_ref_data),
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             handle_left_button_down(hwnd, umsg, wparam, lparam, dw_ref_data)

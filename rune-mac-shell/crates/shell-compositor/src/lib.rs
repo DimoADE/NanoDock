@@ -138,7 +138,7 @@ pub use window_style::{
     reset_dock_set_window_pos_count, set_menubar_fullscreen_hidden,
     set_popover_click_through_layered, set_shell_overlay_fullscreen_hidden,
     set_shell_overlay_screenshot_yielded, set_shell_overlay_topmost_drag_paused,
-    should_reconcile_post_dpi_rect, show_home_indicator_window, strip_window_transparent_ex_style,
+    set_window_no_activate_ex_style, should_reconcile_post_dpi_rect, show_home_indicator_window, strip_window_transparent_ex_style,
     sync_window_click_through_ex_style, sync_window_dpi_scale, total_set_window_pos_count,
     yield_shell_overlay_below_screenshot,
 };

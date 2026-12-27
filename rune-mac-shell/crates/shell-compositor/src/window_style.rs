@@ -731,6 +731,29 @@ pub fn has_window_no_activate_ex_style(hwnd: isize) -> bool {
     (ex_style & WS_EX_NOACTIVATE.0) != 0
 }
 
+/// Toggles `WS_EX_NOACTIVATE` on `hwnd`'s `GWL_EXSTYLE` without triggering `SetWindowPos` churn.
+///
+/// Returns `Ok(true)` if the extended style changed, or `Ok(false)` when already in the requested
+/// state.
+pub fn set_window_no_activate_ex_style(hwnd: isize, no_activate: bool) -> Result<bool> {
+    let hwnd_win = validate_hwnd(hwnd)?;
+    // SAFETY: `hwnd_win` passed `IsWindow`.
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd_win, GWL_EXSTYLE) } as u32;
+    let has_flag = (ex_style & WS_EX_NOACTIVATE.0) != 0;
+    if has_flag == no_activate {
+        return Ok(false);
+    }
+    let next = if no_activate {
+        ex_style | WS_EX_NOACTIVATE.0
+    } else {
+        ex_style & !WS_EX_NOACTIVATE.0
+    };
+    unsafe {
+        SetWindowLongPtrW(hwnd_win, GWL_EXSTYLE, next as isize);
+    }
+    Ok(true)
+}
+
 pub(crate) fn validate_hwnd(hwnd: isize) -> Result<HWND> {
     if hwnd == 0 {
         return Err(CompositorError::InvalidHwnd(hwnd));

@@ -46,8 +46,8 @@ pub(super) fn launch_routed_flights(
     );
     let mut srv_map = HashMap::new();
     for &h in incoming_hwnds.iter().chain(outgoing_hwnds.iter()) {
-        if let Some((s, _)) = st.wgc.flight_srv(h) {
-            srv_map.insert(h, s);
+        if let Some((s, is_full)) = st.wgc.flight_srv(h) {
+            srv_map.insert(h, (s, is_full));
         }
     }
 

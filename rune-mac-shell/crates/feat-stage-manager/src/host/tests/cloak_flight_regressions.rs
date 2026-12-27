@@ -528,3 +528,103 @@ fn flight_cover_safety_timeout_releases_hung_iconic_window_and_emits_unfreeze_no
         "must not try to force-activate a window that is still IsIconic at timeout"
     );
 }
+
+// =========================================================================
+// Stage Manager BUG 1/2/3 regressions: maximize restore, placement coords,
+// and landed full-res texture preservation
+// =========================================================================
+
+#[test]
+fn maximize_detection_and_restore_policies_preserve_maximized_state_across_minimize() {
+    use super::super::cloak::{detect_was_maximized_for_cloak, should_bypass_layered_cloak};
+    use super::super::cloak_reveal::should_restore_via_show_maximized;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL, WPF_RESTORETOMAXIMIZED,
+    };
+
+    // Already-minimized maximized window reports SW_SHOWMINIMIZED + WPF_RESTORETOMAXIMIZED.
+    assert!(detect_was_maximized_for_cloak(
+        SW_SHOWMINIMIZED.0 as u32,
+        WPF_RESTORETOMAXIMIZED.0,
+        false,
+    ));
+    assert!(detect_was_maximized_for_cloak(
+        SW_SHOWMAXIMIZED.0 as u32,
+        0,
+        false,
+    ));
+    assert!(detect_was_maximized_for_cloak(
+        SW_SHOWNORMAL.0 as u32,
+        0,
+        true,
+    ));
+    assert!(!detect_was_maximized_for_cloak(
+        SW_SHOWMINIMIZED.0 as u32,
+        0,
+        false,
+    ));
+
+    // Already-iconic windows must bypass LayeredAlpha so SWP_FRAMECHANGED never races minimize.
+    assert!(should_bypass_layered_cloak(true, false, false));
+    assert!(!should_bypass_layered_cloak(false, false, false));
+
+    // Non-elevated maximized windows restore explicitly via SW_SHOWMAXIMIZED; UIPI stays atomic SC_RESTORE.
+    assert!(should_restore_via_show_maximized(false, true, false));
+    assert!(should_restore_via_show_maximized(false, false, true));
+    assert!(should_restore_via_show_maximized(false, true, true));
+    assert!(!should_restore_via_show_maximized(true, true, true));
+    assert!(!should_restore_via_show_maximized(false, false, false));
+}
+
+#[test]
+fn workspace_normal_rect_and_dwm_frame_compensation_prevent_restore_position_drift() {
+    use super::super::filter::{
+        compensate_dwm_frame_for_set_window_pos, workspace_normal_rect_to_screen_px,
+    };
+
+    // Primary monitor with a 42px top MenuBar workarea inset: rcNormalPosition is in workspace coords.
+    let mon = (0, 0, 2560, 1440);
+    let work = (0, 42, 2560, 1440);
+    let normal_workspace = (200, 100, 1400, 900);
+    assert_eq!(
+        workspace_normal_rect_to_screen_px(normal_workspace, mon, work),
+        (200, 142, 1400, 942)
+    );
+
+    // Secondary monitor on the left with a 36px top workarea inset.
+    let left_mon = (-1920, 0, 0, 1080);
+    let left_work = (-1920, 36, 0, 1080);
+    assert_eq!(
+        workspace_normal_rect_to_screen_px((-1700, 80, -500, 800), left_mon, left_work),
+        (-1700, 116, -500, 836)
+    );
+
+    // DWM invisible resize borders (7px left/right/bottom) must be restored for SetWindowPos.
+    let raw_rc = (193, 142, 1407, 949);
+    let ext_rc = (200, 142, 1400, 942);
+    assert_eq!(
+        compensate_dwm_frame_for_set_window_pos((300, 200, 1500, 1000), raw_rc, ext_rc),
+        (293, 200, 1507, 1007)
+    );
+}
+
+#[test]
+fn landed_flight_locks_full_res_srv_and_rejects_miniature_post_restore_wgc_frames() {
+    use super::super::thumb_fallback::{
+        is_plausible_restored_frame_size, should_lock_landed_flight_srv,
+    };
+
+    assert!(should_lock_landed_flight_srv(true, true, true));
+    assert!(!should_lock_landed_flight_srv(true, false, true));
+    assert!(!should_lock_landed_flight_srv(true, true, false));
+    assert!(!should_lock_landed_flight_srv(false, true, true));
+
+    // Minimized titlebar strip (160x28) or scaled-down transitional frame (<50% window size) rejected.
+    assert!(!is_plausible_restored_frame_size(160, 28, 1920, 1080));
+    assert!(!is_plausible_restored_frame_size(512, 288, 1920, 1080));
+    assert!(!is_plausible_restored_frame_size(1920, 400, 1920, 1080));
+    // Full native restored frames pass cleanly.
+    assert!(is_plausible_restored_frame_size(1920, 1080, 1920, 1080));
+    assert!(is_plausible_restored_frame_size(1280, 720, 1280, 720));
+    assert!(is_plausible_restored_frame_size(160, 120, 160, 120));
+}

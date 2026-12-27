@@ -210,6 +210,7 @@ impl NanoIslandState {
                 self.leave_delay_secs = None;
                 if self.phase == IslandPhase::Expanded
                     && !self.keep_expanded
+                    && !self.has_focused_text_input()
                     && !self.file_drag_hovering
                     && self.bridge_drag.is_none()
                 {

@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use macos_kit::icons::MacIcon;
-use rune::{Cx, Drag, El, Phase, Spring, TextStyle, Transition, col, el, icon, row, text};
+use rune::{Cx, Drag, El, Key, KeyEvent, Phase, Spring, TextStyle, Transition, col, el, icon, row, text};
 use shell_widget_ir::{CallbackToken, WidgetRenderMode, WidgetTree};
 
 use shell_ui::colors::{island_palette_for_style_tinted, island_rgb_color};
@@ -144,6 +144,20 @@ impl DetachedIslandState {
         }
     }
 
+    /// Returns `true` when any embedded text input inside this detached card holds keyboard focus.
+    #[inline]
+    pub fn has_focused_text_input(&self) -> bool {
+        self.todo_draft.focused || self.calendar_draft.focused
+    }
+
+    /// Blurs all embedded text inputs inside this detached card so Win32 `WS_EX_NOACTIVATE`
+    /// can be restored cleanly.
+    #[inline]
+    pub fn clear_text_input_focus(&mut self) {
+        self.todo_draft.focused = false;
+        self.calendar_draft.focused = false;
+    }
+
     /// Dispatches a modular v2 action locally (optimistic subtab/filter feedback) and forwards
     /// it to the host `ModuleHub` via `callbacks.on_hub_action`.
     pub fn dispatch_hub_action(&mut self, action: shell_island_core::IslandAction) {
@@ -181,9 +195,20 @@ impl DetachedIslandState {
             IslandAction::Mail(MailAction::SetFilter(f)) => self.hub.mail.filter = *f,
             IslandAction::Daily(DailyAction::SetSubTab(tab)) => {
                 self.hub.daily.active_subtab = *tab;
+                self.clear_text_input_focus();
             }
             IslandAction::Daily(DailyAction::SetCalendarViewMode(mode)) => {
-                self.hub.daily.calendar_view_mode = (*mode).min(1);
+                let next_mode = (*mode).min(1);
+                self.hub.daily.calendar_view_mode = next_mode;
+                if next_mode == 0 {
+                    self.calendar_draft.focused = false;
+                }
+            }
+            IslandAction::Daily(DailyAction::SelectDate { year, month, day }) => {
+                self.hub.daily.selected_year = *year;
+                self.hub.daily.selected_month = *month;
+                self.hub.daily.selected_day = *day;
+                self.hub.daily.calendar_view_mode = 1;
             }
             IslandAction::Daily(DailyAction::SetTodoSortMode(mode)) => {
                 self.hub.daily.todo_sort_mode = (*mode).min(1);
@@ -566,6 +591,15 @@ pub fn detached_island_view(s: &DetachedIslandState) -> El {
         .hit()
         .on_hover_change(|state: &mut DetachedIslandState, inside: bool, _| {
             state.hovered = inside;
+        })
+        .on_key_preview(|state: &mut DetachedIslandState, ev: &KeyEvent, tx| {
+            if state.has_focused_text_input() && matches!(ev.key, Key::Escape) {
+                state.clear_text_input_focus();
+                tx.wake_after(std::time::Duration::ZERO);
+                true
+            } else {
+                false
+            }
         })
         .on_drag(dispatch_detached_drag)
         .child(inner);

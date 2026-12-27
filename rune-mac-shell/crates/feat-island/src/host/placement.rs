@@ -125,6 +125,7 @@ pub(crate) struct IslandFrameSnapshot {
     pub(crate) animating_bounds: bool,
     pub(crate) can_shrink_compact: bool,
     pub(crate) compact_size_dip: (f32, f32),
+    pub(crate) text_input_focused: bool,
 }
 
 impl IslandFrameSnapshot {
@@ -148,6 +149,7 @@ impl IslandFrameSnapshot {
             animating_bounds: st.is_bounds_animating(),
             can_shrink_compact: st.can_shrink_compact_canvas(),
             compact_size_dip: st.compact_size_dip(),
+            text_input_focused: st.has_focused_text_input(),
         }
     }
 }
@@ -279,18 +281,21 @@ impl NanoIslandController {
             build_frame_hit_and_backdrop_regions(snap, expanded_target);
         self.last_im_wing_rect_dip = snap.im_wing_rect_dip;
         self.last_alert_rect_dip = snap.alert_rect_dip;
+        let want_focusable = snap.text_input_focused && snap.phase == IslandPhase::Expanded;
         if let Some(surf) = self.surface.as_mut() {
             surf.set_animating(snap.animating_bounds);
+            let _ = surf.set_keyboard_focusable(want_focusable);
         }
         self.sync_hit_regions(&hit_rects);
         self.sync_cursor_hit_cache_frame(snap);
         self.sync_frame_optical_lens(snap);
 
-        let hide_bd_for_lens = should_hide_island_host_backdrop_for_optical_lens(
-            snap.style_mode,
-            snap.reduce_transparency,
-            self.optical_probe.has_live_lens_frame(),
-        );
+        let hide_bd_for_lens = self.blur_percent > 0
+            && should_hide_island_host_backdrop_for_optical_lens(
+                snap.style_mode,
+                snap.reduce_transparency,
+                self.optical_probe.has_live_lens_frame(),
+            );
         let enable_bd = should_enable_island_backdrop(snap.style_mode, snap.reduce_transparency)
             && !hide_bd_for_lens;
         let style = island_backdrop_style(self.blur_percent, snap.style_mode);
@@ -337,6 +342,7 @@ impl NanoIslandController {
 
     fn sync_frame_optical_lens(&mut self, snap: &IslandFrameSnapshot) {
         let want_lens = self.should_be_visible()
+            && self.blur_percent > 0
             && should_use_island_optical_lens(snap.style_mode, snap.reduce_transparency)
             && !self.is_headless;
         let Some(capture) = self.capture.as_mut() else {

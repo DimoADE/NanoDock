@@ -16,7 +16,9 @@ use nano_i18n::island::loc4;
 use crate::ui::motion_effects::apply_island_press;
 use crate::ui::state::NanoIslandState;
 
-use super::{edit_todo_draft, press_hub_action, submit_todo_draft, wheel_scroll_list};
+use super::{
+    edit_todo_draft, focus_todo_draft, press_hub_action, submit_todo_draft, wheel_scroll_list,
+};
 
 fn press_daily(action: DailyAction) -> TxHandler {
     press_hub_action(IslandAction::Daily(action))
@@ -209,6 +211,7 @@ fn render_todo_input_bar(s: &NanoIslandState, palette: &IslandPalette) -> El {
         "Add a todo…",
     );
     let add_text = loc4(s.locale, "添加", "新增", "新增", "Add");
+    let focused = s.todo_draft.focused;
     row()
         .key("island-todos-input-bar")
         .w_full()
@@ -217,7 +220,17 @@ fn render_todo_input_bar(s: &NanoIslandState, palette: &IslandPalette) -> El {
         .gap(6.0)
         .radius(8.0)
         .fill(palette.card_subtle_bg)
+        .border(
+            1.0,
+            if focused {
+                palette.accent_im.alpha(0.75)
+            } else {
+                Color::TRANSPARENT
+            },
+        )
         .center_y()
+        .hit()
+        .on_press(focus_todo_draft())
         .child(
             text_input(&s.todo_draft, TextStyle::new(11.5, 480.0))
                 .key("island-todos-draft-input")

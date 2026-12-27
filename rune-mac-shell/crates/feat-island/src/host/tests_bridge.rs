@@ -279,6 +279,7 @@ fn alert_rect_dip_is_included_in_hit_rects_and_backdrop_regions() {
         animating_bounds: false,
         can_shrink_compact: false,
         compact_size_dip: (260.0, 40.0),
+        text_input_focused: false,
     };
     let (hits, regions) = build_frame_hit_and_backdrop_regions(&snap, None);
     assert_eq!(hits.len(), 3);

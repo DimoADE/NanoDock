@@ -93,8 +93,9 @@ pub trait WidgetBackdropCaptureHandle: Send + Sync {
         size_px: (i32, i32),
         lens_rect: Option<[i32; 4]>,
         active: bool,
+        allow_screenshots: bool,
     ) {
-        self.sync_with_lens(hwnd, origin_px, size_px, lens_rect, active, true);
+        self.sync_with_lens(hwnd, origin_px, size_px, lens_rect, active, allow_screenshots);
     }
 
     /// Stops wallpaper capture cleanly when no liquid-glass widget cards are visible.

@@ -790,3 +790,94 @@ fn start_menu_grid_and_grouped_folders_expand_inside_all_apps_with_centered_titl
     step_poll(&mut rt, &mut t);
     assert!((rt.state.group_grid_live_opacity.get() - 1.0).abs() < 1e-3);
 }
+
+#[test]
+fn start_menu_list_view_scrolls_by_wheel_and_jumps_via_right_index_rail() {
+    let apps = vec![
+        AppsLauncherItem::new("app:a1", "Alpha One", AppsLauncherCategory::Productivity),
+        AppsLauncherItem::new("app:a2", "Alpha Two", AppsLauncherCategory::Productivity),
+        AppsLauncherItem::new("app:b1", "Bravo One", AppsLauncherCategory::Productivity),
+        AppsLauncherItem::new("app:c1", "Charlie One", AppsLauncherCategory::Developer),
+        AppsLauncherItem::new("app:d1", "Delta One", AppsLauncherCategory::Developer),
+        AppsLauncherItem::new("app:e1", "Echo One", AppsLauncherCategory::Media),
+        AppsLauncherItem::new("app:f1", "Foxtrot One", AppsLauncherCategory::Media),
+        AppsLauncherItem::new("app:g1", "Golf One", AppsLauncherCategory::Games),
+        AppsLauncherItem::new("app:h1", "Hotel One", AppsLauncherCategory::Utilities),
+        AppsLauncherItem::new("app:i1", "India One", AppsLauncherCategory::Utilities),
+        AppsLauncherItem::new("app:j1", "Juliet One", AppsLauncherCategory::System),
+        AppsLauncherItem::new("app:k1", "Kilo One", AppsLauncherCategory::System),
+        AppsLauncherItem::new("app:m1", "Mike One", AppsLauncherCategory::Social),
+        AppsLauncherItem::new("app:z1", "Zulu One", AppsLauncherCategory::Social),
+        AppsLauncherItem::new("app:zh1", "微信", AppsLauncherCategory::Social),
+        AppsLauncherItem::new("app:zh2", "飞书", AppsLauncherCategory::Social),
+    ];
+
+    let mut st = AppsLauncherState {
+        locale: crate::UiLocale::ZhCn,
+        ..Default::default()
+    };
+    st.set_all_apps(apps);
+    st.set_view_mode(StartMenuViewMode::List);
+    st.snap_open_settled();
+
+    let win_sz = st.window_size_dip();
+    let mut rt = rune::Runtime::new(st, apps_launcher_view, win_sz, rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let (scroll_rect, _) = rt
+        .presented("start-menu-list-scroll")
+        .expect("list scroll viewport");
+    let (a_rect_before, _) = rt
+        .presented("start-list-sec-A")
+        .expect("section A before scroll");
+
+    // 1. Mouse wheel over the list scroll viewport must scroll the list down.
+    let cx = scroll_rect[0] + scroll_rect[2] * 0.5;
+    let cy = scroll_rect[1] + scroll_rect[3] * 0.5;
+    rt.pointer_move(cx, cy);
+    rt.wheel(cx, cy, -120.0);
+    for i in 1..=10 {
+        rt.frame(i as f64 / 60.0);
+    }
+    let a_y_after_wheel = rt
+        .presented("start-list-sec-A")
+        .map(|(r, _)| r[1])
+        .unwrap_or(-9999.0);
+    assert!(
+        a_y_after_wheel < a_rect_before[1] - 20.0,
+        "list view failed to scroll on mouse wheel! scroll_rect={scroll_rect:?} a_before={a_rect_before:?} a_after={a_y_after_wheel}"
+    );
+
+    // 2. Clicking '中' on the right-side index rail must jump directly to section '中'.
+    let (zh_btn_x, zh_btn_y) = rt
+        .find("start-list-jump-中")
+        .expect("right rail '中' button");
+    rt.pointer_move(zh_btn_x, zh_btn_y);
+    rt.pointer_down(zh_btn_x, zh_btn_y);
+    rt.pointer_up(zh_btn_x, zh_btn_y);
+    rt.frame(12.0 / 60.0);
+    let (zh_sec_rect, _) = rt
+        .presented("start-list-sec-中")
+        .expect("section 中 must become visible after clicking right index rail");
+    assert!(
+        zh_sec_rect[1] >= scroll_rect[1] - 2.0
+            && zh_sec_rect[1] < scroll_rect[1] + scroll_rect[3],
+        "clicking '中' did not scroll section into view: zh_sec={zh_sec_rect:?} scroll_rect={scroll_rect:?}"
+    );
+
+    // 3. Clicking 'A' on the right-side index rail must jump cleanly back to the top.
+    let (a_btn_x, a_btn_y) = rt
+        .find("start-list-jump-A")
+        .expect("right rail 'A' button");
+    rt.pointer_move(a_btn_x, a_btn_y);
+    rt.pointer_down(a_btn_x, a_btn_y);
+    rt.pointer_up(a_btn_x, a_btn_y);
+    rt.frame(13.0 / 60.0);
+    let (a_rect_after_jump, _) = rt
+        .presented("start-list-sec-A")
+        .expect("section A after jumping back");
+    assert!(
+        (a_rect_after_jump[1] - a_rect_before[1]).abs() < 2.0,
+        "clicking 'A' did not jump back to top: after={a_rect_after_jump:?} before={a_rect_before:?}"
+    );
+}

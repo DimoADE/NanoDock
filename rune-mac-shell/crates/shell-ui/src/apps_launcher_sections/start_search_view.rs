@@ -484,7 +484,8 @@ fn build_detail_pane(item: &StartSearchItem, locale: UiLocale, ctx: &LauncherThe
         .child(hero)
         .child(el().w_full().h(1.0).fill(ctx.sep))
         .child(
-            el().key("start-search-detail-actions-scroll")
+            col()
+                .key("start-search-detail-actions-scroll")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
@@ -664,11 +665,12 @@ pub(super) fn build_start_search_view(s: &AppsLauncherState, ctx: &LauncherTheme
         ));
     }
 
-    let left_list = el()
+    let left_list = col()
         .key(START_SEARCH_SCROLL_KEY)
         .grow(1.0)
         .min_w(0.0)
         .h_full()
+        .min_h(0.0)
         .scroll(ScrollSpec::default())
         .scroll_fade(ScrollFade::feather(14.0))
         .child(list_col);

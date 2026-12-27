@@ -10,6 +10,7 @@ use rune::{
 use shell_ui::colors::{IslandPalette, island_rgb_color};
 use shell_ui::surface_material::{
     DEFAULT_SURFACE_BLUR_PERCENT, GlobalSurfaceStyle, SurfaceMaterial, SurfaceShadow,
+    frost_radius_for_blur,
 };
 
 use super::copy::island_copy;
@@ -109,18 +110,29 @@ pub(crate) fn apply_skin_bridge_palette_styled(
         );
     }
     if style == IslandStyleMode::LiquidGlass && !spec.reduce_transparency {
+        // Align EdgeNotch / LiquidBridge tonal density with Dock's `base_liquid_glass_spec`:
+        // Light Tinted uses Dock's neutral `172.5/255` smoked-silver luminance target so the
+        // notch stays crisp over white windows instead of washing into milky white, while Clear
+        // matches Dock's `0.10` (dark) / `0.065` (light) translucent tint alphas.
         let fill = match (spec.dark_mode, glass_tinted) {
-            (true, true) => [0.09, 0.10, 0.13, 0.44],
-            (true, false) => [0.08, 0.09, 0.12, 0.18],
-            (false, true) => [0.95, 0.96, 0.99, 0.36],
-            (false, false) => [0.96, 0.97, 0.99, 0.14],
+            (true, true) => [0.078, 0.082, 0.098, 0.46],
+            (true, false) => [0.08, 0.09, 0.12, 0.10],
+            (false, true) => [172.5 / 255.0, 174.0 / 255.0, 178.0 / 255.0, 0.36],
+            (false, false) => [0.96, 0.97, 0.99, 0.065],
         };
         spec.refract_strength = 1.45;
-        spec.blur_mix = if blur_percent == 0 {
-            0.0
+        if blur_percent == 0 {
+            spec.blur_mix = 0.0;
+            spec = spec.with_frost_radius_pt(0.0);
         } else {
-            (0.22 + 0.68 * (blur_percent.min(100) as f32 / 100.0)).clamp(0.0, 0.92)
-        };
+            // Match Dock's `base_liquid_glass_spec` 1:1: control frost strength via the Kawase
+            // blur pyramid radius (`frost_radius_for_blur(blur_percent)` = `blur_percent * 0.4`)
+            // and sample 100% blurred backdrop (`blur_mix = 1.0`) across the interior instead of
+            // mixing sharp unblurred desktop pixels back over the glass.
+            spec.blur_mix = 1.0;
+            spec = spec.with_frost_radius_pt(frost_radius_for_blur(blur_percent));
+        }
+        spec = spec.with_dock_glass_optics(glass_tinted);
         return spec.with_palette(fill, spec.rim_rgba);
     }
     let fill = color_to_bridge_rgba(palette.surface_bg);
@@ -223,6 +235,8 @@ pub(crate) fn island_notch_background_styled_tinted(
     if let Some(fill) = fill_override {
         spec.refract_strength = 0.0;
         spec.blur_mix = 0.0;
+        spec.frost_radius_override_pt = 0.0;
+        spec.dock_optics = false;
         spec = spec.with_palette(color_to_bridge_rgba(fill), spec.rim_rgba);
     }
     el().key("island-edge-notch-bg")

@@ -245,6 +245,7 @@ pub(crate) fn sync_widget_backdrop_capture(
         plan.capture_size_px,
         Some(plan.lens_probe_px),
         true,
+        state.allow_screenshots,
     );
 }
 

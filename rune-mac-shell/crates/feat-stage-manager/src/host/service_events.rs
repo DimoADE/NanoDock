@@ -13,8 +13,9 @@ use shell_win32::read_apps_use_light_theme;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow,
-    SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsZoomed, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOZORDER,
+    SendMessageTimeoutW, SetWindowPos,
 };
 
 use super::bus::{BusEvent, rect_phys_to_dip};
@@ -27,8 +28,8 @@ use super::drag_freeze::{
     handle_move_size_end, handle_move_size_start, should_defer_cloak_purge_during_drag,
 };
 use super::filter::{
-    SingleProbe, is_hwnd_fullscreen_game_or_exclusive, probe_single_window,
-    query_extended_or_window_rect, query_reliable_desktop_rect_px,
+    SingleProbe, compensate_dwm_frame_for_set_window_pos, is_hwnd_fullscreen_game_or_exclusive,
+    probe_single_window, query_extended_or_window_rect, query_reliable_desktop_rect_px,
 };
 use super::flight_launch::launch_routed_flights;
 use super::fullscreen_guard::{handle_display_topology_changed, refresh_live_fullscreen_state};
@@ -196,6 +197,10 @@ fn handle_win_minimize_start(st: &mut OrchestratorState, hwnd: isize, now_ms: u6
         return;
     }
     if !unsafe { IsIconic(HWND(hwnd as *mut c_void)).as_bool() } {
+        st.cloaks.record_maximized_state(
+            hwnd,
+            unsafe { IsZoomed(HWND(hwnd as *mut c_void)).as_bool() },
+        );
         let rc = query_extended_or_window_rect(HWND(hwnd as *mut c_void));
         if rc.left > -16_000 && rc.top > -16_000 && rc.right > rc.left && rc.bottom > rc.top {
             st.saved_desk_rect_px.insert(hwnd, (rc.left, rc.top, rc.right, rc.bottom));
@@ -659,15 +664,34 @@ pub(super) fn apply_effects(st: &mut OrchestratorState, effects: Vec<StageEffect
                 st.mark_monitor_dirty(&monitor);
             }
             StageEffect::RestorePreDragBounds { hwnd, rect_dip } => {
+                let raw_h = HWND(hwnd as *mut c_void);
+                if unsafe { IsIconic(raw_h).as_bool() || IsZoomed(raw_h).as_bool() } {
+                    continue;
+                }
                 let scale = st.engine.windows.get(&hwnd).map_or(1.0, |r| r.dpi_scale).max(0.5);
+                let vis_l = (rect_dip.left * scale).round() as i32;
+                let vis_t = (rect_dip.top * scale).round() as i32;
+                let vis_r = vis_l + (rect_dip.width() * scale).round().max(120.0) as i32;
+                let vis_b = vis_t + (rect_dip.height() * scale).round().max(80.0) as i32;
+                let mut raw_rc = windows::Win32::Foundation::RECT::default();
+                let ext_rc = query_extended_or_window_rect(raw_h);
+                let (l, t, r, b) = if unsafe { GetWindowRect(raw_h, &mut raw_rc) }.is_ok() {
+                    compensate_dwm_frame_for_set_window_pos(
+                        (vis_l, vis_t, vis_r, vis_b),
+                        (raw_rc.left, raw_rc.top, raw_rc.right, raw_rc.bottom),
+                        (ext_rc.left, ext_rc.top, ext_rc.right, ext_rc.bottom),
+                    )
+                } else {
+                    (vis_l, vis_t, vis_r, vis_b)
+                };
                 unsafe {
                     let _ = SetWindowPos(
-                        HWND(hwnd as *mut c_void),
+                        raw_h,
                         None,
-                        (rect_dip.left * scale).round() as i32,
-                        (rect_dip.top * scale).round() as i32,
-                        (rect_dip.width() * scale).round().max(120.0) as i32,
-                        (rect_dip.height() * scale).round().max(80.0) as i32,
+                        l,
+                        t,
+                        (r - l).max(120),
+                        (b - t).max(80),
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }

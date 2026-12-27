@@ -658,6 +658,81 @@ fn is_valid_desktop_rect_px(l: i32, t: i32, r: i32, b: i32) -> bool {
     l > -16_000 && t > -16_000 && (r - l) >= 32 && (b - t) >= 32
 }
 
+/// Converts `WINDOWPLACEMENT::rcNormalPosition` (workspace coordinates relative to
+/// `rcWork - rcMonitor`) into physical screen pixel coordinates `(left, top, right, bottom)`.
+#[inline]
+pub fn workspace_normal_rect_to_screen_px(
+    normal_rc: (i32, i32, i32, i32),
+    monitor_rc: (i32, i32, i32, i32),
+    work_rc: (i32, i32, i32, i32),
+) -> (i32, i32, i32, i32) {
+    let ox = work_rc.0 - monitor_rc.0;
+    let oy = work_rc.1 - monitor_rc.1;
+    (
+        normal_rc.0 + ox,
+        normal_rc.1 + oy,
+        normal_rc.2 + ox,
+        normal_rc.3 + oy,
+    )
+}
+
+/// Compensates a target visible (`DWMWA_EXTENDED_FRAME_BOUNDS`) screen rectangle into the outer
+/// `GetWindowRect` bounds expected by `SetWindowPos` so invisible DWM resize margins (~7-10px)
+/// never shrink or shift the window on restore.
+#[inline]
+pub fn compensate_dwm_frame_for_set_window_pos(
+    target_vis_px: (i32, i32, i32, i32),
+    raw_rc_px: (i32, i32, i32, i32),
+    ext_rc_px: (i32, i32, i32, i32),
+) -> (i32, i32, i32, i32) {
+    let pad_l = (ext_rc_px.0 - raw_rc_px.0).clamp(0, 32);
+    let pad_t = (ext_rc_px.1 - raw_rc_px.1).clamp(0, 32);
+    let pad_r = (raw_rc_px.2 - ext_rc_px.2).clamp(0, 32);
+    let pad_b = (raw_rc_px.3 - ext_rc_px.3).clamp(0, 32);
+    (
+        target_vis_px.0 - pad_l,
+        target_vis_px.1 - pad_t,
+        target_vis_px.2 + pad_r,
+        target_vis_px.3 + pad_b,
+    )
+}
+
+/// Resolves `wp.rcNormalPosition` into physical screen coordinates by adding the target
+/// monitor's `rcWork - rcMonitor` offset (fixing vertical shift caused by top MenuBar workarea).
+pub(super) fn query_window_normal_screen_rect_px(
+    hwnd: HWND,
+    wp: &WINDOWPLACEMENT,
+    saved_fallback: Option<(i32, i32, i32, i32)>,
+) -> Option<(i32, i32, i32, i32)> {
+    let r = wp.rcNormalPosition;
+    if !is_valid_desktop_rect_px(r.left, r.top, r.right, r.bottom) {
+        return None;
+    }
+    let probe_rc = saved_fallback
+        .filter(|&(l, t, r, b)| is_valid_desktop_rect_px(l, t, r, b))
+        .map(|(left, top, right, bottom)| RECT { left, top, right, bottom })
+        .unwrap_or(r);
+    let hmon = unsafe { MonitorFromRect(&probe_rc, MONITOR_DEFAULTTONEAREST) };
+    let hmon = if hmon.is_invalid() {
+        unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
+    } else {
+        hmon
+    };
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+        Some(workspace_normal_rect_to_screen_px(
+            (r.left, r.top, r.right, r.bottom),
+            (mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom),
+            (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom),
+        ))
+    } else {
+        Some((r.left, r.top, r.right, r.bottom))
+    }
+}
+
 /// Pure resolver for an iconic window's post-restore desktop rectangle.
 ///
 /// When `WPF_RESTORETOMAXIMIZED` is armed, the window will restore directly to its monitor's
@@ -706,12 +781,9 @@ pub(super) fn query_reliable_desktop_rect_px(
     };
     let have_wp = unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok();
     let restore_to_max = have_wp && (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0;
-    let normal_rect = have_wp.then_some((
-        wp.rcNormalPosition.left,
-        wp.rcNormalPosition.top,
-        wp.rcNormalPosition.right,
-        wp.rcNormalPosition.bottom,
-    ));
+    let normal_rect = have_wp
+        .then(|| query_window_normal_screen_rect_px(hwnd, &wp, saved_fallback))
+        .flatten();
     let monitor_work_rect = restore_to_max.then(|| {
         let probe_rc = saved_fallback
             .filter(|&(l, t, r, b)| is_valid_desktop_rect_px(l, t, r, b))

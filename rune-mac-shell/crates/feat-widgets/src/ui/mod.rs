@@ -25,6 +25,7 @@ pub use shell_ui::widget_renderer::tokens::*;
 pub use audit::audit_widget_elements;
 pub use card::render_desktop_widget_card;
 pub use dev_overlay::{render_card_wireframe_and_caliper, render_dev_status_pill};
+pub use stack_motion::desktop_widget_surface_material;
 pub use grid::{
     CardRectDip, compute_stack_dot_center_x, find_merge_target_card, reconcile_cards_to_work_area,
     reflow_cards_after_resize, resolve_non_overlapping_position, snap_card_to_grid,

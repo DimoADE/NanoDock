@@ -19,10 +19,10 @@ use windows::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, 
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowThreadProcessId, GWL_STYLE, HWND_BOTTOM, HWND_TOP, IsIconic, IsWindow, LWA_ALPHA,
-    PostMessageW, SC_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WM_SYSCOMMAND,
+    GetWindowThreadProcessId, GWL_STYLE, HWND_BOTTOM, HWND_TOP, IsIconic, IsWindow, IsZoomed,
+    LWA_ALPHA, PostMessageW, SC_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WM_SYSCOMMAND, WPF_RESTORETOMAXIMIZED,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_SYSMENU,
 };
 
@@ -189,6 +189,32 @@ pub struct WindowCloakEntry {
 /// when the persistent session guard is not held (e.g. during `reduce_motion` or disable teardown).
 pub(super) const MIN_ANIMATE_ASYNC_OP_DELAY: Duration = Duration::from_millis(250);
 
+/// Pure policy deciding whether a window being cloaked via minimize-fallback was maximized
+/// (handles both live `SW_SHOWMAXIMIZED` / `IsZoomed` windows and already-minimized windows
+/// whose maximized state is preserved inside `WINDOWPLACEMENT::flags & WPF_RESTORETOMAXIMIZED`).
+#[inline]
+pub const fn detect_was_maximized_for_cloak(
+    show_cmd: u32,
+    wp_flags: u32,
+    is_zoomed: bool,
+) -> bool {
+    is_zoomed
+        || show_cmd == SW_SHOWMAXIMIZED.0 as u32
+        || (wp_flags & WPF_RESTORETOMAXIMIZED.0) != 0
+}
+
+/// Pure policy deciding whether `cloak_window_zero_flicker` may attempt `LayeredAlpha`/`DwmCloak`
+/// or must route directly to `MinimizedFallback` (already-iconic windows must never be layered or
+/// receive `SWP_FRAMECHANGED` while minimizing/minimized).
+#[inline]
+pub const fn should_bypass_layered_cloak(
+    already_iconic: bool,
+    is_elevated_uipi: bool,
+    dcomp_unreliable: bool,
+) -> bool {
+    already_iconic || is_elevated_uipi || dcomp_unreliable
+}
+
 /// Strips transient `WS_EX_TRANSPARENT` click-through and `WS_EX_TOPMOST` Z-band pollution
 /// from a captured `orig_ex_style` so Stage Manager never replays topmost onto normal app windows.
 #[inline]
@@ -218,6 +244,7 @@ pub fn should_apply_landing_workarea_clamp(
 pub struct WindowCloakTable {
     pub(super) entries: HashMap<isize, WindowCloakEntry>,
     pub(super) clean_orig_ex_styles: HashMap<isize, (isize, Option<SavedLayeredAttributes>)>,
+    pub(super) last_known_maximized: HashMap<isize, bool>,
 }
 
 impl WindowCloakTable {
@@ -272,11 +299,24 @@ impl WindowCloakTable {
         self.clean_orig_ex_styles
             .entry(raw_hwnd)
             .or_insert((clean_ex, saved_lwa));
+        self.last_known_maximized
+            .insert(raw_hwnd, unsafe { IsZoomed(hwnd).as_bool() });
+    }
+
+    /// Records the latest observed non-iconic maximized (`IsZoomed`) state for `raw_hwnd` so
+    /// an already-minimized window arriving via `EVENT_SYSTEM_MINIMIZESTART` preserves its
+    /// maximized state even if Win32 clears `WPF_RESTORETOMAXIMIZED` mid-transition.
+    #[inline]
+    pub fn record_maximized_state(&mut self, raw_hwnd: isize, is_maximized: bool) {
+        if raw_hwnd != 0 {
+            self.last_known_maximized.insert(raw_hwnd, is_maximized);
+        }
     }
 
     pub fn remove(&mut self, hwnd: isize) {
         self.entries.remove(&hwnd);
         self.clean_orig_ex_styles.remove(&hwnd);
+        self.last_known_maximized.remove(&hwnd);
     }
 
     #[inline]
@@ -442,10 +482,13 @@ pub fn cloak_window_zero_flicker(
     // In-process NanoDock app windows use `WS_EX_NOREDIRECTIONBITMAP` (DirectComposition).
     // Never fall through to `try_cloak_dwm_fallback` (`DWMWA_CLOAK = 1`), which succeeds for
     // own-process windows and would leave an invisible hit-testing wall on the desktop while
-    // causing `WindowTracker` to evict the window from the Dock. Minimize cleanly instead.
+    // causing `WindowTracker` to evict the window from the Dock. Already-minimized (`IsIconic`)
+    // windows must also stay on `MinimizedFallback` so we never issue `SWP_FRAMECHANGED` against
+    // a minimizing window or lose its `WPF_RESTORETOMAXIMIZED` restore state.
+    let already_iconic = unsafe { IsIconic(hwnd).as_bool() };
     let dcomp_unreliable =
         window_has_unreliable_layered_dcomp(hwnd) || shell_win32::is_own_app_window(raw_hwnd);
-    if !is_elevated_uipi && !dcomp_unreliable {
+    if !should_bypass_layered_cloak(already_iconic, is_elevated_uipi, dcomp_unreliable) {
         if try_cloak_layered_alpha(
             raw_hwnd,
             hwnd,
@@ -602,15 +645,26 @@ fn try_cloak_minimize_fallback(
         length: size_of::<WINDOWPLACEMENT>() as u32,
         ..Default::default()
     };
+    let already_iconic = unsafe { IsIconic(hwnd).as_bool() };
+    let is_zoomed = unsafe { IsZoomed(hwnd).as_bool() };
+    let cached_max_hint = already_iconic
+        && table
+            .last_known_maximized
+            .get(&raw_hwnd)
+            .copied()
+            .unwrap_or(false);
     let (saved_normal_rect_px, was_maximized) = if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok()
     {
-        let r = wp.rcNormalPosition;
-        let rect_opt = (r.left > -16_000 && r.top > -16_000 && r.right > r.left && r.bottom > r.top)
-            .then_some((r.left, r.top, r.right, r.bottom));
-        (rect_opt, wp.showCmd == SW_SHOWMAXIMIZED.0 as u32)
+        let rect_opt = super::filter::query_window_normal_screen_rect_px(hwnd, &wp, None);
+        let was_max =
+            detect_was_maximized_for_cloak(wp.showCmd, wp.flags.0, is_zoomed) || cached_max_hint;
+        (rect_opt, was_max)
     } else {
-        (None, false)
+        (None, is_zoomed || cached_max_hint)
     };
+    if !already_iconic {
+        table.last_known_maximized.insert(raw_hwnd, was_maximized);
+    }
 
     if let Some(shm) = wal {
         shm.table().wal_arm_slot(raw_hwnd, 0, CLOAK_FLAG_MINIMIZED | trans_flag, 255);

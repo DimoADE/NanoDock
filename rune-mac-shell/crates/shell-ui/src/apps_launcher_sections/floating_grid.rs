@@ -758,7 +758,8 @@ pub(super) fn build_floating_folder_overlay(
     )
     .child(row().w_full().h(28.0).center().child(title_input))
     .child(
-        el().key("flt-folder-scroll")
+        col()
+            .key("flt-folder-scroll")
             .w_full()
             .grow(1.0)
             .min_h(0.0)

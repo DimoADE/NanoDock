@@ -267,3 +267,70 @@ fn cohesive_v3_fourteen_page_split_renders_independent_islands_and_ai_quota_bars
     assert!(perf_rt.find("island-perf-tab-procs").is_some());
     assert!(perf_rt.find("island-perf-tab-net").is_none());
 }
+
+#[test]
+fn edge_notch_liquid_glass_matches_dock_frost_radius_pure_blur_and_dock_optics() {
+    let mut s = NanoIslandState::new(NanoIslandConfig {
+        shape_style: feat_island::ui::IslandShapeStyle::EdgeNotch,
+        style_mode: feat_island::ui::IslandStyleMode::LiquidGlass,
+        ..NanoIslandConfig::default()
+    });
+    s.actually_flush = true;
+    s.dark_mode = true;
+    s.glass_tinted = true;
+    s.blur_percent = 24;
+    let spec_24 = feat_island::ui::build_liquid_bridge_spec(
+        &s,
+        [4.0, 0.0, 260.0, 34.0],
+        [0.0; 4],
+        0.0,
+    );
+    assert!(spec_24.dock_optics && spec_24.dock_tinted);
+    assert!(spec_24.refract_strength >= 1.4 && spec_24.fill_rgba[3] <= 0.48);
+    assert_eq!(spec_24.blur_mix, 1.0);
+    assert!(
+        (spec_24.frost_radius_pt() - shell_ui::surface_material::frost_radius_for_blur(24)).abs()
+            < 1e-5,
+        "EdgeNotch frost radius at 24% blur must match Dock (9.6 DIP), got {}",
+        spec_24.frost_radius_pt()
+    );
+
+    s.glass_tinted = false;
+    let spec_clear = feat_island::ui::build_liquid_bridge_spec(
+        &s,
+        [4.0, 0.0, 260.0, 34.0],
+        [0.0; 4],
+        0.0,
+    );
+    assert!(spec_clear.dock_optics && !spec_clear.dock_tinted);
+    assert!(
+        spec_clear.fill_rgba[3] < spec_24.fill_rgba[3],
+        "Clear Liquid Glass must be lighter than Tinted ({} vs {})",
+        spec_clear.fill_rgba[3],
+        spec_24.fill_rgba[3]
+    );
+    s.glass_tinted = true;
+
+    s.blur_percent = 80;
+    let spec_80 = feat_island::ui::build_liquid_bridge_spec(
+        &s,
+        [4.0, 0.0, 260.0, 34.0],
+        [0.0; 4],
+        0.0,
+    );
+    assert_eq!(spec_80.blur_mix, 1.0);
+    assert!(
+        (spec_80.frost_radius_pt() - shell_ui::surface_material::frost_radius_for_blur(80)).abs()
+            < 1e-5
+    );
+
+    s.blur_percent = 0;
+    let spec_0 = feat_island::ui::build_liquid_bridge_spec(
+        &s,
+        [4.0, 0.0, 260.0, 34.0],
+        [0.0; 4],
+        0.0,
+    );
+    assert_eq!(spec_0.blur_mix, 0.0);
+    assert_eq!(spec_0.frost_radius_pt(), 0.0);
+}

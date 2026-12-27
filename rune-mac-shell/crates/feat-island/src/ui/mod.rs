@@ -21,11 +21,14 @@ pub(crate) mod pet_render;
 pub mod resident_bar;
 mod resident_rail;
 pub mod state;
+mod state_nav;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_idle_shrink;
+#[cfg(test)]
+mod tests_input;
 #[cfg(test)]
 mod tests_v2;
 

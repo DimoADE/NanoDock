@@ -2,8 +2,8 @@
 
 use rune::{El, SurfaceFit, TextStyle, col, el, text};
 use shell_ui::colors::{
-    frosted_surface_fill, widget_card_shadow_color, widget_drop_slot_colors,
-    widget_photo_scrim_gradient, widget_semantic_color, widget_stack_relay_shell_colors,
+    widget_card_shadow_color, widget_drop_slot_colors, widget_photo_scrim_gradient,
+    widget_semantic_color, widget_stack_relay_shell_colors,
 };
 use shell_ui::surface_material::{SurfaceMaterial, SurfaceShadow};
 use shell_ui::widget_renderer::mode_color::{
@@ -17,6 +17,25 @@ use super::card::render_entry_or_fault;
 use super::{
     DesktopWidgetCardView, DesktopWidgetsState, ExternalWidgetDragPreview, StackRelayTransition,
 };
+
+/// Resolves the canonical Dock background material (`SurfaceMaterial::dock`) for a desktop widget
+/// card so its Liquid Glass refraction optics (`bezel_width_pt`, `glass_thickness_pt`, `ior`,
+/// `frost_radius`, `specular_opacity`, `base_fills`), Frosted fill/rim, and Reduce Transparency
+/// matte match the Dock pill 1:1.
+pub fn desktop_widget_surface_material(
+    state: &DesktopWidgetsState,
+    mode: WidgetRenderMode,
+) -> SurfaceMaterial {
+    let mut card_surface_style = state.surface_style();
+    match mode {
+        WidgetRenderMode::Clear => card_surface_style.glass_tinted = false,
+        WidgetRenderMode::Tinted => card_surface_style.glass_tinted = true,
+        WidgetRenderMode::FullColor | WidgetRenderMode::Vibrant => {}
+    }
+    SurfaceMaterial::dock(card_surface_style, state.dark, state.reduce_transparency)
+        .with_dpi_scale(state.dpi_scale)
+        .with_shadow(SurfaceShadow::None)
+}
 
 /// Resolves palette for `entry` and renders one rounded card face (`w x h`) ready for resting
 /// display or stacked dual-layer relay sliding.
@@ -36,8 +55,22 @@ pub(super) fn render_card_face_for_entry(
         .as_ref()
         .map(|t| &t.background)
         .unwrap_or(&WidgetBackground::SystemGlass);
+    let local_photo = match bg {
+        WidgetBackground::LocalPhoto {
+            path, scrim_alpha, ..
+        } if mode == WidgetRenderMode::FullColor => {
+            state.photo_cache.get(path).map(|px| (px, *scrim_alpha))
+        }
+        _ => None,
+    };
+    let use_dock_material = state.card_style.is_liquid_glass() && local_photo.is_none();
+    let palette_bg = if use_dock_material {
+        &WidgetBackground::SystemGlass
+    } else {
+        bg
+    };
     let palette = resolve_widget_palette_for_style(
-        bg,
+        palette_bg,
         mode,
         state.card_style,
         &entry.widget_id,
@@ -53,13 +86,8 @@ pub(super) fn render_card_face_for_entry(
     } else {
         1.0
     };
-    let face = if let WidgetBackground::LocalPhoto {
-        path, scrim_alpha, ..
-    } = bg
-        && mode == WidgetRenderMode::FullColor
-        && let Some(px) = state.photo_cache.get(path)
-    {
-        let (scrim_top, scrim_bot) = widget_photo_scrim_gradient(*scrim_alpha);
+    let face = if let Some((px, scrim_alpha)) = local_photo {
+        let (scrim_top, scrim_bot) = widget_photo_scrim_gradient(scrim_alpha);
         el().w(w)
             .h(h)
             .radius(outer_r)
@@ -77,74 +105,30 @@ pub(super) fn render_card_face_for_entry(
                     .gradient(scrim_top, scrim_bot),
             )
             .child(el().absolute(0.0, 0.0).size(w, h).child(body))
-    } else if state.card_style.is_liquid_glass() && !state.reduce_transparency {
-        let mut card_surface_style = state.surface_style();
-        match mode {
-            WidgetRenderMode::Clear => card_surface_style.glass_tinted = false,
-            WidgetRenderMode::Tinted => card_surface_style.glass_tinted = true,
-            WidgetRenderMode::FullColor | WidgetRenderMode::Vibrant => {}
-        }
-        let mut material = SurfaceMaterial::card(card_surface_style, state.dark, false)
-            .with_dpi_scale(state.dpi_scale)
-            .with_shadow(SurfaceShadow::None)
-            .with_auto_frosted_fill(true);
-        if !material.is_frosted() {
-            let dark = state.dark;
-            let tint_rgb = palette.effective_bg_rgb;
-            let preserve_atmosphere =
-                mode == WidgetRenderMode::FullColor && !matches!(bg, WidgetBackground::SystemGlass);
-            material = material.map_liquid_spec(|spec| {
-                // Desktop widget cards are 160–340 DIP tall (much larger than the 64 DIP Dock pill),
-                // so gently enrich optical bezel depth & directional rim clarity for crisp Liquid Glass.
-                if let Some(phys) = &mut spec.physical {
-                    phys.bezel_width_pt = phys.bezel_width_pt.max(18.0);
-                    phys.specular_opacity = (phys.specular_opacity * 1.24).clamp(0.0, 1.0);
-                    phys.dispersion = phys.dispersion.max(0.28);
-                }
-                if preserve_atmosphere {
-                    // Preserve subtle atmospheric tint (e.g., Weather sky / Photo palette) while
-                    // keeping full wallpaper refraction visible underneath.
-                    let tint_alpha = if dark { 0.24 } else { 0.20 };
-                    spec.base_fills[2] = (
-                        [
-                            f32::from(tint_rgb[0]) / 255.0,
-                            f32::from(tint_rgb[1]) / 255.0,
-                            f32::from(tint_rgb[2]) / 255.0,
-                            tint_alpha,
-                        ],
-                        macos_optical::FigmaBlendMode::Normal,
-                    );
-                }
-            });
-        }
+    } else if use_dock_material {
+        // Mirror `shell-ui/src/dock.rs` (`build_dock_glass_pill`): render the unmodified
+        // `SurfaceMaterial::dock` background plate as an independent leaf `El`, then layer the
+        // rounded-clipped widget content as a sibling on top.
+        let glass_plate = desktop_widget_surface_material(state, mode).apply(
+            el().key(format!("w{}-e{}-glass-plate", card.card_id, entry.instance_id))
+                .absolute(0.0, 0.0)
+                .size(w, h)
+                .radius(outer_r)
+                .continuous_corners(),
+        );
         let clipped_body = col()
-            .w_full()
-            .h_full()
+            .absolute(0.0, 0.0)
+            .size(w, h)
             .radius(outer_r)
             .continuous_corners()
             .clip_rounded(outer_r)
             .child(body);
-        let base = col()
-            .w(w)
+        el().w(w)
             .h(h)
             .radius(outer_r)
             .continuous_corners()
-            .child(clipped_body);
-        if material.is_frosted() {
-            if state.host_backdrop_unavailable {
-                material.apply(base)
-            } else {
-                material
-                    .with_frosted_fill(frosted_surface_fill(
-                        state.dark,
-                        false,
-                        card_surface_style.glass_tinted,
-                    ))
-                    .apply(base)
-            }
-        } else {
-            material.apply(base)
-        }
+            .child(glass_plate)
+            .child(clipped_body)
     } else {
         col()
             .w(w)

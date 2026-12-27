@@ -479,6 +479,20 @@ fn frosted_glass_and_classic_spec_parameters_and_frost_radius() {
     let lg = LiquidBridgeSpec::liquid_glass(rect_a, 22.0, rect_b, 22.0, 18.0, false, false);
     assert_eq!(lg.frost_radius_pt(), 12.0);
     assert!(lg.needs_backdrop() && lg.needs_pyramid());
+    let lg_custom = lg.with_frost_radius_pt(9.6);
+    assert!((lg_custom.frost_radius_pt() - 9.6).abs() < 1e-5);
+    assert_ne!(lg_custom, lg);
+    assert_eq!(lg_custom.with_frost_radius_pt(0.0).frost_radius_pt(), 12.0);
+    assert_eq!(lg_custom.with_frost_radius_pt(f32::NAN).frost_radius_pt(), 12.0);
+    let lg_rt_custom =
+        LiquidBridgeSpec::liquid_glass(rect_a, 22.0, rect_b, 22.0, 18.0, false, true)
+            .with_frost_radius_pt(9.6);
+    assert_eq!(lg_rt_custom.frost_radius_pt(), 0.0);
+    let lg_dock_tinted = lg_custom.with_dock_glass_optics(true);
+    let lg_dock_clear = lg_custom.with_dock_glass_optics(false);
+    assert!(lg_dock_tinted.dock_optics && lg_dock_tinted.dock_tinted);
+    assert!(lg_dock_clear.dock_optics && !lg_dock_clear.dock_tinted);
+    assert_ne!(lg_dock_tinted, lg_dock_clear);
 
     let fg_light = LiquidBridgeSpec::frosted_glass(rect_a, 22.0, rect_b, 22.0, 18.0, false, false);
     let fg_dark = LiquidBridgeSpec::frosted_glass(rect_a, 22.0, rect_b, 22.0, 18.0, true, false);

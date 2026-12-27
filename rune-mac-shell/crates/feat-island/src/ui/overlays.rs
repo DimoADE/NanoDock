@@ -6,7 +6,7 @@
 //! literals (all colors come from [`IslandPalette`]).
 
 use macos_kit::icons::MacIcon;
-use rune::{Color, Drag, El, Icon, Phase, Shadow, Spring, TextStyle, col, el, icon, row, text};
+use rune::{Color, Drag, El, Icon, Phase, Spring, TextStyle, col, el, icon, row, text};
 use shell_island_core::{IslandAction, IslandAlertBanner, IslandAlertKind};
 
 /// Horizontal drag distance (DIP, left or right) required to swipe-dismiss a floating alert banner.
@@ -15,9 +15,10 @@ pub const ISLAND_ALERT_SWIPE_DISMISS_DIP: f32 = 56.0;
 use shell_ui::colors::IslandPalette;
 use nano_i18n::UiLocale;
 
+use super::capsule::island_surface_chrome_styled;
 use super::host_handlers::{island_drag, island_hover, island_press};
 use super::motion_effects::apply_island_press;
-use super::state::{IslandPhase, NanoIslandState};
+use super::state::{IslandPhase, IslandStyleMode, NanoIslandState};
 
 /// Returns `true` when `s.hub.active_alert` holds a high-priority banner (such as an OTP
 /// verification code or meeting reminder) that should pierce auto-avoidance.
@@ -44,6 +45,7 @@ pub fn should_render_compact_banner(alert: &IslandAlertBanner) -> bool {
     )
 }
 
+#[cfg(test)]
 #[inline]
 fn effective_surface_dark(s: &NanoIslandState) -> bool {
     s.effective_dark() && !s.config.style_mode.is_cream_warm()
@@ -81,22 +83,38 @@ pub fn render_alert_banner_sized(
 }
 
 fn banner_shell(
+    s: &NanoIslandState,
     key: &'static str,
     embedded: bool,
     border_color: Color,
     radius: f32,
-    dark: bool,
     palette: &IslandPalette,
 ) -> El {
     let base = row().key(key).w_full().gap(10.0).center_y().motion(Spring::NONE);
     if embedded {
         return base.px(4.0).py(4.0);
     }
-    base.px(12.0).py(9.0)
-        .radius(radius).continuous_corners()
-        .fill(palette.surface_bg)
-        .border(1.0, border_color)
-        .box_shadow(Shadow::core_animation(0.0, 6.0, 18.0, Color::BLACK.alpha(if dark { 0.34 } else { 0.16 })))
+    let styled = island_surface_chrome_styled(
+        base.px(12.0).py(9.0),
+        s.config.style_mode,
+        s.effective_dark(),
+        s.reduce_transparency,
+        s.glass_tinted,
+        Some(s.blur_percent),
+        s.low_cost_igpu,
+        radius,
+        palette,
+    );
+    if s.reduce_transparency
+        || matches!(
+            s.config.style_mode,
+            IslandStyleMode::Classic | IslandStyleMode::CreamWarm
+        )
+    {
+        styled.border(1.0, border_color)
+    } else {
+        styled
+    }
 }
 
 fn hover_corner_dismiss_button(
@@ -307,7 +325,7 @@ fn render_otp_banner(
         .child(action_cue(copy_text, Some(&MacIcon::COPY_DOC), accent).key("island-otp-copy-btn"));
 
     let embedded = s.phase == IslandPhase::Expanded;
-    banner_shell("island-banner-otp", embedded, accent.alpha(0.65), 18.0, effective_surface_dark(s), palette)
+    banner_shell(s, "island-banner-otp", embedded, accent.alpha(0.65), 18.0, palette)
         .child(apply_island_press(clickable_body, s))
         .child(dismiss_button(s, alert.id.clone(), s.locale, palette))
 }
@@ -333,9 +351,17 @@ fn render_input_hud_pill(
     pill = if embedded {
         pill.w_full().px(4.0).py(3.0)
     } else {
-        pill.px(12.0).py(6.0).radius(16.0).continuous_corners()
-            .fill(palette.surface_bg).border(1.0, palette.surface_border)
-            .box_shadow(Shadow::core_animation(0.0, 4.0, 12.0, Color::BLACK.alpha(if effective_surface_dark(s) { 0.28 } else { 0.12 })))
+        island_surface_chrome_styled(
+            pill.px(12.0).py(6.0),
+            s.config.style_mode,
+            s.effective_dark(),
+            s.reduce_transparency,
+            s.glass_tinted,
+            Some(s.blur_percent),
+            s.low_cost_igpu,
+            16.0,
+            palette,
+        )
     };
     pill = pill
         .child(icon(glyph, 13.0).color(accent))
@@ -446,7 +472,7 @@ fn render_standard_alert(
                 | IslandAlertKind::AiAgentApproval
                 | IslandAlertKind::HealthReminder
         );
-    let mut shell = banner_shell("island-banner-alert", embedded, border, 16.0, effective_surface_dark(s), palette)
+    let mut shell = banner_shell(s, "island-banner-alert", embedded, border, 16.0, palette)
         .child(
             el().key("island-alert-icon-badge").size(22.0, 22.0).center()
                 .child(icon(vis.glyph, 16.0).color(vis.accent)),

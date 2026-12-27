@@ -673,6 +673,7 @@ impl DailyService {
                     guard.selected_year = *year;
                     guard.selected_month = clamped_month;
                     guard.selected_day = (*day).clamp(1, max_day);
+                    guard.calendar_view_mode = 1;
                     guard.selected_event_id = None;
                     mutated = true;
                 }

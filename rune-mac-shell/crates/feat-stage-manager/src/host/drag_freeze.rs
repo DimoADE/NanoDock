@@ -22,13 +22,16 @@ use crate::ui::{
 use shell_win32::MinAnimateSuppressor;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowPlacement, IsZoomed, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetWindowPos, ShowWindow, WINDOWPLACEMENT,
+    GetCursorPos, GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOWPLACEMENT,
 };
 
 use super::bus::rect_phys_to_dip;
 use super::drag_overlay::{DragIntent, classify_drag_intent_at_start};
-use super::filter::{SingleProbe, probe_single_window, query_extended_or_window_rect};
+use super::filter::{
+    SingleProbe, probe_single_window, query_extended_or_window_rect,
+    query_window_normal_screen_rect_px,
+};
 use super::service::{OrchestratorState, snapshot_own_hwnds};
 use super::service_events::{
     apply_effects, handle_win_show, monitor_for_phys_point,
@@ -252,25 +255,23 @@ pub(super) fn handle_move_size_start(st: &mut OrchestratorState, hwnd: isize) {
         length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
         ..Default::default()
     };
-    let orig_normal_rect_px = if unsafe { IsZoomed(raw_hwnd).as_bool() }
-        && unsafe { GetWindowPlacement(raw_hwnd, &mut wp) }.is_ok()
+    let mut raw_rc = windows::Win32::Foundation::RECT::default();
+    let fallback_outer_px = if unsafe { GetWindowRect(raw_hwnd, &mut raw_rc) }.is_ok()
         && !is_minimized_or_sentinel_rect(
             false,
-            (
-                wp.rcNormalPosition.left,
-                wp.rcNormalPosition.top,
-                wp.rcNormalPosition.right,
-                wp.rcNormalPosition.bottom,
-            ),
+            (raw_rc.left, raw_rc.top, raw_rc.right, raw_rc.bottom),
         ) {
-        (
-            wp.rcNormalPosition.left,
-            wp.rcNormalPosition.top,
-            wp.rcNormalPosition.right,
-            wp.rcNormalPosition.bottom,
-        )
+        (raw_rc.left, raw_rc.top, raw_rc.right, raw_rc.bottom)
     } else {
         (rc.left, rc.top, rc.right, rc.bottom)
+    };
+    let orig_normal_rect_px = if unsafe { IsZoomed(raw_hwnd).as_bool() }
+        && unsafe { GetWindowPlacement(raw_hwnd, &mut wp) }.is_ok()
+        && let Some(screen_normal) = query_window_normal_screen_rect_px(raw_hwnd, &wp, None)
+    {
+        screen_normal
+    } else {
+        fallback_outer_px
     };
 
     let drop_zones: Vec<MonitorDropZonePrecomputed> = st
@@ -442,9 +443,9 @@ pub(super) fn handle_move_size_end(st: &mut OrchestratorState, hwnd: isize) {
         && let Some(ref ext) = ext_opt
     {
         let orig = ext.orig_normal_rect_px;
+        let raw_h = HWND(hwnd as *mut c_void);
         let _min_sup = MinAnimateSuppressor::acquire();
         unsafe {
-            let raw_h = HWND(hwnd as *mut c_void);
             let _ = ShowWindow(raw_h, SW_SHOWNORMAL);
             let _ = SetWindowPos(
                 raw_h,
@@ -456,12 +457,32 @@ pub(super) fn handle_move_size_end(st: &mut OrchestratorState, hwnd: isize) {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
-        let normal_dip = rect_phys_to_dip(orig.0, orig.1, orig.2, orig.3, scale);
+        let vis_after = query_extended_or_window_rect(raw_h);
+        let vis_px = if !is_minimized_or_sentinel_rect(
+            false,
+            (vis_after.left, vis_after.top, vis_after.right, vis_after.bottom),
+        ) {
+            (vis_after.left, vis_after.top, vis_after.right, vis_after.bottom)
+        } else {
+            orig
+        };
+        let normal_dip = rect_phys_to_dip(vis_px.0, vis_px.1, vis_px.2, vis_px.3, scale);
         final_rect_dip = normal_dip;
         if let Some(ctx) = st.engine.move_contexts.get_mut(&hwnd) {
             ctx.pre_drag_rect_dip = normal_dip;
         }
-        st.saved_desk_rect_px.insert(hwnd, orig);
+        st.saved_desk_rect_px.insert(hwnd, vis_px);
+    } else {
+        let raw_h = HWND(hwnd as *mut c_void);
+        if !unsafe { IsIconic(raw_h).as_bool() } {
+            st.cloaks
+                .record_maximized_state(hwnd, unsafe { IsZoomed(raw_h).as_bool() });
+            let cur_vis = query_extended_or_window_rect(raw_h);
+            let px = (cur_vis.left, cur_vis.top, cur_vis.right, cur_vis.bottom);
+            if !is_minimized_or_sentinel_rect(false, px) {
+                st.saved_desk_rect_px.insert(hwnd, px);
+            }
+        }
     }
     if in_snap_band
         && !is_resizing

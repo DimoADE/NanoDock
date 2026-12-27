@@ -94,6 +94,7 @@ mod enabled {
             size_px: (i32, i32),
             lens_rect: Option<[i32; 4]>,
             active: bool,
+            allow_screenshots: bool,
         ) {
             self.0.sync_wallpaper_only_with_lens(
                 hwnd,
@@ -101,6 +102,7 @@ mod enabled {
                 size_px,
                 lens_rect,
                 active,
+                allow_screenshots,
             );
         }
 

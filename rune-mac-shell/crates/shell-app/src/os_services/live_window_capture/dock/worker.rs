@@ -123,8 +123,9 @@ impl BackdropCapture {
     }
 
     /// Synchronizes a wallpaper-only desktop surface (such as Desktop Widgets) that sits below
-    /// all normal/fullscreen windows: never uses `Source::Monitor` and never captures overlying
-    /// application windows.
+    /// all normal/fullscreen windows: static wallpapers read directly from `IDesktopWallpaper`,
+    /// while live wallpaper engines may use unobstructed `Source::Monitor` when
+    /// `allow_screenshots == false` and no external window overlaps `lens`.
     pub(crate) fn sync_wallpaper_only_with_lens(
         &mut self,
         hwnd: isize,
@@ -132,8 +133,9 @@ impl BackdropCapture {
         size: (i32, i32),
         lens: Option<[i32; 4]>,
         visible: bool,
+        allow_screenshots: bool,
     ) {
-        self.sync_internal(hwnd, pos, size, lens, visible, true, true);
+        self.sync_internal(hwnd, pos, size, lens, visible, allow_screenshots, true);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -155,8 +157,8 @@ impl BackdropCapture {
         ]);
         let active = visible && size.0 > 0 && size.1 > 0;
         let mut effective_allow_screenshots =
-            if wallpaper_only || allow_screenshots || !active || hwnd == 0 {
-                wallpaper_only || allow_screenshots
+            if allow_screenshots || !active || hwnd == 0 {
+                allow_screenshots
             } else {
                 // Use a direct Win32 check on initial affinity acquisition (or HWND change) so a
                 // newly attached virtual/remote display adapter never receives
@@ -169,7 +171,7 @@ impl BackdropCapture {
                 resolve_effective_allow_screenshots(allow_screenshots, on_virtual)
             };
 
-        if active && !wallpaper_only && !effective_allow_screenshots && hwnd != 0 {
+        if active && !effective_allow_screenshots && hwnd != 0 {
             if self.exclusion.as_ref().map(|e| e.0) != Some(hwnd) {
                 drop(self.exclusion.take());
                 match Exclusion::apply(hwnd) {

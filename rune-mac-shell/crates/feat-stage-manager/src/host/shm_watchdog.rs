@@ -26,9 +26,10 @@ use windows::Win32::System::Threading::{
     SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetWindowLongPtrW, IsWindow, LWA_ALPHA, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WS_EX_LAYERED,
+    GWL_EXSTYLE, GetWindowLongPtrW, GetWindowPlacement, IsWindow, LWA_ALPHA, SW_SHOWMAXIMIZED,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT,
+    WPF_RESTORETOMAXIMIZED, WS_EX_LAYERED,
 };
 use windows::core::{HSTRING, PWSTR};
 
@@ -385,7 +386,18 @@ fn restore_single_cloaked_hwnd(raw_hwnd: isize, orig_ex_style: i32, flags: u32, 
             );
         }
         if (flags & CLOAK_FLAG_MINIMIZED) != 0 {
-            let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+            let mut wp = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            let cmd = if GetWindowPlacement(hwnd, &mut wp).is_ok()
+                && (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0
+            {
+                SW_SHOWMAXIMIZED
+            } else {
+                SW_SHOWNOACTIVATE
+            };
+            let _ = ShowWindowAsync(hwnd, cmd);
         }
         if (flags & CLOAK_FLAG_HAD_LAYERED) != 0 {
             let alpha = (lwa_packed & 0xFF) as u8;

@@ -177,8 +177,14 @@ pub(super) fn sync_wgc_tiers(st: &mut OrchestratorState, now: Instant) {
     st.wgc.set_thumbnails_enabled(true);
     let mut active_stage_hwnds = Vec::new();
     let mut sidebar_groups: Vec<(bool, &[isize])> = Vec::new();
+    let mut frozen_preserve_hwnds = Vec::new();
     for m in &st.topo {
         if is_monitor_fullscreen(st, m) {
+            super::thumb_fallback::collect_fullscreen_preserved_wgc_hwnds(
+                st,
+                &m.device,
+                &mut frozen_preserve_hwnds,
+            );
             continue;
         }
         let Some(ws) = st.engine.workspaces.get(&m.device) else {
@@ -197,12 +203,16 @@ pub(super) fn sync_wgc_tiers(st: &mut OrchestratorState, now: Instant) {
         }
     }
     let in_flight_hwnds = st.flights.flights.iter().map(|f| f.hwnd);
-    let (tiers, full_res_retain) = plan_wgc_tiers(
+    let (mut tiers, mut full_res_retain) = plan_wgc_tiers(
         active_stage_hwnds,
         sidebar_groups,
         in_flight_hwnds,
         st.engine.config.live_thumbnails,
     );
+    for h in frozen_preserve_hwnds {
+        tiers.entry(h).or_insert(WgcThrottleTier::Frozen);
+        full_res_retain.insert(h);
+    }
     st.wgc
         .sync_desired_windows(&st.gpu, &tiers, &full_res_retain, now);
     super::thumb_fallback::schedule_missing_sidebar_thumbnails(st, now);
@@ -785,9 +795,17 @@ fn append_flight_draws(
             fw.arc_amp,
             fw.finished_committed,
         );
-        let (srv, has_thumbnail) = match st.wgc.flight_srv(fw.hwnd) {
-            Some((live_srv, _is_full)) => (live_srv, true),
-            None => (fw.srv.clone(), fw.has_thumbnail),
+        let (srv, has_thumbnail) = if super::thumb_fallback::should_lock_landed_flight_srv(
+            fw.is_incoming,
+            fw.finished_committed,
+            fw.has_full_res,
+        ) {
+            (fw.srv.clone(), fw.has_thumbnail)
+        } else {
+            match st.wgc.flight_srv(fw.hwnd) {
+                Some((live_srv, is_full)) if is_full || !fw.has_full_res => (live_srv, true),
+                _ => (fw.srv.clone(), fw.has_thumbnail),
+            }
         };
         cards_cmd.push(StageCardDrawCmd {
             pose: phys.pose,
@@ -858,15 +876,18 @@ pub(super) fn is_monitor_sidebar_occluded_live(
             continue;
         }
         if unsafe { IsZoomed(h).as_bool() } {
+            st.cloaks.record_maximized_state(hwnd, true);
             if let Some(rec) = st.engine.windows.get_mut(&hwnd) {
                 rec.desktop_rect_dip = m.work_rect_dip;
             }
             return true;
         }
+        st.cloaks.record_maximized_state(hwnd, false);
         let rc = query_extended_or_window_rect(h);
         let px = (rc.left, rc.top, rc.right, rc.bottom);
         if !is_minimized_or_sentinel_rect(false, px) {
             let dip = rect_phys_to_dip(px.0, px.1, px.2, px.3, scale);
+            st.saved_desk_rect_px.insert(hwnd, px);
             if let Some(rec) = st.engine.windows.get_mut(&hwnd) {
                 rec.desktop_rect_dip = rect_phys_to_dip(
                     px.0,

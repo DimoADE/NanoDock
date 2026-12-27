@@ -499,15 +499,7 @@ fn build_dock_app(
             // Sync hover hit snapshot & optical state outside `dock_compositor.lock()`.
             if let Some((runtime, want_igpu, want_bd_unavail)) = runtime_sync {
                 runtime.sync_dock_live_hit_snapshot(&rt.state);
-                if runtime.set_low_cost_igpu(want_igpu) {
-                    runtime.windows.popover_handle.update(move |st, _| st.set_low_cost_igpu(want_igpu));
-                }
-                if rt.state.low_cost_igpu != want_igpu || rt.state.host_backdrop_unavailable != want_bd_unavail {
-                    runtime.windows.dock_handle.update(move |st, _| {
-                        st.low_cost_igpu = want_igpu;
-                        st.host_backdrop_unavailable = want_bd_unavail;
-                    });
-                }
+                runtime.sync_detected_optical_flags(&rt.state, want_igpu, want_bd_unavail);
             }
             if startup_metrics::global().on_dock_frame_presented()
                 == startup_metrics::StartupHandoffAction::TriggerDeferredHideAndBootstrap

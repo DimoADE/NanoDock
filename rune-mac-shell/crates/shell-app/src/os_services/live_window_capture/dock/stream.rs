@@ -320,7 +320,14 @@ fn run_monitor_stream(
             recv(rig.closed) -> _ => return Err("display capture closed".into()),
             recv(io.win_events) -> ev => {
                 if let Ok(first) = ev {
-                    let (_, saw_move) = drain_win_events(first, io.win_events);
+                    let (saw_zorder, saw_move) = drain_win_events(first, io.win_events);
+                    if target.wallpaper_only
+                        && (saw_zorder || saw_move)
+                        && Source::resolve(target) != Some(Source::Monitor)
+                    {
+                        io.surface.clear();
+                        return Ok(StreamExit::Update(Some(target)));
+                    }
                     if saw_move || is_drag_active() {
                         motion_until = Instant::now() + MOTION_TAIL;
                         earliest = Instant::now();
@@ -345,7 +352,14 @@ fn run_monitor_stream(
                 recv(rig.closed) -> _ => return Err("display capture closed".into()),
                 recv(io.win_events) -> ev => {
                     if let Ok(first) = ev {
-                        let (_, saw_move) = drain_win_events(first, io.win_events);
+                        let (saw_zorder, saw_move) = drain_win_events(first, io.win_events);
+                        if target.wallpaper_only
+                            && (saw_zorder || saw_move)
+                            && Source::resolve(target) != Some(Source::Monitor)
+                        {
+                            io.surface.clear();
+                            return Ok(StreamExit::Update(Some(target)));
+                        }
                         if saw_move || is_drag_active() {
                             motion_until = Instant::now() + MOTION_TAIL;
                             apply_rate_mode(&rig.session, &mut mode, RateMode::Realtime);
@@ -389,6 +403,10 @@ fn run_monitor_stream(
         {
             return Err(err);
         }
+        if target.wallpaper_only && Source::resolve(target) != Some(Source::Monitor) {
+            io.surface.clear();
+            return Ok(StreamExit::Update(Some(target)));
+        }
         let src_tex = frame.texture()?;
         if serial == 0 && !check_frame_region_has_alpha(&rig.device, &rig.context, &src_tex, crop) {
             continue;
@@ -413,7 +431,7 @@ pub(super) fn stream(
         win_events,
         surface,
     };
-    if target.allow_screenshots {
+    if !matches!(source, Source::Monitor) {
         return run_persistent_window_compositor(target, io);
     }
     match source.open(target)? {
