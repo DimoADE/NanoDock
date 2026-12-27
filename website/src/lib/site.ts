@@ -1,6 +1,6 @@
 export const SITE = {
   name: "NanoDock",
-  fallbackVersion: "v0.3.1",
+  fallbackVersion: "v0.3.2",
   repoOwner: "DimoADE",
   repoName: "NanoDock",
   github: "https://github.com/DimoADE/NanoDock",

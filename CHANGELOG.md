@@ -4,6 +4,64 @@ All notable changes to **NanoDock (`rune-mac-shell`)** are documented in this fi
 
 ---
 
+## [v0.3.2] - 2026-12-27
+
+# NanoDock v0.3.2 发布公告
+
+## 重大升级与重点修复
+
+- **桌面小组件全面重构（液态玻璃一致性、原地编辑与独立设置窗口）**：
+  - **统一液态玻璃光学质感**：桌面小组件全面对齐 Dock 栏的液态玻璃材质与边缘透镜折射效果，并同步支持亮色、暗色与 Reduce Transparency 视觉降级模式。
+  - **独立小组件设置中心**：新增独立桌面小组件设置窗口（对标 NanoDock 总设置窗口的双栏导航设计），按当前桌面组件自动组合页签，将低频配置与卡片高频操作清晰分离。
+  - **内置小组件功能性与原地可编辑性升级**：修复剪贴板快捷翻译链路；升级行情观察小组件（支持美股 / A 股切换、板块与自选股票代码配置）；今日待办与快速备忘录支持在卡片上直接进行增删查改（含内置行内编辑器与实例级独立 KV 存储）；修复今日待办中号 / 大号卡片右侧编辑与删除按钮被长标题挤出边缘裁剪的问题。
+- **NanoIsland 灵动岛键盘输入、动效与生态增强**：
+  - 修复灵动岛内「日程」与「待办」页面输入框无法正常键入文字和创建条目的焦点与输入路由问题。
+  - 升级 NanoIsland 灵动岛动效系统与液态桥接（Liquid Bridge）过渡表现，新增天气视觉卡片与 NanoPet 桌面宠物，优化邮件 OTP 与 IM 感知能力，并在空闲 30 秒后自动收缩画布降低常驻显存占用。
+- **控制中心、通知中心与全屏启动台（Launchpad）流畅度与稳定性修复**：
+  - **浅色模式完整适配**：修复控制中心与通知中心在浅色主题下强行使用深色极性的问题，补齐 `CenterMist` 浅色着色与主题切换即时刷新。
+  - **彻底消除通知中心卡死与死锁**：将 Win32 窗口、DPI、`CenterMist` 与失焦守卫操作移出 `PopoverController` 互斥锁，改为独立 STA 线程提取 Shell 图标、WinRT 通知超时 + SQLite 兜底及异步持久化。
+  - **全屏启动台丝滑翻页**：采用容器级平移弹簧与轻量原生玻璃表面，提前初始化窗口尺寸避免重复 SwapChain 重建，复用热图标句柄并预加载下一页内容，显著消除打开与翻页卡顿。
+- **微内核架构演进、内存显存大瘦身与独立工具进程（`nanodock-tools.exe`）**：
+  - 完成 Northstar 微内核与 9 大垂直特性 Crate 解耦（`nano-i18n`、`nano-shell-api`、`nano-shell-core`、`nanodock-app` 及 `feat-*` 系列），`NanoDock.exe` 内嵌图标、版本元数据与 Per-Monitor V2 DPI 清单。
+  - 落地三阶段内存/显存优化：进程级共享多线程 `ID3D11Device`、台前调度 30s 与启动台 60s 空闲 GPU 释放、桌面小组件紧致 Union AABB 裁剪与 20s 遮挡休眠、脚本 VM 休眠与 LRU 缓存、图标像素表去重。
+  - 新增独立按需工具进程 **`nanodock-tools.exe`**（已集成到安装包与便携包），将重型工具与常驻桌面壳进程解耦，关闭后即时归还内存。
+
+## 下载与校验
+
+- **Windows 安装版（推荐）**：`NanoDock-v0.3.2-x64-Setup.exe`
+- **绿色便携版**：`NanoDock-v0.3.2-x64-portable.zip`
+- **完整性校验**：`SHA256SUMS.txt` / `latest.json`
+
+---
+
+# NanoDock v0.3.2 Release Notes
+
+## Major Highlights & Bug Fixes
+
+- **Desktop Widgets Overhaul (Liquid Glass Parity, Inline Editing & Unified Settings)**:
+  - **Dock-Matched Liquid Glass Optics**: Aligned desktop widget cards with the Dock's liquid glass material and edge lens refraction pipeline across Light, Dark, and Reduce Transparency modes.
+  - **Standalone Widget Settings Window**: Added a dedicated desktop widget settings window modeled after NanoDock's main Preferences shell, grouping active desktop widgets into sidebar pages so low-frequency settings stay separated from daily card interactions.
+  - **Widget Functionality & Inline Editing**: Repaired Clipboard Quick Translate; upgraded Stocks & Crypto with US/A-share switching, sector filtering, and custom watchlists; added direct on-card CRUD editing (inline editor + instance-scoped KV storage) for Today's Todos and Quick Notes; and fixed trailing Edit/Delete buttons overflowing out of Medium/Large Todo cards.
+- **NanoIsland Keyboard Input, Motion & Companion Upgrades**:
+  - Fixed keyboard focus and text input routing in NanoIsland's Calendar and Todos pages so new events and tasks can be typed and created reliably.
+  - Upgraded NanoIsland's motion engine and liquid-bridge canvas transitions, added the weather visual card and NanoPet companion, refined mail OTP & IM sensing, and introduced 30s idle canvas shrinking to reduce resident VRAM.
+- **Control Center, Notification Center & Launchpad Stability and Performance**:
+  - **Light Theme Parity**: Removed forced-dark overrides in Control Center and Notification Center, adding light-mode `CenterMist` tinting and instant theme-switch backdrop refresh.
+  - **Eliminated Notification Center Hangs & Deadlocks**: Moved Win32 window, DPI, `CenterMist`, and outside-click dismiss operations outside `PopoverController` locks, routed Shell icon extraction to a dedicated STA worker, bounded WinRT notification waits with SQLite fallback, and persisted dismissals asynchronously.
+  - **Stutter-Free Fullscreen Launchpad**: Switched paging to container-level spring translation with lightweight native glass surfaces, initialized fullscreen dimensions prior to `show()`, preserved warm icon texture handles across releases, and added next-page hydration lookahead.
+- **Microkernel Architecture, Memory Footprint Reduction & Out-of-Process Tools (`nanodock-tools.exe`)**:
+  - Completed the Northstar microkernel decomposition (`nano-i18n`, `nano-shell-api`, `nano-shell-core`, `nanodock-app`, and 9 vertical `feat-*` crates) with embedded app icon, version info, and Per-Monitor V2 manifest on `NanoDock.exe`.
+  - Delivered Phase 1–3 RAM & VRAM reductions: process-wide shared BGRA `ID3D11Device`, idle GPU release for Stage Manager (30s) and Launchpad (60s), tight Union AABB widget surfaces with 20s occlusion parking, widget VM hibernation + LRU cache, and shared icon payload deduplication.
+  - Shipped the on-demand out-of-process tool binary **`nanodock-tools.exe`** (bundled in both installer and portable archives) so heavy tools reclaim memory immediately on exit.
+
+## Artifacts
+
+- **Windows Installer (Recommended)**: `NanoDock-v0.3.2-x64-Setup.exe`
+- **Portable Archive**: `NanoDock-v0.3.2-x64-portable.zip`
+- **Checksums & Update Manifest**: `SHA256SUMS.txt`, `latest.json`
+
+---
+
 ## [v0.3.1] - 2026-12-25
 
 # NanoDock v0.3.1 发布公告

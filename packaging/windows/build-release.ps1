@@ -11,7 +11,7 @@
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File packaging\windows\build-release.ps1
-    powershell -ExecutionPolicy Bypass -File packaging\windows\build-release.ps1 -Version v0.3.1
+    powershell -ExecutionPolicy Bypass -File packaging\windows\build-release.ps1 -Version v0.3.2
     powershell -ExecutionPolicy Bypass -File packaging\windows\build-release.ps1 -Profile shell-only
     powershell -ExecutionPolicy Bypass -File packaging\windows\build-release.ps1 -SkipBuild -BinDir rune-mac-shell\target\release-verify\release
 #>
