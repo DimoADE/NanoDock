@@ -65,8 +65,10 @@ fn render_connectivity_circle(
         palette::circle_hover_border(ctx.dark)
     } else if spec.active {
         Color::WHITE.alpha(0.16)
+    } else if ctx.dark {
+        Color::WHITE.alpha(0.08)
     } else {
-        Color::WHITE.alpha(if ctx.dark { 0.08 } else { 0.12 })
+        Color::BLACK.alpha(0.08)
     };
     let circle_scale = if circle_pressed && !ctx.reduce_motion {
         CC_CIRCLE_PRESS_SCALE

@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use shell_win32::{
     ActionCenterToastDetail, filetime_to_unix_secs, friendly_app_name_from_primary_id,
@@ -12,10 +14,15 @@ use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
 };
 use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, UserNotification};
+use windows_collections::IVectorView;
+use windows_core::AgileReference;
 
 use super::super::thread_pool::{MtaComGuard, submit_mta, submit_mta_single_flight};
-use super::dismiss_store::{dismiss_store, filter_with_dismiss_store};
-use super::icons::resolve_notification_icon_on_mta;
+use super::dismiss_store::{
+    clear_all_and_persist_async, dismiss_group_and_persist_async, dismiss_one_and_persist_async,
+    dismiss_store, filter_with_dismiss_store,
+};
+use super::icons::resolve_notification_icon_on_mta_with_sta_budget;
 use super::types::{
     MAX_NOTIFICATION_ITEMS, NotificationDataSource, SystemNotificationItem,
     SystemNotificationsSnapshot, canonical_group_key, compute_icon_key, split_title_and_body,
@@ -32,9 +39,35 @@ static NOTIFICATIONS_BUSY: AtomicBool = AtomicBool::new(false);
 /// an older in-flight refresh can never clobber a newer user dismissal.
 static NOTIFICATION_MUTATION_EPOCH: AtomicU64 = AtomicU64::new(1);
 
+/// Hard upper bound for awaiting WinRT `UserNotificationListener::GetNotificationsAsync` so a
+/// stalled WPN broker can never wedge `NOTIFICATIONS_BUSY` forever.
+const WINRT_GET_NOTIFICATIONS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Per-refresh total budget for STA Shell COM fallback icon extraction across all uncached items.
+const NOTIFICATION_BATCH_STA_ICON_BUDGET: Duration = Duration::from_secs(3);
+
+pub(super) fn recv_with_timeout_or_cancel<T, F>(
+    rx: &mpsc::Receiver<T>,
+    timeout: Duration,
+    on_timeout: F,
+) -> Option<T>
+where
+    F: FnOnce(),
+{
+    match rx.recv_timeout(timeout) {
+        Ok(val) => Some(val),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            on_timeout();
+            None
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+    }
+}
+
 fn parse_user_notification(
     notif: &UserNotification,
     db_enrichment: &HashMap<u32, ActionCenterToastDetail>,
+    sta_deadline: Instant,
 ) -> Option<SystemNotificationItem> {
     let id = notif.Id().ok()?;
     let creation_filetime = notif
@@ -115,13 +148,15 @@ fn parse_user_notification(
 
     let group_key = canonical_group_key(&app_id, &app_name);
     let icon_key = compute_icon_key(logo_override_path.as_deref(), &group_key);
-    let icon_rgba = resolve_notification_icon_on_mta(
+    let remaining_sta = sta_deadline.saturating_duration_since(Instant::now());
+    let icon_rgba = resolve_notification_icon_on_mta_with_sta_budget(
         &icon_key,
         logo_override_path.as_deref(),
         None,
         display_info.as_ref(),
         &app_id,
         parent_id.as_deref(),
+        remaining_sta,
     );
 
     Some(SystemNotificationItem {
@@ -153,11 +188,29 @@ pub fn read_system_notifications_on_mta() -> Option<Vec<SystemNotificationItem>>
     if listener.GetAccessStatus().ok()? != UserNotificationListenerAccessStatus::Allowed {
         return None;
     }
-    let collection = listener
+    let op = listener
         .GetNotificationsAsync(NotificationKinds::Toast)
-        .ok()?
-        .join()
         .ok()?;
+    let (tx, rx) =
+        mpsc::sync_channel::<windows_core::Result<AgileReference<IVectorView<UserNotification>>>>(
+            1,
+        );
+    if op
+        .when(move |res| {
+            let mapped = res.and_then(|col| AgileReference::new(&col));
+            let _ = tx.try_send(mapped);
+        })
+        .is_err()
+    {
+        let _ = op.Cancel();
+        return None;
+    }
+    let collection = recv_with_timeout_or_cancel(&rx, WINRT_GET_NOTIFICATIONS_TIMEOUT, || {
+        let _ = op.Cancel();
+    })?
+    .ok()?
+    .resolve()
+    .ok()?;
     let count = collection.Size().unwrap_or(0);
 
     // Enrich with `wpndatabase.db` metadata (`launch`, `activationType`, `attribution`, `IconUri`).
@@ -167,10 +220,11 @@ pub fn read_system_notifications_on_mta() -> Option<Vec<SystemNotificationItem>>
             .map(|rec| (rec.id, rec))
             .collect();
 
+    let sta_deadline = Instant::now() + NOTIFICATION_BATCH_STA_ICON_BUDGET;
     let mut items = Vec::with_capacity((count as usize).min(MAX_NOTIFICATION_ITEMS));
     for idx in 0..count {
         if let Ok(notif) = collection.GetAt(idx)
-            && let Some(parsed) = parse_user_notification(&notif, &db_enrichment)
+            && let Some(parsed) = parse_user_notification(&notif, &db_enrichment, sta_deadline)
         {
             items.push(parsed);
         }
@@ -203,6 +257,7 @@ pub fn read_system_notifications_snapshot_on_mta() -> SystemNotificationsSnapsho
         .unwrap_or_else(|e| e.into_inner())
         .clone();
 
+    let sta_deadline = Instant::now() + NOTIFICATION_BATCH_STA_ICON_BUDGET;
     let mut items = Vec::with_capacity(db_items.len().min(MAX_NOTIFICATION_ITEMS));
     for rec in db_items {
         let group_key = canonical_group_key(&rec.app_id, &rec.app_name);
@@ -210,13 +265,15 @@ pub fn read_system_notifications_snapshot_on_mta() -> SystemNotificationsSnapsho
             continue;
         }
         let icon_key = compute_icon_key(rec.logo_override_path.as_deref(), &group_key);
-        let icon_rgba = resolve_notification_icon_on_mta(
+        let remaining_sta = sta_deadline.saturating_duration_since(Instant::now());
+        let icon_rgba = resolve_notification_icon_on_mta_with_sta_budget(
             &icon_key,
             rec.logo_override_path.as_deref(),
             None,
             None,
             &rec.app_id,
             rec.parent_id.as_deref(),
+            remaining_sta,
         );
         items.push(SystemNotificationItem {
             id: rec.id,
@@ -268,20 +325,17 @@ pub fn refresh_system_notifications_async(
     })
 }
 
-/// Dismisses one toast notification by `id` asynchronously on MTA (updating persistent
-/// [`super::NotificationDismissStore`] immediately, attempting WinRT `RemoveNotification`, and
-/// reconciling without ever bouncing the dismissed item back).
+/// Dismisses one toast notification by `id` asynchronously on MTA (updating in-memory
+/// [`super::NotificationDismissStore`] immediately with async background disk flush, attempting
+/// WinRT `RemoveNotification`, and reconciling without ever bouncing the dismissed item back).
 pub fn dismiss_system_notification_async(
     id: u32,
     on_done: impl FnOnce(SystemNotificationsSnapshot) + Send + 'static,
 ) {
     let epoch = NOTIFICATION_MUTATION_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
-    // Update the persistent dismiss store synchronously before returning so any concurrent refresh
-    // immediately respects this dismissal.
-    dismiss_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .dismiss_one(id);
+    // Update the in-memory dismiss store synchronously (0 disk I/O on caller/UI thread) and flush
+    // to disk asynchronously on MTA so concurrent refreshes immediately respect this dismissal.
+    dismiss_one_and_persist_async(id);
     prune_wpn_history_one(id);
 
     submit_mta(move || {
@@ -307,10 +361,7 @@ pub fn dismiss_system_notification_group_async(
     on_done: impl FnOnce(SystemNotificationsSnapshot) + Send + 'static,
 ) {
     let epoch = NOTIFICATION_MUTATION_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
-    dismiss_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .dismiss_group(&group_key, &ids, max_filetime);
+    dismiss_group_and_persist_async(&group_key, &ids, max_filetime);
     prune_wpn_history_group(&group_key, &ids);
 
     submit_mta(move || {
@@ -343,10 +394,7 @@ pub fn clear_all_system_notifications_async(
     on_done: impl FnOnce(SystemNotificationsSnapshot) + Send + 'static,
 ) {
     let epoch = NOTIFICATION_MUTATION_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
-    dismiss_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear_all(&current_ids, max_filetime);
+    clear_all_and_persist_async(&current_ids, max_filetime);
     clear_wpn_history();
 
     submit_mta(move || {

@@ -80,6 +80,7 @@ jobs:
           cargo test -p nano-shell-api
           cargo test -p nano-shell-core
           cargo test -p nanodock-app
+          cargo test -p nanodock-tools
           cargo test -p feat-archive
           cargo test -p feat-appmgr
           cargo test -p feat-capture
@@ -113,6 +114,7 @@ jobs:
           cargo test -p shell-app --lib state::tests::runtime::
           cargo check -p shell-app --no-default-features
           cargo check -p nanodock-app --no-default-features
+          cargo check -p nanodock-app --no-default-features --features shell-only
           cargo check -p nanodock-app --no-default-features --features full
 
       - name: Run macos-optical CPU/layout tests
@@ -128,10 +130,12 @@ jobs:
           cargo build --release -p tray-tap-dll
           cargo build --release -p nanosearch-svc
           cargo build --release -p nanodock-bridge
+          cargo build --release -p nanodock-tools
           $env:RUNE_EMBED_TRAY_TAP_DLL_PATH = (Resolve-Path "target/release/tray_tap.dll").Path
-          cargo build --release --no-default-features --features feat-archive,feat-appmgr,feat-capture,feat-sysmon,feat-search,feat-files,feat-widgets,feat-stage-manager,feat-island -p shell-app
+          cargo build --release --no-default-features --features full -p nanodock-app
           foreach ($bin in @(
-            "target/release/shell-app.exe",
+            "target/release/nanodock-app.exe",
+            "target/release/nanodock-tools.exe",
             "target/release/tray_tap.dll",
             "target/release/nanosearch-svc.exe",
             "target/release/nanodock-bridge.exe"

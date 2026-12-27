@@ -581,102 +581,128 @@ fn center_mist_lens_tint_preserves_refraction_without_white_card_veil() {
     ];
 
     for (name, content, card_key) in panels {
-        for blur_percent in [25u32, 100u32] {
-            let mut state = PopoverState::new(content.clone(), PopoverCallbacks::default());
-            state.dark = false; // Light OS theme still uses dark CenterMist + white text
-            state.blur_percent = blur_percent;
-            state.set_reduce_transparency(false);
-            state.set_shadow_margin_dip(4.0);
-            let size = state.window_size_dip();
-            state.snap_open_settled();
-            let mut rt = Runtime::new(state, popover_view, size, Env::new(false, 1.0));
-            rt.set_transparent(true);
-            rt.frame(0.0);
-            let (w, h) = (size.0 as u32, size.1 as u32);
-            let rect = rt.presented(card_key).expect(card_key).0;
-            let target = Offscreen::new(&gpu.device, w, h);
+        for dark in [true, false] {
+            for blur_percent in [25u32, 100u32] {
+                let mut state = PopoverState::new(content.clone(), PopoverCallbacks::default());
+                state.dark = dark;
+                state.blur_percent = blur_percent;
+                state.set_reduce_transparency(false);
+                state.set_shadow_margin_dip(4.0);
+                let size = state.window_size_dip();
+                state.snap_open_settled();
+                let mut rt = Runtime::new(state, popover_view, size, Env::new(dark, 1.0));
+                rt.set_transparent(true);
+                rt.frame(0.0);
+                let (w, h) = (size.0 as u32, size.1 as u32);
+                let rect = rt.presented(card_key).expect(card_key).0;
+                let target = Offscreen::new(&gpu.device, w, h);
 
-            let mut render_tex = |tex: &ID3D11Texture2D, id: u64| -> Vec<u8> {
-                let shared = bridge
-                    .import_slice_rect(&context, tex, 0, [20, 20, w, h])
-                    .unwrap();
-                surface.push_shared(shared, id).unwrap();
-                renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
-                let mut encoder = gpu.device.create_command_encoder(&Default::default());
-                comp.render(&mut Frame {
-                    device: &gpu.device,
-                    queue: &gpu.queue,
-                    encoder: &mut encoder,
-                    target: &target.view,
-                    format: OFFSCREEN_FORMAT,
-                    size: (w, h),
-                    dt: 0.0,
-                    update_ms: 0.0,
-                    rt: &mut rt,
-                    ui: &mut renderer,
-                });
-                target.copy(&mut encoder);
-                renderer.submit(&gpu.queue, encoder);
-                target.read(&gpu.device)
-            };
+                let mut render_tex = |tex: &ID3D11Texture2D, id: u64| -> Vec<u8> {
+                    let shared = bridge
+                        .import_slice_rect(&context, tex, 0, [20, 20, w, h])
+                        .unwrap();
+                    surface.push_shared(shared, id).unwrap();
+                    renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+                    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                    comp.render(&mut Frame {
+                        device: &gpu.device,
+                        queue: &gpu.queue,
+                        encoder: &mut encoder,
+                        target: &target.view,
+                        format: OFFSCREEN_FORMAT,
+                        size: (w, h),
+                        dt: 0.0,
+                        update_ms: 0.0,
+                        rt: &mut rt,
+                        ui: &mut renderer,
+                    });
+                    target.copy(&mut encoder);
+                    renderer.submit(&gpu.queue, encoder);
+                    target.read(&gpu.device)
+                };
 
-            // 1. Over a pure-white window, card flat interior must stay unified translucent
-            // smoked glass (neither milky white > 155 nor solid black < 95) and seamless with
-            // its curved bezel (no thick bright frame ring).
-            let white_tex = solid_background(&device, [255, 255, 255], w + 40, h + 40);
-            let white_img = render_tex(&white_tex, 100 + u64::from(blur_percent));
-            let probe_x = (rect[0] + rect[2] - 18.0).round() as u32;
-            let probe_y = (rect[1] + rect[3] * 0.5).round() as u32;
-            let idx = ((probe_y * w + probe_x) * 4) as usize;
-            let luma = (u16::from(white_img[idx])
-                + u16::from(white_img[idx + 1])
-                + u16::from(white_img[idx + 2]))
-                / 3;
-            assert!(
-                (95..=155).contains(&luma),
-                "{name} blur={blur_percent} over pure white must render Dock-unified smoked glass (95..=155), got luma={luma}"
-            );
-            // Verify bezel-to-interior uniformity over a uniform white background (no split frame).
-            let bezel_x = (rect[0] + rect[2] - 4.0).round() as u32;
-            let b_idx = ((probe_y * w + bezel_x) * 4) as usize;
-            let bezel_luma = (u16::from(white_img[b_idx])
-                + u16::from(white_img[b_idx + 1])
-                + u16::from(white_img[b_idx + 2]))
-                / 3;
-            assert!(
-                bezel_luma.abs_diff(luma) <= 22,
-                "{name} blur={blur_percent} bezel ({bezel_luma}) and interior ({luma}) must stay optically unified over uniform white"
-            );
-
-            // 2. Real desktop detail near the card edge must refract strongly into the curved lip
-            // even at `blur = 100` (immune to pyramid over-blurring).
-            let stripe_tex = solid_background(&device, [255, 255, 255], w + 40, h + 40);
-            paint_bottom_stripe(&context, &stripe_tex, w, rect);
-            let striped_img = render_tex(&stripe_tex, 200 + u64::from(blur_percent));
-            assert_refracted_lip(&white_img, &striped_img, w, rect, name);
-
-            if blur_percent == 100
-                && let Some(dir) = std::env::var_os("CENTER_LENS_VISUAL_DIR")
-            {
-                let dir = std::path::PathBuf::from(dir);
-                let _ = std::fs::create_dir_all(&dir);
-                let _ = std::fs::write(dir.join(format!("{name}_white_{w}x{h}.rgba")), &white_img);
-                let _ = std::fs::write(
-                    dir.join(format!("{name}_striped_{w}x{h}.rgba")),
-                    &striped_img,
+                // 1. Over a pure-white window, Dark theme renders Dock-unified smoked glass
+                // (95..=155) while Light theme renders luminous light glass (>= 210), and both
+                // remain optically seamless with their curved bezel.
+                let white_tex = solid_background(&device, [255, 255, 255], w + 40, h + 40);
+                let white_img = render_tex(
+                    &white_tex,
+                    100 + u64::from(blur_percent) + if dark { 0 } else { 1000 },
                 );
-                let page_tex = white_webpage_background(&device, w + 40, h + 40);
-                let page_img = render_tex(&page_tex, 301);
-                let _ = std::fs::write(
-                    dir.join(format!("{name}_whitepage_{w}x{h}.rgba")),
-                    &page_img,
+                let probe_x = (rect[0] + rect[2] - 18.0).round() as u32;
+                let probe_y = (rect[1] + rect[3] * 0.5).round() as u32;
+                let idx = ((probe_y * w + probe_x) * 4) as usize;
+                let luma = (u16::from(white_img[idx])
+                    + u16::from(white_img[idx + 1])
+                    + u16::from(white_img[idx + 2]))
+                    / 3;
+                if dark {
+                    assert!(
+                        (95..=155).contains(&luma),
+                        "{name} dark blur={blur_percent} over pure white must render Dock-unified smoked glass (95..=155), got luma={luma}"
+                    );
+                } else {
+                    assert!(
+                        luma >= 210,
+                        "{name} light blur={blur_percent} over pure white must render luminous light glass (>= 210), got luma={luma}"
+                    );
+                    let dark_tex = solid_background(&device, [24, 26, 32], w + 40, h + 40);
+                    let dark_img = render_tex(&dark_tex, 1500 + u64::from(blur_percent));
+                    let dark_luma = (u16::from(dark_img[idx])
+                        + u16::from(dark_img[idx + 1])
+                        + u16::from(dark_img[idx + 2]))
+                        / 3;
+                    assert!(
+                        dark_luma >= 120,
+                        "{name} light blur={blur_percent} over dark backdrop must lift for crisp dark-ink legibility (>= 120), got luma={dark_luma}"
+                    );
+                }
+                // Verify bezel-to-interior uniformity over a uniform white background (no split frame).
+                let bezel_x = (rect[0] + rect[2] - 4.0).round() as u32;
+                let b_idx = ((probe_y * w + bezel_x) * 4) as usize;
+                let bezel_luma = (u16::from(white_img[b_idx])
+                    + u16::from(white_img[b_idx + 1])
+                    + u16::from(white_img[b_idx + 2]))
+                    / 3;
+                assert!(
+                    bezel_luma.abs_diff(luma) <= 22,
+                    "{name} dark={dark} blur={blur_percent} bezel ({bezel_luma}) and interior ({luma}) must stay optically unified over uniform white"
                 );
-                let grad_tex = gradient_refraction_background(&device, w + 40, h + 40);
-                let grad_img = render_tex(&grad_tex, 302);
-                let _ = std::fs::write(
-                    dir.join(format!("{name}_gradient_{w}x{h}.rgba")),
-                    &grad_img,
+
+                // 2. Real desktop detail near the card edge must refract strongly into the curved lip
+                // even at `blur = 100` (immune to pyramid over-blurring).
+                let stripe_tex = solid_background(&device, [255, 255, 255], w + 40, h + 40);
+                paint_bottom_stripe(&context, &stripe_tex, w, rect);
+                let striped_img = render_tex(
+                    &stripe_tex,
+                    200 + u64::from(blur_percent) + if dark { 0 } else { 1000 },
                 );
+                assert_refracted_lip(&white_img, &striped_img, w, rect, name);
+
+                if dark
+                    && blur_percent == 100
+                    && let Some(dir) = std::env::var_os("CENTER_LENS_VISUAL_DIR")
+                {
+                    let dir = std::path::PathBuf::from(dir);
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::fs::write(dir.join(format!("{name}_white_{w}x{h}.rgba")), &white_img);
+                    let _ = std::fs::write(
+                        dir.join(format!("{name}_striped_{w}x{h}.rgba")),
+                        &striped_img,
+                    );
+                    let page_tex = white_webpage_background(&device, w + 40, h + 40);
+                    let page_img = render_tex(&page_tex, 301);
+                    let _ = std::fs::write(
+                        dir.join(format!("{name}_whitepage_{w}x{h}.rgba")),
+                        &page_img,
+                    );
+                    let grad_tex = gradient_refraction_background(&device, w + 40, h + 40);
+                    let grad_img = render_tex(&grad_tex, 302);
+                    let _ = std::fs::write(
+                        dir.join(format!("{name}_gradient_{w}x{h}.rgba")),
+                        &grad_img,
+                    );
+                }
             }
         }
     }

@@ -230,6 +230,7 @@ pub(super) fn build_secondary_overlay_apps(
     launch_cfg: &StartupLaunchConfig,
     initial_locale: UiLocale,
     apps_launcher_initial_size_dip: (f32, f32),
+    apps_launcher_initial_fullscreen: bool,
     initial_island_prefs: &shell_win32::NanoIslandPreferences,
     hosts: &ShellHostBundle,
 ) -> OverlayAppsBundle {
@@ -242,6 +243,7 @@ pub(super) fn build_secondary_overlay_apps(
         is_headless,
         initial_locale,
         apps_launcher_initial_size_dip,
+        apps_launcher_initial_fullscreen,
         hosts,
     );
     let (volume_hud_app, volume_hud_handle, volume_hud_controller, volume_hud_visible) =
@@ -378,6 +380,7 @@ fn build_apps_launcher_app(
     is_headless: bool,
     initial_locale: UiLocale,
     initial_size_dip: (f32, f32),
+    initial_fullscreen: bool,
     hosts: &ShellHostBundle,
 ) -> (App<AppsLauncherState>, AppHandle<AppsLauncherState>) {
     // Dock Apps Launcher window (lazily created on first open and kept warm while hidden for
@@ -408,7 +411,11 @@ fn build_apps_launcher_app(
             let mut st = AppsLauncherState::new(AppsLauncherCallbacks::default());
             st.set_locale(initial_locale);
             if !is_headless {
-                st.set_shadow_margin_dip(POPOVER_SHADOW_MARGIN_DIP);
+                st.set_shadow_margin_dip(if initial_fullscreen {
+                    0.0
+                } else {
+                    POPOVER_SHADOW_MARGIN_DIP
+                });
             }
             st
         });

@@ -15,10 +15,7 @@ use shell_ui::GlobalSurfaceStyle;
 use shell_widget_ir::{CallbackToken, WidgetDevSnapshot, WidgetSize, WidgetTree};
 use shell_widgets::{WidgetCommand, WidgetInstanceUpdate, WidgetMountSpec, WidgetRuntimeHandle};
 
-use crate::ui::{
-    DesktopWidgetCardView, DesktopWidgetItemView, DesktopWidgetsState, audit_widget_elements,
-    resolve_widget_palette,
-};
+use crate::ui::{DesktopWidgetCardView, DesktopWidgetItemView, DesktopWidgetsState};
 
 use super::backdrop_crop::sync_widget_backdrop_capture;
 use super::bridge::{
@@ -342,6 +339,7 @@ impl DesktopWidgetsController {
 
     pub(crate) fn sync_runtime_summary(&self, bridge: &dyn WidgetsHostBridge) {
         bridge.set_widget_summary(self.build_runtime_summary());
+        self.sync_unified_widget_settings_window(None, bridge);
     }
 
     /// Starts the isolated `widget-worker` OS thread and mounts all configured cards & Accessory slots.
@@ -506,7 +504,20 @@ impl DesktopWidgetsController {
         bridge: &Arc<dyn WidgetsHostBridge>,
     ) {
         for act in upd.actions {
-            dispatch_host_action(act, bridge.as_ref());
+            match act {
+                shell_widgets::HostAction::SetWidgetSetting { key, value } => {
+                    self.apply_widget_host_setting(upd.instance_id, key, value, bridge.as_ref());
+                }
+                shell_widgets::HostAction::OpenInlineEditor { kind, target_index } => {
+                    self.open_inline_editor_for_instance(
+                        upd.instance_id,
+                        &kind,
+                        target_index,
+                        bridge.as_ref(),
+                    );
+                }
+                other => dispatch_host_action(other, bridge.as_ref()),
+            }
         }
         if let Some(ref tree) = upd.tree {
             self.maybe_enqueue_local_photo_decode(tree, bridge);
@@ -573,6 +584,7 @@ impl DesktopWidgetsController {
         self.refresh_display_names(locale);
         let sample = sample_os_telemetry_background(bridge, None);
         self.apply_telemetry_sample(sample, true);
+        self.sync_unified_widget_settings_window(None, bridge);
     }
 
     /// Samples OS telemetry OUTSIDE any controller lock and applies updates non-blockingly (`try_lock`).
@@ -639,6 +651,7 @@ impl DesktopWidgetsController {
         }
         if ui_changed {
             self.sync_ui_and_surface();
+            self.sync_unified_widget_settings_window(None, bridge);
         }
     }
 
@@ -738,61 +751,6 @@ impl DesktopWidgetsController {
         }
     }
 
-    /// Audits rendered widget elements strictly when Dev Mode is active.
-    pub fn audit_dev_mode_frame(&mut self, rt: &rune::Runtime<DesktopWidgetsState>) {
-        if !self.dev_mode {
-            return;
-        }
-        let state_snap = &rt.state;
-        let els = rt.elements();
-        let mut changed_issues = false;
-        for card in &mut self.cards {
-            if !state_snap.cards.iter().any(|sc| sc.card_id == card.card_id) {
-                continue;
-            }
-            let rect = state_snap.card_rect_surface_dip(card);
-            let mode = card
-                .mode_override
-                .unwrap_or_else(|| state_snap.appearance_policy.resolve(state_snap.desktop_focused));
-            let bg = card
-                .active_entry()
-                .and_then(|e| e.tree.as_ref())
-                .map(|t| &t.background)
-                .unwrap_or(&shell_widget_ir::WidgetBackground::SystemGlass);
-            let palette = resolve_widget_palette(
-                bg,
-                mode,
-                state_snap.dark,
-                state_snap.reduce_transparency,
-                false,
-                state_snap.aod_mode,
-            );
-            let entry_count = card.entries.len().max(1);
-            let active_idx = card.active_index % entry_count;
-            if let Some(entry) = card.entries.get_mut(active_idx)
-                && let Some(tree) = &entry.tree
-            {
-                let issues = audit_widget_elements(
-                    [rect.x, rect.y, rect.w, rect.h],
-                    card.size,
-                    palette.effective_bg_rgb,
-                    tree,
-                    &els,
-                );
-                if entry.ui_issues != issues {
-                    entry.ui_issues = issues.clone();
-                    if let Some(snap) = self.dev_snapshots.get_mut(&entry.instance_id) {
-                        snap.ui_issues = issues;
-                    }
-                    changed_issues = true;
-                }
-            }
-        }
-        if changed_issues {
-            self.sync_all_monitor_surfaces(false);
-        }
-    }
-
     /// UI-thread `on_frame_drawn` handler: never blocks on controller lock and never calls `SetWindowPos`.
     pub(crate) fn handle_desktop_widgets_frame_drawn(
         rt: &rune::Runtime<DesktopWidgetsState>,
@@ -859,11 +817,16 @@ impl DesktopWidgetsController {
         wake: &DesktopWidgetsSurfaceWakeHandle,
     ) {
         bridge.set_desktop_widgets_hwnd(hwnd);
+        bridge.set_desktop_widgets_surface_wake(wake.clone());
 
         let slot_sync = Arc::clone(surface_slot);
         let wake_sync = wake.clone();
         let bridge_sync = Arc::clone(bridge);
         let ctrl_sync = Arc::clone(controller);
+        let app_sync = controller
+            .lock()
+            .ok()
+            .and_then(|c| c.app_handle.clone());
         let on_sync: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _stage = bridge_sync.enter_ui_stage(WidgetUiStage::WindowLifecycle);
             let (target, zorder_dirty) = wake_sync.take_pending();
@@ -875,11 +838,15 @@ impl DesktopWidgetsController {
                     if let Some(surf) = guard.as_mut() {
                         let prev_rect = surf.last_rect_px();
                         let _ = surf.apply_pending_on_ui_thread(target, zorder_dirty);
-                        if surf.last_rect_px() != prev_rect
-                            && let Ok(c) = ctrl_sync.try_lock()
-                            && let Some(app) = &c.app_handle
-                        {
-                            app.wake();
+                        if surf.last_rect_px() != prev_rect {
+                            macos_optical::set_hwnd_lens_subrect_px(surf.hwnd(), None);
+                            if let Some(app) = &app_sync {
+                                app.wake();
+                            } else if let Ok(c) = ctrl_sync.try_lock()
+                                && let Some(app) = &c.app_handle
+                            {
+                                app.wake();
+                            }
                         }
                     }
                 }

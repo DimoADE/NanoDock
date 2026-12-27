@@ -6,8 +6,8 @@ use rune::{Cx, El, Live, TextEdit, Tx};
 
 use crate::motion::{
     AnalyticSpring1D, SPRING_LAUNCHPAD_ENTER, SPRING_LAUNCHPAD_EXIT, SPRING_LAUNCHPAD_FOLDER,
-    SPRING_LAUNCHPAD_REDUCE_MOTION_FADE, SPRING_LAUNCHPAD_SCROLL, SPRING_START_MENU_ENTER,
-    SPRING_START_MENU_EXIT,
+    SPRING_LAUNCHPAD_PAGE, SPRING_LAUNCHPAD_REDUCE_MOTION_FADE, SPRING_LAUNCHPAD_SCROLL,
+    SPRING_START_MENU_ENTER, SPRING_START_MENU_EXIT,
 };
 use crate::{AppsLauncherState, UiLocale, apps_launcher_view};
 
@@ -117,6 +117,94 @@ impl ScrollAxisState {
     }
 }
 
+/// Container-level GPU `Live` translation & single spring for paged-mode swipes and page flips.
+///
+/// Tiles inside `classic-page-track` stay at fixed absolute page coordinates (`page_idx * stride`)
+/// while this single axis slides the whole track via `Live<[f32; 2]>`, eliminating both per-move
+/// tree rebuilds during dragging and 105+ per-tile flip springs.
+pub(super) struct PageAxisState {
+    pub pos: f32,
+    pub spring: AnalyticSpring1D,
+    pub stride: f32,
+    pub vertical: bool,
+    pub live_offset: Live<[f32; 2]>,
+}
+
+impl PageAxisState {
+    fn new() -> Self {
+        Self {
+            pos: 0.0,
+            spring: AnalyticSpring1D::new(0.0),
+            stride: 0.0,
+            vertical: false,
+            live_offset: Live::new([0.0, 0.0]),
+        }
+    }
+
+    #[inline]
+    pub(super) fn offset_xy(&self) -> [f32; 2] {
+        if self.vertical {
+            [0.0, self.pos]
+        } else {
+            [self.pos, 0.0]
+        }
+    }
+
+    #[inline]
+    pub(super) fn offset_vec(pos: f32, vertical: bool) -> [f32; 2] {
+        if vertical { [0.0, pos] } else { [pos, 0.0] }
+    }
+
+    #[inline]
+    pub(super) fn sync_live(&self) {
+        self.live_offset
+            .snap(Self::offset_vec(self.pos, self.vertical));
+    }
+
+    #[inline]
+    pub(super) fn snap(&mut self, pos: f32) {
+        self.pos = pos;
+        self.spring.snap(pos);
+        self.sync_live();
+    }
+
+    #[inline]
+    pub(super) fn snap_to_page(&mut self, page: usize) {
+        if self.stride > 0.5 {
+            self.snap(-(page as f32) * self.stride);
+        } else {
+            self.snap(0.0);
+        }
+    }
+
+    pub(super) fn ensure_stride(&mut self, stride: f32, vertical: bool, page: usize) {
+        let stride = stride.max(1.0);
+        let axis_changed = self.vertical != vertical;
+        let stride_changed = (self.stride - stride).abs() > 0.5;
+        if self.stride <= 0.5 || axis_changed {
+            self.stride = stride;
+            self.vertical = vertical;
+            self.snap(-(page as f32) * stride);
+        } else if stride_changed {
+            let ratio = stride / self.stride;
+            self.stride = stride;
+            if self.spring.settled {
+                self.snap(-(page as f32) * stride);
+            } else {
+                self.pos *= ratio;
+                self.spring.pos *= ratio;
+                self.spring.vel *= ratio;
+                self.spring.target = -(page as f32) * stride;
+                self.sync_live();
+            }
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.snap(0.0);
+    }
+}
+
 pub struct ClassicState {
     pub(super) columns: usize,
     pub(super) rows: usize,
@@ -132,6 +220,7 @@ pub struct ClassicState {
     pub(super) drag: Option<gestures::Gesture>,
     pub(super) wheel_at: Option<f64>,
     pub(super) scroll: ScrollAxisState,
+    pub(super) page_axis: PageAxisState,
     pub(super) folder_live_opacity: Live<f32>,
     pub(super) folder_live_scale: Live<f32>,
     pub(super) folder_live_offset: Live<[f32; 2]>,
@@ -139,7 +228,6 @@ pub struct ClassicState {
     pub(super) grid_live_opacity: Live<f32>,
     pub(super) grid_live_scale: Live<f32>,
     pub(super) last_visible_reported: usize,
-    pub(super) swipe_offset: f32,
     pub(super) just_dropped_key: Option<String>,
     pub(super) clock_now: f64,
     pub(super) last_poll_at: Option<f64>,
@@ -149,6 +237,9 @@ impl ClassicState {
     /// On grid changes retain the active selection and transient folder rename.
     pub fn reflow(&mut self, previous: &Self, selected: usize) {
         self.page = previous.folder.unwrap_or(selected) / self.capacity();
+        self.page_axis.stride = previous.page_axis.stride;
+        self.page_axis.vertical = previous.page_axis.vertical;
+        self.page_axis.snap_to_page(self.page);
         self.scroll.y = previous.scroll.y;
         self.scroll.spring.snap(previous.scroll.y);
         self.scroll.viewport_h = previous.scroll.viewport_h;
@@ -181,6 +272,7 @@ impl ClassicState {
             drag: None,
             wheel_at: None,
             scroll: ScrollAxisState::new(138.0, 720.0),
+            page_axis: PageAxisState::new(),
             folder_live_opacity: Live::new(0.0),
             folder_live_scale: Live::new(0.24),
             folder_live_offset: Live::new([0.0, 0.0]),
@@ -188,7 +280,6 @@ impl ClassicState {
             grid_live_opacity: Live::new(1.0),
             grid_live_scale: Live::new(1.0),
             last_visible_reported: 0,
-            swipe_offset: 0.0,
             just_dropped_key: None,
             clock_now: 0.0,
             last_poll_at: None,
@@ -210,6 +301,14 @@ impl ClassicState {
     /// icon fade-out handles from `folder_anim.pos`.
     #[inline]
     pub(super) fn sync_folder_live(&self, reduce_motion: bool) {
+        self.sync_folder_live_with_enter(reduce_motion, 1.0);
+    }
+
+    /// Variant of [`Self::sync_folder_live`] modulating folder opacity by Launchpad's overall
+    /// `enter_opacity` so closing Launchpad with an expanded folder fades it smoothly without
+    /// introducing a fullscreen isolated layer on the root.
+    #[inline]
+    pub(super) fn sync_folder_live_with_enter(&self, reduce_motion: bool, enter_alpha: f32) {
         let progress = self.folder_anim.pos.clamp(0.0, 1.0);
         let (scale, offset, grid_scale) = if reduce_motion {
             (1.0, [0.0, 0.0], 1.0)
@@ -224,7 +323,8 @@ impl ClassicState {
                 1.0 + 0.035 * progress,
             )
         };
-        let folder_alpha = (progress * 1.45).clamp(0.0, 1.0);
+        let enter_a = enter_alpha.clamp(0.0, 1.0);
+        let folder_alpha = (progress * 1.45).clamp(0.0, 1.0) * enter_a;
         // Clear desktop icons early so their colors do not shift the expanding folder glass,
         // and lock the backdrop veil to `folder_alpha` so there is no trailing color drift.
         let grid_alpha = (1.0 - progress * 2.0).clamp(0.0, 1.0);
@@ -240,6 +340,7 @@ impl ClassicState {
     pub(crate) fn snap_settled(&mut self) {
         self.scroll.snap_settled();
         self.folder_scroll.snap_settled();
+        self.page_axis.snap_to_page(self.page);
         if self.folder.is_some() {
             self.folder_anim.snap(1.0);
             self.closing_folder = None;
@@ -253,10 +354,10 @@ impl ClassicState {
 
     pub(crate) fn reset_navigation(&mut self) {
         self.page = 0;
+        self.page_axis.reset();
         self.scroll.reset();
         self.folder_scroll.reset();
         self.last_visible_reported = 0;
-        self.swipe_offset = 0.0;
         self.just_dropped_key = None;
     }
 
@@ -279,9 +380,13 @@ impl ClassicState {
             self.folder_scroll.reset();
             self.sync_folder_live(false);
         }
-        self.page = self
+        let next_page = self
             .page
             .min(self.tiles.len().saturating_sub(1) / self.capacity());
+        if next_page != self.page {
+            self.page = next_page;
+            self.page_axis.snap_to_page(next_page);
+        }
     }
 
     /// Opens a folder immediately settled at `1.0` (used by tests, snapshots, and `reflow`).
@@ -308,7 +413,7 @@ impl ClassicState {
             self.closing_folder = None;
             self.folder_origin_offset = origin_offset;
             self.folder_scroll.reset();
-            self.swipe_offset = 0.0;
+            self.page_axis.snap_to_page(self.page);
             self.folder_anim.set_target_with_motion(1.0, reduce_motion);
             self.sync_folder_live(reduce_motion);
         }
@@ -319,7 +424,7 @@ impl ClassicState {
         let index = self.folder?;
         self.commit_title();
         self.folder = None;
-        self.swipe_offset = 0.0;
+        self.page_axis.snap_to_page(self.page);
         self.folder_scroll.velocity = 0.0;
         self.folder_scroll.edge_rate = 0.0;
         if reduce_motion {
@@ -595,23 +700,119 @@ fn poll_classic_drag_timers(
     (enter_edit, rebuilt, flip_to)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn step_classic_animations(
+    c: &mut ClassicState,
+    dt: f32,
+    scroll_mode: bool,
+    reduce_motion: bool,
+    open_live: bool,
+    enter_alpha: f32,
+) -> (bool, bool, bool, Option<usize>) {
+    let mut rebuilt = false;
+    let mut live_updated = false;
+    let mut needs_frame = false;
+    let mut report_visible_idx = None;
+    let dragging_bg = c
+        .drag
+        .as_ref()
+        .is_some_and(|g| g.moving && g.is_background);
+    let dragging_icon = c
+        .drag
+        .as_ref()
+        .is_some_and(|g| g.moving && !g.is_background);
+
+    if scroll_mode && c.folder.is_none() {
+        let prev_y = c.scroll.y;
+        let (s_reb, s_live, s_more) =
+            step_scroll_axis(&mut c.scroll, dragging_bg, dragging_icon, dt, reduce_motion);
+        rebuilt |= s_reb;
+        live_updated |= s_live;
+        needs_frame |= s_more;
+        if (c.scroll.y - prev_y).abs() > 0.5 && c.scroll.cell_h > 1.0 {
+            let first_row = (c.scroll.y.max(0.0) / c.scroll.cell_h).floor() as usize;
+            let vis_idx = first_row * c.columns;
+            if vis_idx != c.last_visible_reported {
+                c.last_visible_reported = vis_idx;
+                report_visible_idx = Some(vis_idx);
+            }
+        }
+    }
+
+    if !scroll_mode && c.folder.is_none() && !dragging_bg && !c.page_axis.spring.settled {
+        if c.page_axis
+            .spring
+            .step_with_motion(SPRING_LAUNCHPAD_PAGE, dt, reduce_motion)
+        {
+            c.page_axis.pos = c.page_axis.spring.pos;
+            c.page_axis.sync_live();
+            live_updated = true;
+            if dragging_icon {
+                rebuilt = true;
+            }
+        }
+        if !c.page_axis.spring.settled {
+            needs_frame = true;
+        }
+    }
+
+    if c.folder.is_some() {
+        let (f_reb, f_live, f_more) = step_scroll_axis(
+            &mut c.folder_scroll,
+            dragging_bg,
+            dragging_icon,
+            dt,
+            reduce_motion,
+        );
+        rebuilt |= f_reb;
+        live_updated |= f_live;
+        needs_frame |= f_more;
+    }
+
+    if !c.folder_anim.settled {
+        if c.folder_anim
+            .step_with_motion(SPRING_LAUNCHPAD_FOLDER, dt, reduce_motion)
+        {
+            c.folder_anim.pos = c.folder_anim.pos.clamp(0.0, 1.0);
+            c.sync_folder_live_with_enter(reduce_motion, enter_alpha);
+            live_updated = true;
+        }
+        if c.folder_anim.settled && c.folder.is_none() {
+            c.closing_folder = None;
+            rebuilt = true;
+        }
+        if !c.folder_anim.settled {
+            needs_frame = true;
+        }
+    } else if open_live && c.presented_folder().is_some() {
+        c.sync_folder_live_with_enter(reduce_motion, enter_alpha);
+    }
+
+    (rebuilt, live_updated, needs_frame, report_visible_idx)
+}
+
 /// Frame poll hook driving Launchpad open/close spring animations, 450ms long-press edit mode,
-/// edge-hold page flipping, smooth desktop & folder scroll momentum physics, and folder
+/// edge-hold page flipping, smooth desktop/folder scroll & paged-track springs, and folder
 /// expand/shrink springs — with strictly zero idle wakeups.
 pub fn launcher_poll(s: &mut AppsLauncherState, now: f64, tx: &mut Tx) -> bool {
     let mut rebuilt = false;
     let mut live_updated = false;
-    let mut needs_frame = false;
     let mut flip_to: Option<usize> = None;
+    let mut flip_size: (f32, f32) = (0.0, 0.0);
     let mut report_visible_idx: Option<usize> = None;
     let reduce_motion = s.reduce_motion;
     let scroll_mode = s.scroll_mode;
+    let enter_alpha = s.enter_opacity.get();
 
     // 0. Fast Launchpad open / close animation (`Live` opacity + scale, synchronized DWM backdrop).
     let (open_live, completed_close, report_open_progress, open_more) =
         step_open_close_animation(s, now, tx);
     live_updated |= open_live;
-    needs_frame |= open_more;
+    let enter_alpha = if open_live {
+        s.enter_opacity.get()
+    } else {
+        enter_alpha
+    };
 
     if let Some(c) = &mut s.classic {
         c.clock_now = now;
@@ -619,11 +820,15 @@ pub fn launcher_poll(s: &mut AppsLauncherState, now: f64, tx: &mut Tx) -> bool {
             .last_poll_at
             .map_or(1.0 / 120.0, |prev| (now - prev).clamp(1.0 / 240.0, 1.0 / 20.0) as f32);
 
-        // 1. Long-press edit mode, fast-sweep merge dwell promotion & repeatable edge-hold flip.
         let (enter_edit, timer_rebuilt, timer_flip) =
             poll_classic_drag_timers(c, now, reduce_motion, tx);
         rebuilt |= timer_rebuilt;
         flip_to = timer_flip;
+        flip_size = if c.page_axis.vertical {
+            (0.0, c.page_axis.stride)
+        } else {
+            (c.page_axis.stride, 0.0)
+        };
         if enter_edit && !s.editing {
             s.editing = true;
             s.context_menu_app_id = None;
@@ -631,66 +836,13 @@ pub fn launcher_poll(s: &mut AppsLauncherState, now: f64, tx: &mut Tx) -> bool {
             rebuilt = true;
         }
 
-        let dragging_bg = c
-            .drag
-            .as_ref()
-            .is_some_and(|g| g.moving && g.is_background);
-        let dragging_icon = c
-            .drag
-            .as_ref()
-            .is_some_and(|g| g.moving && !g.is_background);
+        let (anim_reb, anim_live, anim_more, vis) =
+            step_classic_animations(c, dt, scroll_mode, reduce_motion, open_live, enter_alpha);
+        rebuilt |= anim_reb;
+        live_updated |= anim_live;
+        report_visible_idx = vis;
 
-        // 2a. Desktop scroll-mode physics.
-        if scroll_mode && c.folder.is_none() {
-            let prev_y = c.scroll.y;
-            let (s_reb, s_live, s_more) =
-                step_scroll_axis(&mut c.scroll, dragging_bg, dragging_icon, dt, reduce_motion);
-            rebuilt |= s_reb;
-            live_updated |= s_live;
-            needs_frame |= s_more;
-            if (c.scroll.y - prev_y).abs() > 0.5 && c.scroll.cell_h > 1.0 {
-                let first_row = (c.scroll.y.max(0.0) / c.scroll.cell_h).floor() as usize;
-                let vis_idx = first_row * c.columns;
-                if vis_idx != c.last_visible_reported {
-                    c.last_visible_reported = vis_idx;
-                    report_visible_idx = Some(vis_idx);
-                }
-            }
-        }
-
-        // 2b. Expanded folder vertical scroll physics (for folders with > 4 rows).
-        if c.folder.is_some() {
-            let (f_reb, f_live, f_more) = step_scroll_axis(
-                &mut c.folder_scroll,
-                dragging_bg,
-                dragging_icon,
-                dt,
-                reduce_motion,
-            );
-            rebuilt |= f_reb;
-            live_updated |= f_live;
-            needs_frame |= f_more;
-        }
-
-        // 3. Folder expand / shrink spring transition (GPU Live opacity/scale/offset).
-        if !c.folder_anim.settled {
-            if c.folder_anim
-                .step_with_motion(SPRING_LAUNCHPAD_FOLDER, dt, reduce_motion)
-            {
-                c.folder_anim.pos = c.folder_anim.pos.clamp(0.0, 1.0);
-                c.sync_folder_live(reduce_motion);
-                live_updated = true;
-            }
-            if c.folder_anim.settled && c.folder.is_none() {
-                c.closing_folder = None;
-                rebuilt = true;
-            }
-            if !c.folder_anim.settled {
-                needs_frame = true;
-            }
-        }
-
-        if needs_frame {
+        if open_more || anim_more {
             c.last_poll_at = Some(now);
             tx.wake_after(Duration::ZERO);
         } else {
@@ -703,7 +855,7 @@ pub fn launcher_poll(s: &mut AppsLauncherState, now: f64, tx: &mut Tx) -> bool {
     }
 
     if let Some(next_page) = flip_to {
-        gestures::page(s, next_page);
+        let _ = gestures::page_animated(s, next_page, flip_size, 0.0, tx);
         rebuilt = true;
     }
     if let Some(vis_idx) = report_visible_idx

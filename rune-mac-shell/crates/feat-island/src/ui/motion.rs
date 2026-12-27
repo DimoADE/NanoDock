@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use macos_kit::Spring2D;
+use macos_kit::{Spring1D, Spring2D};
 use rune::{Live, Tx};
 use shell_island_core::IslandAlertKind;
 
@@ -12,10 +12,9 @@ use super::bridge_layer::{
     is_hidden_edge_strip_active,
 };
 use super::model::{
-    ISLAND_BRIDGE_ACTIVATE_GAP_DIP, ISLAND_BRIDGE_RELEASE_GAP_DIP,
-    ISLAND_DETACH_HANDOFF_TIMEOUT_SECS, ISLAND_LEAVE_DELAY_SECS, ISLAND_PAGE_MEDIA,
-    ISLAND_PAGE_SHELF, ISLAND_RESIDENT_ROTATE_SECS, IslandBridgeAutoAnim, IslandBridgeDragState,
-    IslandPhase, IslandStepResult, rect_edge_gap_dip_f32,
+    ISLAND_BRIDGE_ACTIVATE_GAP_DIP, ISLAND_BRIDGE_RELEASE_GAP_DIP, ISLAND_LEAVE_DELAY_SECS,
+    ISLAND_PAGE_MEDIA, ISLAND_PAGE_SHELF, ISLAND_RESIDENT_ROTATE_SECS, IslandBridgeAutoAnim,
+    IslandBridgeDragState, IslandPhase, IslandStepResult, rect_edge_gap_dip_f32,
 };
 use super::state::NanoIslandState;
 
@@ -79,8 +78,10 @@ pub(super) const ISLAND_HIDE_RESPONSE_S: f32 = 0.22;
 pub(super) const ISLAND_HIDE_DAMPING: f32 = 1.00;
 pub(super) const ISLAND_BRIDGE_RESPONSE_S: f32 = 0.16;
 pub(super) const ISLAND_REDUCE_MOTION_FADE_RESPONSE_S: f32 = 0.024;
-pub(super) const ISLAND_DETACH_SPRING_RESPONSE_S: f32 = 0.34;
+pub(super) const ISLAND_DETACH_SPRING_RESPONSE_S: f32 = 0.48;
 pub(super) const ISLAND_DETACH_SPRING_DAMPING: f32 = 0.86;
+pub(super) const ISLAND_MERGE_SPRING_RESPONSE_S: f32 = 0.34;
+pub(super) const ISLAND_MERGE_SPRING_DAMPING: f32 = 0.92;
 
 impl NanoIslandState {
     /// Returns `true` while expand/collapse, hover-swell, edge-reveal, drag-physics, or elastic
@@ -105,7 +106,7 @@ impl NanoIslandState {
             || self
                 .bridge_drag
                 .as_ref()
-                .is_some_and(|d| d.spring.x.is_animating() || d.spring.y.is_animating())
+                .is_some_and(IslandBridgeDragState::is_animating)
     }
 
     /// Returns the effective vertical expand progress, keeping full backwards compatibility when
@@ -273,6 +274,7 @@ impl NanoIslandState {
                     && !self.keep_expanded
                     && self.phase == IslandPhase::Compact
                     && self.wake_banner_timer_secs.is_none()
+                    && self.hub.active_alert.is_none()
                     && self.bridge_drag.is_none()
                 {
                     structure_changed |= self.set_phase(IslandPhase::HiddenEdge);
@@ -282,6 +284,35 @@ impl NanoIslandState {
         }
         structure_changed |= self.step_resident_rotation_timer(dt);
         structure_changed
+    }
+
+    pub(super) fn on_active_alert_changed(
+        &mut self,
+        next_alert_id: Option<String>,
+        next_alert_ttl_secs: Option<u32>,
+    ) {
+        self.alert_drag_offset_x = 0.0;
+        self.alert_drag_spring.snap(0.0);
+        self.alert_hovered = false;
+        self.fx.last_alert_id_for_reveal = next_alert_id.clone();
+        if next_alert_id.is_some() {
+            if self.reduce_motion {
+                self.alert_reveal.snap(1.0);
+            } else {
+                self.alert_reveal.snap(0.0);
+                self.alert_reveal.set_target(1.0);
+            }
+            if self.phase == IslandPhase::HiddenEdge {
+                self.set_phase(IslandPhase::Compact);
+                self.apply_edge_reveal_target(1.0);
+                self.auto_hide_timer_secs = None;
+                self.return_to_hidden_after_wake = true;
+                self.wake_banner_timer_secs =
+                    Some(next_alert_ttl_secs.unwrap_or(10).clamp(4, 30) as f32);
+            }
+        } else {
+            self.alert_reveal.snap(0.0);
+        }
     }
 
     fn step_resident_rotation_timer(&mut self, dt: f32) -> bool {
@@ -316,88 +347,28 @@ impl NanoIslandState {
     }
 
     fn step_bridge_auto_anim(&mut self, dt: f32, rm: bool) -> (bool, bool) {
-        let mut needs_frame = false;
-        let mut structure_changed = false;
-        let mut auto_finish = false;
-        let mut dispatch_detach: Option<(String, [f32; 2])> = None;
-        let mut enter_detach_phase = false;
         let main_rect =
             self.current_capsule_rect_dip(self.canvas_size_dip.0, self.canvas_size_dip.1);
-        if let Some(drag) = &mut self.bridge_drag {
-            if drag.spring.x.is_animating() || drag.spring.y.is_animating() {
-                drag.spring.x.step_with_motion(dt, rm);
-                drag.spring.y.step_with_motion(dt, rm);
-                structure_changed = true;
-            }
-            let still = drag.spring.x.is_animating() || drag.spring.y.is_animating();
-            needs_frame |= still;
-            if let Some(auto_kind) = drag.auto_anim {
-                let rendered = drag.rendered_detached_rect_dip();
-                let live_gap = rect_edge_gap_dip_f32(main_rect, rendered);
-                drag.gap_dip = live_gap;
-                match auto_kind {
-                    IslandBridgeAutoAnim::Detaching { target_xy_dip } => {
-                        let keep = if self.phase == IslandPhase::BridgingMerge {
-                            live_gap <= ISLAND_BRIDGE_RELEASE_GAP_DIP
-                        } else {
-                            live_gap <= ISLAND_BRIDGE_ACTIVATE_GAP_DIP
-                        };
-                        drag.bridge_t = if keep {
-                            ((ISLAND_BRIDGE_RELEASE_GAP_DIP - live_gap)
-                                / ISLAND_BRIDGE_RELEASE_GAP_DIP)
-                                .clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        if !keep && self.phase != IslandPhase::DraggingDetach {
-                            enter_detach_phase = true;
-                        }
-                        let dist = (rendered[0] - target_xy_dip[0])
-                            .hypot(rendered[1] - target_xy_dip[1]);
-                        if !still || dist <= 1.25 {
-                            drag.spring.snap(target_xy_dip);
-                            drag.detached_rect_dip[0] = target_xy_dip[0];
-                            drag.detached_rect_dip[1] = target_xy_dip[1];
-                            drag.gap_dip = ISLAND_BRIDGE_RELEASE_GAP_DIP + 16.0;
-                            drag.bridge_t = 0.0;
-                            drag.auto_anim = None;
-                            drag.handoff_hold_secs = Some(ISLAND_DETACH_HANDOFF_TIMEOUT_SECS);
-                            if !drag.detach_dispatched {
-                                drag.detach_dispatched = true;
-                                dispatch_detach = Some((drag.widget_id.clone(), target_xy_dip));
-                            }
-                            enter_detach_phase = true;
-                            needs_frame = false;
-                            structure_changed = true;
-                        }
-                    }
-                    IslandBridgeAutoAnim::Merging { target_xy_dip } => {
-                        drag.bridge_t = ((ISLAND_BRIDGE_RELEASE_GAP_DIP - live_gap)
-                            / ISLAND_BRIDGE_RELEASE_GAP_DIP)
-                            .clamp(0.0, 1.0);
-                        let dist = (rendered[0] - target_xy_dip[0])
-                            .hypot(rendered[1] - target_xy_dip[1]);
-                        if !still || dist <= 2.0 {
-                            auto_finish = true;
-                        }
-                    }
-                }
-            }
-        }
-        if enter_detach_phase {
-            structure_changed |= self.set_phase(IslandPhase::DraggingDetach);
+        let phase = self.phase;
+        let mut step = if let Some(drag) = &mut self.bridge_drag {
+            drag.step_auto_anim(main_rect, phase, dt, rm)
+        } else {
+            super::model::BridgeAutoAnimStep::default()
+        };
+        if step.enter_detach_phase {
+            step.structure_changed |= self.set_phase(IslandPhase::DraggingDetach);
             self.apply_bridge_opacity_target(0.0);
         }
-        if let Some((widget_id, target_xy)) = dispatch_detach
+        if let Some((widget_id, target_xy)) = step.dispatch_detach
             && let Some(cb) = &self.callbacks.on_detach_module
         {
             cb(widget_id, target_xy);
         }
-        if auto_finish {
+        if step.auto_finish {
             let _ = self.finish_detach_drag();
-            structure_changed = true;
+            step.structure_changed = true;
         }
-        (needs_frame, structure_changed)
+        (step.needs_frame, step.structure_changed)
     }
 
     /// Pushes current pure-`f32` shell/layer geometry, opacity, and scale into `live_motion`
@@ -651,9 +622,13 @@ impl NanoIslandState {
         self.step_with_dts(dt, dt)
     }
 
-    /// Launches a smooth spring-choreographed Liquid Bridge detachment out of `main_rect_dip`
-    /// toward `target_xy_dip` (`detached_size_dip`), stretching and cleanly snapping the metaball
-    /// neck before invoking `callbacks.on_detach_module`.
+    fn nested_capsule_rect(r: [f32; 4], max_w: f32, max_h: f32) -> [f32; 4] {
+        let nw = (r[2] * 0.80).clamp(24.0, max_w.max(24.0));
+        let nh = (r[3] * 0.86).clamp(20.0, max_h.max(20.0));
+        [r[0] + (r[2] - nw) * 0.5, r[1] + (r[3] - nh) * 0.5, nw, nh]
+    }
+
+    /// Launches a spring-choreographed Liquid Bridge detachment out of `main_rect_dip`.
     pub fn start_animated_detach(
         &mut self,
         widget_id: String,
@@ -661,55 +636,82 @@ impl NanoIslandState {
         target_xy_dip: [f32; 2],
         detached_size_dip: (f32, f32),
     ) {
-        let start_x = main_rect_dip[0] + (main_rect_dip[2] - detached_size_dip.0) * 0.5;
-        let start_y = main_rect_dip[1] + (main_rect_dip[3] - detached_size_dip.1) * 0.5;
-        let start_rect = [start_x, start_y, detached_size_dip.0, detached_size_dip.1];
+        let start_rect =
+            Self::nested_capsule_rect(main_rect_dip, detached_size_dip.0, detached_size_dip.1);
+        let target_rect = [
+            target_xy_dip[0],
+            target_xy_dip[1],
+            detached_size_dip.0,
+            detached_size_dip.1,
+        ];
         self.begin_detach_drag_anchored(widget_id, start_rect, Some(main_rect_dip));
         self.expand_progress.snap(0.0);
         self.expand_height_progress.snap(0.0);
         if self.reduce_motion || !self.config.enable_liquid_bridge {
-            let final_rect = [
-                target_xy_dip[0],
-                target_xy_dip[1],
-                detached_size_dip.0,
-                detached_size_dip.1,
-            ];
-            let gap = rect_edge_gap_dip_f32(main_rect_dip, final_rect)
+            let gap = rect_edge_gap_dip_f32(main_rect_dip, target_rect)
                 .max(ISLAND_BRIDGE_RELEASE_GAP_DIP + 1.0);
-            self.update_bridge_proximity(final_rect, gap);
+            self.update_bridge_proximity(target_rect, gap);
             let _ = self.finish_detach_drag();
             return;
         }
         if let Some(drag) = &mut self.bridge_drag {
-            drag.detached_rect_dip = [
-                target_xy_dip[0],
-                target_xy_dip[1],
-                detached_size_dip.0,
-                detached_size_dip.1,
-            ];
-            drag.spring.set_target_with_motion(target_xy_dip, false);
-            drag.auto_anim = Some(IslandBridgeAutoAnim::Detaching { target_xy_dip });
+            drag.detached_rect_dip = target_rect;
+            drag.spring.snap([
+                start_rect[0] + start_rect[2] * 0.5,
+                start_rect[1] + start_rect[3] * 0.5,
+            ]);
+            drag.spring.set_target_with_motion(
+                [
+                    target_rect[0] + target_rect[2] * 0.5,
+                    target_rect[1] + target_rect[3] * 0.5,
+                ],
+                false,
+            );
+            drag.morph_spring = Spring1D::from_apple(0.0, 0.40, 0.88);
+            drag.morph_spring.set_target_with_motion(1.0, false);
+            drag.auto_anim = Some(IslandBridgeAutoAnim::Detaching {
+                start_rect_dip: start_rect,
+                target_rect_dip: target_rect,
+            });
         }
     }
 
-    /// Smoothly pulls an active bridged pill into the main capsule center before finalizing merge
-    /// via `callbacks.on_merge_module`.
+    /// Smoothly pulls and shrinks an active bridged card into the main capsule before finalizing merge.
     pub fn start_animated_merge(&mut self) -> bool {
-        let main_rect =
-            self.current_capsule_rect_dip(self.canvas_size_dip.0, self.canvas_size_dip.1);
+        let main_rect = self.current_capsule_rect_dip(self.canvas_size_dip.0, self.canvas_size_dip.1);
         if self.reduce_motion || !self.config.enable_liquid_bridge {
             return self.finish_detach_drag();
         }
-        let Some(drag) = &mut self.bridge_drag else {
+        let Some(start_rect) = self
+            .bridge_drag
+            .as_ref()
+            .map(IslandBridgeDragState::rendered_detached_rect_dip)
+        else {
             return false;
         };
-        let target_xy = [
-            main_rect[0] + (main_rect[2] - drag.detached_rect_dip[2]) * 0.5,
-            main_rect[1] + (main_rect[3] - drag.detached_rect_dip[3]) * 0.5,
-        ];
-        drag.spring.set_target_with_motion(target_xy, false);
+        let target_rect = Self::nested_capsule_rect(main_rect, start_rect[2], start_rect[3]);
+        let Some(drag) = &mut self.bridge_drag else { return false };
+        drag.spring = Spring2D::from_apple(
+            [
+                start_rect[0] + start_rect[2] * 0.5,
+                start_rect[1] + start_rect[3] * 0.5,
+            ],
+            ISLAND_MERGE_SPRING_RESPONSE_S,
+            ISLAND_MERGE_SPRING_DAMPING,
+        )
+        .dip();
+        drag.spring.set_target_with_motion(
+            [
+                target_rect[0] + target_rect[2] * 0.5,
+                target_rect[1] + target_rect[3] * 0.5,
+            ],
+            false,
+        );
+        drag.morph_spring = Spring1D::from_apple(0.0, 0.32, 0.94);
+        drag.morph_spring.set_target_with_motion(1.0, false);
         drag.auto_anim = Some(IslandBridgeAutoAnim::Merging {
-            target_xy_dip: target_xy,
+            start_rect_dip: start_rect,
+            target_rect_dip: target_rect,
         });
         self.set_phase(IslandPhase::BridgingMerge);
         self.apply_bridge_opacity_target(1.0);
@@ -748,10 +750,14 @@ impl NanoIslandState {
             drag.detached_rect_dip = detached_rect_dip;
             drag.gap_dip = safe_gap;
             drag.bridge_t = bridge_t;
-            drag.spring.set_target_with_motion(
-                [detached_rect_dip[0], detached_rect_dip[1]],
-                reduce_motion,
-            );
+            if drag.auto_anim.is_none() || reduce_motion {
+                drag.spring.snap([detached_rect_dip[0], detached_rect_dip[1]]);
+            } else {
+                drag.spring.set_target_with_motion(
+                    [detached_rect_dip[0], detached_rect_dip[1]],
+                    false,
+                );
+            }
         }
         if next_bridging {
             self.set_phase(IslandPhase::BridgingMerge);
@@ -842,6 +848,7 @@ impl NanoIslandState {
             gap_dip: 0.0,
             bridge_t: 1.0,
             spring,
+            morph_spring: Spring1D::from_apple(1.0, 0.36, 0.90),
             auto_anim: None,
             detach_dispatched: false,
             handoff_hold_secs: None,

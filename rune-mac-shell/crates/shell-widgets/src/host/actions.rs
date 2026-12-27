@@ -12,6 +12,9 @@ pub enum HostAction {
     MediaNext,
     MediaPrev,
     OpenAllowedUri(String),
+    CopyClipboardText(String),
+    SetWidgetSetting { key: String, value: String },
+    OpenInlineEditor { kind: String, target_index: Option<usize> },
 }
 
 /// Validates Deep-Link URIs strictly to `https://` and allowlisted `ms-settings:` targets.
@@ -27,6 +30,7 @@ pub fn is_allowed_deep_link(raw: &str) -> bool {
         trimmed,
         "ms-settings:windowsupdate"
             | "ms-settings:network-wifi"
+            | "ms-settings:network-proxy"
             | "ms-settings:bluetooth"
             | "ms-settings:sound"
             | "ms-settings:powersleep"
@@ -35,6 +39,13 @@ pub fn is_allowed_deep_link(raw: &str) -> bool {
             | "ms-settings:dateandtime"
             | "ms-settings:notifications"
             | "ms-settings:personalization"
+            | "ms-settings:developers"
+            | "ms-settings:appsfeatures"
+            | "ms-settings:privacy"
+            | "ms-settings:storagesense"
+            | "ms-settings:about"
+            | "ms-settings:taskbar"
+            | "ms-settings:defaultapps"
     )
 }
 
@@ -167,8 +178,9 @@ fn install_actions_mod(
     exec_slot: HostExecSlot,
 ) -> Result<(), ContextError> {
     let mut m = Module::with_crate_item("host", ["actions"])?;
+    let s_uri = exec_slot.clone();
     m.function("open_uri", move |uri: &str| -> VmResult<bool> {
-        let Some(host) = current_exec_ctx(&exec_slot) else {
+        let Some(host) = current_exec_ctx(&s_uri) else {
             return VmResult::Ok(false);
         };
         if let Err(err) = host.require_permission("deep_link") {
@@ -183,5 +195,26 @@ fn install_actions_mod(
         VmResult::Ok(true)
     })
     .build()?;
+
+    m.function(
+        "open_inline_editor",
+        move |kind: &str, target_index: i64| -> VmResult<bool> {
+            let Some(host) = current_exec_ctx(&exec_slot) else {
+                return VmResult::Ok(false);
+            };
+            let clean = kind.trim();
+            if clean.is_empty() || clean.len() > 48 {
+                return VmResult::Ok(false);
+            }
+            let idx = (target_index >= 0).then_some(target_index as usize);
+            host.queue_action(HostAction::OpenInlineEditor {
+                kind: clean.to_string(),
+                target_index: idx,
+            });
+            VmResult::Ok(true)
+        },
+    )
+    .build()?;
+
     ctx.install(m)
 }

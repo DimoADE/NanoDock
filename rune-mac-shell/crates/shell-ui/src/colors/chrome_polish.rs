@@ -31,9 +31,24 @@ pub(crate) fn launchpad_folder_dim_alpha(dark: bool) -> f32 {
     if dark { 0.48 } else { 0.06 }
 }
 
-/// Both themes use a charcoal veil above the native blur. Solid when transparency is reduced.
-pub(crate) fn center_backdrop(reduced: bool) -> Color {
-    srgb_rgba(26, 27, 32, if reduced { 1.0 } else { 0.68 })
+/// Theme-aware panel backdrop plate used when `CenterMist` is not active (e.g. Reduce Transparency).
+/// Solid when transparency is reduced.
+pub(crate) fn center_backdrop(dark: bool, reduced: bool) -> Color {
+    if dark {
+        srgb_rgba(26, 27, 32, if reduced { 1.0 } else { 0.68 })
+    } else {
+        srgb_rgba(242, 243, 247, if reduced { 1.0 } else { 0.78 })
+    }
+}
+
+/// High-contrast `(primary, secondary, muted)` deep charcoal foreground ink for Light-theme
+/// floating cards over the bright `CenterMist` backdrop.
+pub(crate) fn mist_panel_light_ink() -> (Color, Color, Color) {
+    (
+        srgb_rgba(16, 17, 22, 0.96),
+        srgb_rgba(20, 22, 28, 0.78),
+        srgb_rgba(24, 26, 34, 0.62),
+    )
 }
 
 /// Unified frosted-glass surface fill used across cards, dock, and overlays when

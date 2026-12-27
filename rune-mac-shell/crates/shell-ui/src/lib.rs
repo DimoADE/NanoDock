@@ -31,6 +31,7 @@ pub mod tray_strip;
 pub mod tray_strip_island;
 pub mod update_prompt;
 pub mod widget_renderer;
+pub mod widget_settings_window;
 pub mod win_controls;
 
 pub use macos_optical::{MipmapIconHandle, MipmapIconPayload};
@@ -181,12 +182,12 @@ pub use popover::{
     TRAY_OVERFLOW_PAD_X_DIP, TRAY_OVERFLOW_PAD_Y_DIP, TRAY_OVERFLOW_SLOT_H_DIP,
     TRAY_OVERFLOW_SLOT_W_DIP, TrayOverflowClickCallback, TrayOverflowItem,
     compute_tray_overflow_size_dip, tray_overflow_slot_rect_dip,
-    WIDGET_GALLERY_HEIGHT_DIP, WIDGET_GALLERY_WIDTH_DIP, WIDGET_INSPECTOR_HEIGHT_DIP,
-    WIDGET_INSPECTOR_WIDTH_DIP, WIDGET_SETTINGS_HEIGHT_DIP, WIDGET_SETTINGS_WIDTH_DIP,
-    WIFI_BARS_1_ICON, WIFI_BARS_2_ICON, WIFI_BARS_3_ICON, WIFI_OFF_SLASH_ICON,
-    WidgetDevInspectorState, WidgetGalleryActiveDrag, WidgetGalleryMode, WidgetGallerySizeFilter,
-    WidgetGalleryState,
-    WidgetInspectorTab, WidgetSettingsAction,
+    WIDGET_GALLERY_HEIGHT_DIP, WIDGET_GALLERY_WIDTH_DIP, WIDGET_INLINE_EDITOR_WIDTH_DIP,
+    WIDGET_INSPECTOR_HEIGHT_DIP, WIDGET_INSPECTOR_WIDTH_DIP, WIDGET_SETTINGS_HEIGHT_DIP,
+    WIDGET_SETTINGS_WIDTH_DIP, WIFI_BARS_1_ICON, WIFI_BARS_2_ICON, WIFI_BARS_3_ICON,
+    WIFI_OFF_SLASH_ICON, WidgetDevInspectorState, WidgetGalleryActiveDrag, WidgetGalleryMode,
+    WidgetGallerySizeFilter, WidgetGalleryState, WidgetInlineEditorState, WidgetInspectorTab,
+    WidgetSettingsAction,
     WidgetSettingsCityItem, WidgetSettingsState, WifiNetworkViewItem, WindowFanArcLayout, WindowFanCard, WindowFanCardHit,
     WindowFanCloseCallback, WindowFanSelectAction, WindowFanSelectCallback, battery_wear_percent, build_volume_hud_tree,
     compute_battery_popover_height_dip, compute_max_submenu_width_dip,

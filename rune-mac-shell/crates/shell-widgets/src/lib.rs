@@ -23,10 +23,10 @@ pub use host::{
     BUILTIN_KV_NAMESPACE, BatteryDeviceTelemetry, HostAction, HostLogBuffer,
     HostTelemetrySnapshot, SwrNetService, WeatherCityCandidate, WidgetKvStore, WidgetLocale,
     decode_kv_filename_stem, detect_current_location_blocking, detect_current_location_for_locale,
-    encode_kv_filename_stem, format_date_label, format_weekday_label, is_allowed_deep_link,
-    is_ssrf_blocked_ip, localize_builtin_widget_meta, localize_city_name, namespace_key,
-    sanitize_clipboard_summary, search_weather_cities, search_weather_cities_for_locale,
-    timezone_city_coords,
+    encode_kv_filename_stem, format_date_label, format_weekday_label, instance_namespace_key,
+    is_allowed_deep_link, is_ssrf_blocked_ip, localize_builtin_widget_meta, localize_city_name,
+    namespace_key, sanitize_clipboard_summary, search_weather_cities,
+    search_weather_cities_for_locale, timezone_city_coords,
 };
 pub use manifest::is_clipboard_preview_permitted;
 pub use sandbox::{

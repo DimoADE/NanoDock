@@ -6,7 +6,7 @@ use std::time::Instant;
 use rune::WindowHandle;
 use shell_compositor::{
     HostBackdropController, MenuSurfaceSubclass, OutsideClickDismissGuard, PopoverAnchor,
-    PopoverDismissTarget, RectPx,
+    PopoverDismissTarget, RectPx, hide_overlay_window,
 };
 use shell_ui::{
     MenuBarTriggerKind, MenuItemHit, MenuSubmenuSide, POPOVER_SHADOW_MARGIN_DIP, PopoverContent,
@@ -14,10 +14,178 @@ use shell_ui::{
     hit_test_menu_with_submenu_at,
 };
 use shell_win32::MonitorMetrics;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_EXSTYLE, GetWindowLongW, IsWindow, SetForegroundWindow, SetWindowLongW, WS_EX_NOACTIVATE,
+};
+
+use crate::state::ShellRuntime;
 
 use super::super::volume_hud::VolumeHudController;
 use super::monitor_context::PopoverMonitorContext;
 use super::source::ActivePopoverSource;
+
+pub(super) struct ReleasedHwndResources {
+    pub(super) _mist: Option<super::mist::CenterMist>,
+    pub(super) _dismiss_guard: Option<OutsideClickDismissGuard>,
+    pub(super) _backdrop: Option<HostBackdropController>,
+    pub(super) _surface_subclass: Option<Arc<Mutex<MenuSurfaceSubclass>>>,
+}
+
+pub(super) struct PopoverClosePlan {
+    pub(super) old_mist: Option<super::mist::CenterMist>,
+    pub(super) old_guard: Option<OutsideClickDismissGuard>,
+    pub(super) hwnd_to_unfocus: isize,
+    pub(super) was_open: bool,
+    pub(super) was_widget_drag_source: bool,
+    pub(super) surface_subclass: Option<Arc<Mutex<MenuSurfaceSubclass>>>,
+    pub(super) hide_hwnd: isize,
+    pub(super) backdrop: Option<HostBackdropController>,
+    pub(super) release_on_close: bool,
+    pub(super) defer_gpu_release: bool,
+    pub(super) hard_hide: bool,
+    pub(super) push_state_update: bool,
+}
+
+pub(super) fn set_hwnd_keyboard_focusable(hwnd: isize, focusable: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    let hwnd_win = HWND(hwnd as *mut core::ffi::c_void);
+    unsafe {
+        if !IsWindow(Some(hwnd_win)).as_bool() {
+            return;
+        }
+        let ex = GetWindowLongW(hwnd_win, GWL_EXSTYLE);
+        let next_ex = if focusable {
+            ex & !(WS_EX_NOACTIVATE.0 as i32)
+        } else {
+            ex | (WS_EX_NOACTIVATE.0 as i32)
+        };
+        if next_ex != ex {
+            let _ = SetWindowLongW(hwnd_win, GWL_EXSTYLE, next_ex);
+        }
+        if focusable {
+            let _ = SetForegroundWindow(hwnd_win);
+            let _ = SetFocus(Some(hwnd_win));
+        }
+    }
+}
+
+pub(super) fn execute_close_plan_unlocked(
+    mut plan: PopoverClosePlan,
+    popovers: Option<&Arc<Mutex<PopoverController>>>,
+    inline_backdrop: Option<&mut Option<HostBackdropController>>,
+    runtime: &ShellRuntime,
+) {
+    #[cfg(feature = "feat-widgets")]
+    if plan.was_widget_drag_source
+        && let Some(ctrl_arc) = crate::features::widgets_bridge::resolve_widgets_controller()
+        && let Ok(mut ctrl) = ctrl_arc.lock()
+    {
+        ctrl.set_active_external_preview(None, None);
+    }
+    #[cfg(not(feature = "feat-widgets"))]
+    let _ = plan.was_widget_drag_source;
+
+    // Drop `CenterMist` (`DestroyWindow`) and `OutsideClickDismissGuard` (hook detach wait)
+    // strictly outside `Mutex<PopoverController>`.
+    drop(plan.old_mist.take());
+    drop(plan.old_guard.take());
+    set_hwnd_keyboard_focusable(plan.hwnd_to_unfocus, false);
+
+    if plan.was_open {
+        if let Some(ref sub_arc) = plan.surface_subclass
+            && let Ok(sub) = sub_arc.lock()
+        {
+            sub.end_drag_capture();
+            sub.set_interactive_client_rect(None);
+        }
+        if plan.hide_hwnd != 0
+            && let Err(err) = hide_overlay_window(plan.hide_hwnd, plan.backdrop.as_mut())
+        {
+            eprintln!("[shell-app] Popover hide_overlay_window failed: {err}");
+        }
+        if let Some(bd) = plan.backdrop.take() {
+            if let Some(slot) = inline_backdrop {
+                *slot = Some(bd);
+            } else if let Some(pop_arc) = popovers {
+                let stale = {
+                    if let Ok(mut ctrl) = pop_arc.lock()
+                        && ctrl.hwnd == plan.hide_hwnd
+                        && ctrl.backdrop.is_none()
+                    {
+                        ctrl.backdrop = Some(bd);
+                        None
+                    } else {
+                        Some(bd)
+                    }
+                };
+                drop(stale);
+            }
+        }
+        if !plan.release_on_close || !(plan.defer_gpu_release && plan.hide_hwnd != 0) {
+            runtime.windows.popover_handle.hide();
+        }
+        if plan.push_state_update {
+            if plan.hard_hide {
+                runtime.windows.popover_handle.update(|state, tx| {
+                    state.hard_hide();
+                    tx.instant();
+                });
+            } else {
+                runtime.windows.popover_handle.update(|state, _| {
+                    state.close();
+                });
+            }
+        }
+    }
+    runtime.broadcast_to_all_menubars_if(|state| {
+        let mut changed = false;
+        if state.active_trigger.is_some() {
+            state.active_trigger = None;
+            changed = true;
+        }
+        if state.tray_collection_open {
+            state.tray_collection_open = false;
+            changed = true;
+        }
+        changed
+    });
+}
+
+pub(super) fn sync_control_center_slider_cache(
+    ctrl: &PopoverController,
+    source: &ActivePopoverSource,
+    runtime: &ShellRuntime,
+) {
+    if matches!(
+        source,
+        ActivePopoverSource::MenuBar(MenuBarTriggerKind::ControlCenter)
+    ) {
+        *ctrl
+            .slider_rect_win_dip
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        let slider_cache = Arc::clone(&ctrl.slider_rect_win_dip);
+        runtime.windows.popover_handle.update(move |st, _| {
+            if let Some(r) = st.volume_slider_rect_in_window_dip() {
+                *slider_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+            }
+        });
+        if let Some(ref sub_arc) = ctrl.surface_subclass
+            && let Ok(sub) = sub_arc.lock()
+        {
+            let _ = sub.post_state_updated();
+        }
+    } else {
+        *ctrl
+            .slider_rect_win_dip
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
 
 pub(super) struct PendingPopoverShow {
     pub(super) source: ActivePopoverSource,
@@ -151,16 +319,6 @@ impl PopoverController {
     /// Volume HUD without leaving an empty glass box.
     pub fn set_volume_hud(&mut self, volume_hud: Weak<Mutex<VolumeHudController>>) {
         self.volume_hud = Some(volume_hud);
-    }
-
-    /// Immediately hides any visible Volume HUD when Control Center opens.
-    pub fn hide_volume_hud_now(&self) {
-        if let Some(hud_weak) = &self.volume_hud
-            && let Some(hud_arc) = hud_weak.upgrade()
-            && let Ok(mut hud) = hud_arc.lock()
-        {
-            hud.hide();
-        }
     }
 
     /// Returns the active card's physical screen rectangle (excluding the `20 DIP` shadow margin).

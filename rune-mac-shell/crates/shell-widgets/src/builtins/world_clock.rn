@@ -160,7 +160,7 @@ fn load_cities() {
             }
         }
     }
-    if list.len() >= 2 {
+    if list.len() >= 1 {
         return list;
     }
     let defaults = [];
@@ -282,20 +282,17 @@ fn compute_zone(city, utc_mins, dst_active, use_24h, base_day_shift) {
     }
 }
 
-fn read_dst_mode() {
-    match ::host::storage::get_str("dst_mode") {
-        Some(v) => v,
-        None => "auto",
-    }
+fn kv_key(ctx, suffix) {
+    `wc_${ctx.instance_id}_${suffix}`
 }
 
-pub fn on_action(_ctx, slot_id) {
+pub fn on_action(ctx, slot_id) {
     if slot_id == "next_pair" {
-        let cur = read_kv_int("sec_idx", 1);
+        let cur = read_kv_int(kv_key(ctx, "sec_idx"), 1);
         let next = (cur + 1) % 1000;
-        ::host::storage::set_str("sec_idx", `${next}`);
+        ::host::storage::set_str(kv_key(ctx, "sec_idx"), `${next}`);
     } else if slot_id == "toggle_dst" {
-        let mode = read_dst_mode();
+        let mode = ::host::config::get("dst_mode", "auto");
         let next_mode = if mode == "auto" {
             "on"
         } else if mode == "on" {
@@ -303,7 +300,7 @@ pub fn on_action(_ctx, slot_id) {
         } else {
             "auto"
         };
-        ::host::storage::set_str("dst_mode", next_mode);
+        ::host::config::set("dst_mode", next_mode);
     }
 }
 
@@ -344,15 +341,15 @@ fn city_row(key, z) {
 pub fn render(ctx) {
     let now = ::host::time::now();
     let use_24h = ::host::config::get_bool("use_24h", true);
-    let cfg_dst = ::host::config::get("dst_mode", "");
-    let kv_dst = read_dst_mode();
-    let eff_dst_mode = if kv_dst != "auto" { kv_dst } else if cfg_dst.len() > 0 { cfg_dst } else { "auto" };
+    let eff_dst_mode = ::host::config::get("dst_mode", "auto");
     let dst_active = if eff_dst_mode == "on" {
         true
     } else if eff_dst_mode == "off" {
         false
     } else {
-        now.month >= 4 && now.month <= 10
+        (now.month > 3 && now.month < 11)
+            || (now.month == 3 && now.day >= 10)
+            || (now.month == 11 && now.day <= 3)
     };
 
     let utc_mins = if now.unix_secs > 0 {
@@ -376,7 +373,7 @@ pub fn render(ctx) {
 
     let z0 = zones[0];
     let sec_pick = if total > 1 {
-        1 + (read_kv_int("sec_idx", 0) % (total - 1))
+        1 + (read_kv_int(kv_key(ctx, "sec_idx"), 0) % (total - 1))
     } else {
         0
     };
@@ -578,7 +575,7 @@ pub fn render(ctx) {
             ui::icon("ico", "globe", 15.0, "accent"),
             ui::text("ttl", title, "headline", 13.5, #{ role: "primary", bold: true }),
             ui::spacer("sp", 6.0),
-            ui::badge("dst_b", dst_btn_lbl, Some("clock"), if dst_active { "warning" } else { "secondary" }),
+            ui::button("dst_b", dst_btn_lbl, "toggle_dst", if dst_active { "warning" } else { "secondary" }, #{ symbol: "clock", min_h: 24.0 }),
             ui::button("sw", "", "next_pair", "secondary", #{ symbol: "arrow.up.arrow.down", min_w: 26.0, min_h: 24.0 }),
         ]),
         ui::row("r0", 8.0, 0.0, "stretch", med_top),

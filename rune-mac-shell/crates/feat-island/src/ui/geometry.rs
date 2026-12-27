@@ -4,8 +4,9 @@
 use shell_island_core::IslandAlertKind;
 
 use super::model::{
-    ISLAND_COMPACT_H_DIP, ISLAND_COMPACT_IDLE_SHRINK_SECS, ISLAND_COMPACT_MIN_W_DIP,
-    ISLAND_COMPACT_PARK_PAD_DIP, ISLAND_EDGE_STRIP_LONG_DIP, ISLAND_EDGE_STRIP_THICK_DIP,
+    ISLAND_BRIDGE_RELEASE_GAP_DIP, ISLAND_COMPACT_H_DIP, ISLAND_COMPACT_IDLE_SHRINK_SECS,
+    ISLAND_COMPACT_MIN_W_DIP, ISLAND_COMPACT_PARK_PAD_DIP, ISLAND_DETACHED_H_DIP,
+    ISLAND_DETACHED_W_DIP, ISLAND_EDGE_STRIP_LONG_DIP, ISLAND_EDGE_STRIP_THICK_DIP,
     ISLAND_EXPANDED_H_DIP, ISLAND_EXPANDED_W_DIP, ISLAND_MAIN_CANVAS_PAD_DIP,
     ISLAND_PAGE_AI_AGENTS, ISLAND_PAGE_AI_QUOTA, ISLAND_PAGE_CALENDAR, ISLAND_PAGE_CLIPBOARD,
     ISLAND_PAGE_DEVICES, ISLAND_PAGE_HEALTH, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA,
@@ -226,12 +227,21 @@ impl NanoIslandState {
         let notch = self.is_effective_edge_notch();
 
         if self.config.dock_mode.is_vertical() {
-            let body_w = if self.has_any_v2_module() {
-                ew + ISLAND_ALERT_VERTICAL_HEADROOM_DIP
+            let bridge_w = if self.config.enable_liquid_bridge {
+                ISLAND_VERTICAL_W_DIP + ISLAND_BRIDGE_RELEASE_GAP_DIP + ISLAND_DETACHED_W_DIP + 28.0
             } else {
-                ew.max(cw_c + ISLAND_ALERT_VERTICAL_HEADROOM_DIP)
+                0.0
             };
-            let body_h = eh.max(ch_c);
+            let body_w = if self.has_any_v2_module() {
+                (ew + ISLAND_ALERT_VERTICAL_HEADROOM_DIP).max(bridge_w)
+            } else {
+                ew.max(cw_c + ISLAND_ALERT_VERTICAL_HEADROOM_DIP).max(bridge_w)
+            };
+            let body_h = eh.max(ch_c).max(if self.config.enable_liquid_bridge {
+                ISLAND_DETACHED_H_DIP * 2.0 + 180.0
+            } else {
+                0.0
+            });
             let pad_w = if notch { pad } else { pad * 2.0 };
             (body_w + pad_w, body_h + pad * 2.0)
         } else {
@@ -240,15 +250,28 @@ impl NanoIslandState {
             } else {
                 cw_c
             };
-            let body_w = ew
+            // Reserve full horizontal & vertical Liquid Bridge merge/detach corridor inside the
+            // fixed transparent canvas so bridging NEVER resizes or shifts the main Win32 HWND
+            // (zero SwapChain rebuild, zero top-pill teleport, zero clipped corner artifacts).
+            let (bridge_w, bridge_h) = if self.config.enable_liquid_bridge {
+                (
+                    ISLAND_DETACHED_W_DIP * 2.0 + 220.0,
+                    ISLAND_COMPACT_H_DIP + ISLAND_BRIDGE_RELEASE_GAP_DIP + ISLAND_DETACHED_H_DIP
+                        + 40.0,
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            let body_w = (ew
                 .max(cw_c)
                 .max(max_compact)
                 .max(ISLAND_ALERT_MIN_CANVAS_W_DIP)
-                + ISLAND_IM_WING_SIDE_HEADROOM_DIP * 2.0;
+                + ISLAND_IM_WING_SIDE_HEADROOM_DIP * 2.0)
+                .max(bridge_w);
             let body_h = if self.has_any_v2_module() {
-                eh + ISLAND_ALERT_HORIZONTAL_HEADROOM_DIP
+                (eh + ISLAND_ALERT_HORIZONTAL_HEADROOM_DIP).max(bridge_h)
             } else {
-                eh.max(ch_c + ISLAND_ALERT_HORIZONTAL_HEADROOM_DIP)
+                eh.max(ch_c + ISLAND_ALERT_HORIZONTAL_HEADROOM_DIP).max(bridge_h)
             };
             let pad_h = if notch { pad } else { pad * 2.0 };
             (body_w + pad * 2.0, body_h + pad_h)
@@ -531,7 +554,9 @@ impl NanoIslandState {
         if self.phase == IslandPhase::Expanded
             && !matches!(
                 alert.kind,
-                IslandAlertKind::AiAgentDone | IslandAlertKind::AiAgentApproval
+                IslandAlertKind::AiAgentDone
+                    | IslandAlertKind::AiAgentApproval
+                    | IslandAlertKind::HealthReminder
             )
         {
             return None;
@@ -546,6 +571,7 @@ impl NanoIslandState {
         let (target_w, target_h) = match alert.kind {
             IslandAlertKind::InputHud => (200.0_f32, 36.0_f32),
             IslandAlertKind::OtpVerification => (276.0_f32, 62.0_f32),
+            IslandAlertKind::HealthReminder => (320.0_f32, 56.0_f32),
             _ => (276.0_f32, 56.0_f32),
         };
         let bw = target_w.min((cw - 8.0).max(120.0)).min(cw);

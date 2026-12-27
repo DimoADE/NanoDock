@@ -232,6 +232,8 @@ pub fn init_desktop_widgets_surface(
             c.set_primary_monitor_id(bridge.primary_monitor_id());
             c.rebuild_views_from_layout();
             c.set_app_handle(handle.clone());
+            bridge.set_desktop_widgets_surface_wake(c.surface_wake());
+            bridge.set_desktop_widgets_handle(handle.clone());
             bridge.set_widget_summary(c.build_runtime_summary());
         }
     } else if is_virtual_desktop && let Ok(mut c) = ctrl.lock() {

@@ -30,6 +30,14 @@ pub fn on_action(_ctx, slot_id) {
         ::host::media::prev();
     } else if slot_id == "mute" {
         ::host::audio::toggle_mute();
+    } else if slot_id == "vol_down" {
+        let cur = ::host::audio::status().volume;
+        let next = if cur > 10 { cur - 10 } else { 0 };
+        ::host::audio::set_volume(next);
+    } else if slot_id == "vol_up" {
+        let cur = ::host::audio::status().volume;
+        let next = if cur + 10 < 100 { cur + 10 } else { 100 };
+        ::host::audio::set_volume(next);
     }
 }
 
@@ -200,7 +208,9 @@ pub fn render(ctx) {
                         ui::icon("v_ico", `${vol_icon}`, 13.5, "on_color"),
                         ui::text("v_lbl", if audio.muted { ::host::i18n::tr("系统音频已静音", "系統音訊已靜音", "System Muted") } else { ::host::i18n::tr("系统输出音量", "系統輸出音量", "System Volume") }, "caption", 11.5, #{ role: "on_color", bold: true }),
                         ui::spacer("sp_v", 4.0),
+                        ui::button("vd", "", "vol_down", "on_color", #{ symbol: "minus", min_w: 24.0, min_h: 24.0 }),
                         ui::text("v_pct", `${audio.volume}%`, "caption", 12.0, #{ role: "on_color", bold: true, tabular: true }),
+                        ui::button("vu", "", "vol_up", "on_color", #{ symbol: "plus", min_w: 24.0, min_h: 24.0 }),
                     ]),
                     ui::gauge("vol_g", vol_01, 4.5, "on_color"),
                 ])

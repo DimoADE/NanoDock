@@ -92,10 +92,26 @@ pub enum WidgetSettingsAction {
     ClearPhotoFolder {
         instance_id: u64,
     },
+    CommitInlineEditor(Box<WidgetInlineEditorCommit>),
+    DeleteInlineItem {
+        instance_id: u64,
+        kind: String,
+        index: usize,
+    },
     ResetDefaults {
         instance_id: u64,
     },
     Close,
+}
+
+/// Boxed payload for [`WidgetSettingsAction::CommitInlineEditor`] to keep `PopoverAction` compact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WidgetInlineEditorCommit {
+    pub instance_id: u64,
+    pub kind: String,
+    pub target_index: Option<usize>,
+    pub primary: String,
+    pub secondary: String,
 }
 
 /// Interactive state rendered inside [`PopoverContent::WidgetSettings`].

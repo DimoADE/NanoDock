@@ -382,8 +382,13 @@ impl ShellRuntime {
     }
 
     /// Stores the latest Windows Personalization snapshot and synchronizes `Reduce Transparency`
-    /// while preserving the shell's default dark visual baseline.
+    /// and active Light/Dark theme surfaces (including live `CenterMist` backdrops).
     pub fn apply_personalize_snapshot(&self, snap: crate::os_services::PersonalizeSnapshot) {
+        let prev_dark = self.effective_dark_theme();
+        let prev_reduce_tp = self
+            .motion_state
+            .os_reduce_transparency
+            .load(Ordering::Acquire);
         let changed = {
             let mut guard = self
                 .telemetry.last_personalize
@@ -399,6 +404,7 @@ impl ShellRuntime {
             !snap.enable_transparency || query_system_reduce_transparency()
         };
         let dark = self.effective_dark_theme();
+        let dark_changed = prev_dark != dark;
         self.update_toast_banner(move |state| {
             state.set_dark(dark);
         });
@@ -426,6 +432,17 @@ impl ShellRuntime {
             self.wake_all_menubar_surfaces();
         }
         self.sync_os_reduce_transparency(reduce_tp);
+        if prev_reduce_tp == reduce_tp
+            && (dark_changed || (!self.is_headless && self.is_popover_open()))
+            && let Some(cb) = self
+                .core_callbacks
+                .overlay_backdrop_sync_cb
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+        {
+            cb(reduce_tp);
+        }
         self.sync_files_appearance();
         self.sync_search_appearance();
         self.sync_archive_appearance();
@@ -709,11 +726,8 @@ impl ShellRuntime {
     }
 
     /// Synchronizes theme, Reduce Transparency, locale, and sidebar presentation into the
-    /// standalone Widget Library window.
+    /// standalone Widget Library and Widget Settings windows.
     pub fn sync_widget_gallery_appearance(&self) {
-        let Some(gallery) = std::sync::OnceLock::get(&self.windows.widget_gallery) else {
-            return;
-        };
         let locale = self.locale();
         let dark = self.effective_dark_theme();
         let rt = self.effective_reduce_transparency();
@@ -724,12 +738,22 @@ impl ShellRuntime {
             .settings()
             .preferences
             .tiled_sidebar;
-        gallery.update(move |state, _| {
-            state.locale = locale;
-            state.dark = dark;
-            state.reduced = rt;
-            state.tiled_sidebar = tiled;
-        });
+        if let Some(gallery) = std::sync::OnceLock::get(&self.windows.widget_gallery) {
+            gallery.update(move |state, _| {
+                state.locale = locale;
+                state.dark = dark;
+                state.reduced = rt;
+                state.tiled_sidebar = tiled;
+            });
+        }
+        if let Some(wset) = std::sync::OnceLock::get(&self.windows.widget_settings) {
+            wset.update(move |state, _| {
+                state.locale = locale;
+                state.dark = dark;
+                state.reduce_transparency = rt;
+                state.tiled_sidebar = tiled;
+            });
+        }
     }
 
     /// Synchronizes persisted `NanoMonitorPreferences` into both `MonitorService` and the UI window.

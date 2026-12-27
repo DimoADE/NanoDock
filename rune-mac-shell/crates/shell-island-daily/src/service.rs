@@ -512,7 +512,10 @@ impl DailyService {
     pub fn tick(&self, now_unix_secs: i64) {
         let mut changed = false;
         let mut alerted = false;
+        let mut minute_advanced = false;
         if let Ok(mut guard) = self.shared.inner.lock() {
+            let prev_tick = guard.last_tick_unix_secs;
+            minute_advanced = prev_tick.div_euclid(60) != now_unix_secs.div_euclid(60);
             guard.last_tick_unix_secs = now_unix_secs;
             let tz = guard.tz_offset_secs;
 
@@ -532,6 +535,7 @@ impl DailyService {
             let merged_ref = inner.merged_events_cache.as_deref().unwrap_or(&[]);
             let health_alerts = inner.persisted.health.tick(now_unix_secs, tz, merged_ref);
             if !health_alerts.is_empty() {
+                changed = true;
                 alerted = true;
                 guard.pending_alerts.extend(health_alerts);
             }
@@ -539,7 +543,7 @@ impl DailyService {
         if changed {
             let _ = self.save_to_disk();
         }
-        if changed || alerted {
+        if changed || alerted || minute_advanced {
             self.shared.notify_on_change();
         }
     }

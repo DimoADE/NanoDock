@@ -151,10 +151,11 @@ pub fn toggle_apple_menu_from_hotkey(
     popovers: &Arc<Mutex<PopoverController>>,
     spotlight: &Arc<Mutex<SpotlightController>>,
 ) {
-    if let Ok(mut ctrl) = popovers.lock()
-        && ctrl.active_menubar_trigger() == Some(MenuBarTriggerKind::AppleMenu)
-    {
-        ctrl.close(runtime);
+    let is_apple_open = popovers
+        .lock()
+        .is_ok_and(|ctrl| ctrl.active_menubar_trigger() == Some(MenuBarTriggerKind::AppleMenu));
+    if is_apple_open {
+        PopoverController::close_arc(popovers, runtime);
         return;
     }
 
@@ -255,10 +256,11 @@ pub fn toggle_menubar_trigger_settled_on_monitor(
     spotlight: &Arc<Mutex<SpotlightController>>,
 ) {
     let kind = trigger.kind();
-    if let Ok(mut ctrl) = popovers.lock()
-        && ctrl.active_menubar_trigger() == Some(kind)
-    {
-        ctrl.close(runtime);
+    let already_open = popovers
+        .lock()
+        .is_ok_and(|ctrl| ctrl.active_menubar_trigger() == Some(kind));
+    if already_open {
+        PopoverController::close_arc(popovers, runtime);
         return;
     }
     let fsm_trig = match kind {
@@ -362,19 +364,14 @@ fn dispatch_menubar_trigger_on_monitor(
         .unwrap_or_else(|_| "Alt+Space".to_string());
     let (anchor, content) = build_menubar_trigger_payload(trigger, runtime, &hotkey_label);
 
-    let active_after = if let Ok(mut ctrl) = popovers.lock() {
-        ctrl.open_or_toggle_on_monitor(
-            ActivePopoverSource::MenuBar(kind),
-            anchor,
-            monitor_ctx,
-            content,
-            runtime,
-            popovers,
-        );
-        ctrl.active_menubar_trigger()
-    } else {
-        None
-    };
+    let active_after = PopoverController::open_or_toggle_on_monitor_arc(
+        popovers,
+        ActivePopoverSource::MenuBar(kind),
+        anchor,
+        monitor_ctx,
+        content,
+        runtime,
+    );
     if active_after == Some(MenuBarTriggerKind::ControlCenter)
         && let Some(hmon) = cc_target_hmon
     {
@@ -458,25 +455,14 @@ pub fn handle_menubar_hover_switch_on_monitor(
     };
 
     let (anchor, content) = build_menubar_trigger_payload(trigger, runtime, &hotkey_label);
-    let switched_kind = if let Ok(mut ctrl) = popovers.lock()
-        && ctrl.active_menubar_trigger().is_some()
-        && ctrl.active_menubar_trigger() != Some(target_kind)
-    {
-        ctrl.last_hover_switch_at = None;
-        ctrl.show_content_on_monitor(
-            ActivePopoverSource::MenuBar(target_kind),
-            anchor,
-            monitor_ctx,
-            content,
-            false,
-            true,
-            runtime,
-            popovers,
-        );
-        Some(target_kind)
-    } else {
-        None
-    };
+    let switched_kind = PopoverController::switch_menubar_menu_in_place_arc(
+        popovers,
+        target_kind,
+        anchor,
+        monitor_ctx,
+        content,
+        runtime,
+    );
     if switched_kind == Some(MenuBarTriggerKind::ControlCenter)
         && let Some(hmon) = cc_target_hmon
     {

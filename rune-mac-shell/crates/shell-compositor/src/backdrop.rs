@@ -303,10 +303,11 @@ impl CenterMistStyle {
 
     /// Resolves the `(r, g, b, alpha)` tint for the Control Center & Notification Center mist.
     ///
-    /// Matches macOS's always-dark scrim behind Control Center and Notification Center: both Light
-    /// and Dark shell themes lay down a deep charcoal/midnight darkening veil over the desktop so
-    /// bright windows are darkened and dark wallpapers become even deeper, guaranteeing crisp
-    /// white-foreground contrast on the floating Liquid Glass cards above.
+    /// - Dark theme lays down a deep charcoal/midnight darkening veil over the desktop so bright
+    ///   windows are tamed and white-foreground glass cards remain high contrast.
+    /// - Light theme lays down a luminous cool-white translucent mist so dark-foreground glass
+    ///   cards remain crisp and legible over both bright and dark desktop wallpapers while clearly
+    ///   distinguishing Light mode from Dark mode.
     #[inline]
     pub fn tint_rgba(self) -> [f32; 4] {
         match (self.dark, self.frosted, self.tinted) {
@@ -316,14 +317,14 @@ impl CenterMistStyle {
             (true, false, true) => [10.0 / 255.0, 11.0 / 255.0, 15.0 / 255.0, 0.76],
             // Dark Liquid Glass Clear: deep dark veil that stays airier than Tinted.
             (true, false, false) => [12.0 / 255.0, 13.0 / 255.0, 18.0 / 255.0, 0.64],
-            // Light Frosted: dark charcoal veil paired with dark-surface white card typography.
-            (false, true, _) => [16.0 / 255.0, 18.0 / 255.0, 24.0 / 255.0, 0.68],
-            // Light Liquid Glass Tinted: always-dark macOS scrim so white text stays crisp on any
-            // bright or dark wallpaper behind the floating glass cards.
-            (false, false, true) => [12.0 / 255.0, 13.0 / 255.0, 18.0 / 255.0, 0.72],
-            // Light Liquid Glass Clear: slightly airier dark veil that still darkens bright
-            // desktops and deepens dark wallpapers for white card text legibility.
-            (false, false, false) => [14.0 / 255.0, 16.0 / 255.0, 22.0 / 255.0, 0.62],
+            // Light Frosted: luminous cool-white matte veil paired with dark card typography.
+            (false, true, _) => [244.0 / 255.0, 245.0 / 255.0, 249.0 / 255.0, 0.72],
+            // Light Liquid Glass Tinted: crisp bright cool-white mist keeping dark card text
+            // legible over both dark and light wallpapers.
+            (false, false, true) => [240.0 / 255.0, 242.0 / 255.0, 248.0 / 255.0, 0.66],
+            // Light Liquid Glass Clear: airier bright mist that stays distinctly light while
+            // letting more desktop vibrancy shine through.
+            (false, false, false) => [246.0 / 255.0, 247.0 / 255.0, 251.0 / 255.0, 0.54],
         }
     }
 

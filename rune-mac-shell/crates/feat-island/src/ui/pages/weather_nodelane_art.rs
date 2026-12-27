@@ -66,6 +66,79 @@ impl SeededRng {
     }
 }
 
+fn push_soft_glow(mut shape: Shape, cx: f32, cy: f32, max_r: f32, tint: Color) -> Shape {
+    for (frac, weight) in [
+        (1.00_f32, 0.14_f32),
+        (0.76, 0.18),
+        (0.56, 0.22),
+        (0.38, 0.26),
+        (0.22, 0.30),
+    ] {
+        shape = shape.fill(
+            circle_pts(cx, cy, max_r * frac, 28),
+            tint.alpha((tint.a * weight).clamp(0.0, 1.0)),
+        );
+    }
+    shape
+}
+
+fn draw_sky_celestial_and_haze(
+    mut shape: Shape,
+    rng: &mut SeededRng,
+    scene: WeatherSkyScene,
+    is_day: bool,
+    pal: &WeatherIslandPalette,
+) -> Shape {
+    // 1. Celestial glow / stars / lightning behind mountains (soft concentric radial falloff).
+    match scene {
+        WeatherSkyScene::Clear | WeatherSkyScene::Cloud => {
+            if !is_day {
+                for i in 0..38 {
+                    let sx = rng.next_range(480);
+                    let sy = rng.next_range(130);
+                    let sr = if i % 4 == 0 { 1.1 } else { 0.65 };
+                    shape = shape.fill(circle_pts(sx, sy, sr, 8), pal.star_tint);
+                }
+                shape = push_soft_glow(shape, 236.0, 26.0, 74.0, pal.moon_glow_core);
+                shape = shape.fill(crescent_moon_pts(236.0, 26.0, 10.5), pal.ice);
+            } else {
+                shape = push_soft_glow(shape, 236.0, 18.0, 128.0, pal.sun_glow_outer);
+                shape = push_soft_glow(shape, 236.0, 18.0, 58.0, pal.sun_glow_core);
+            }
+        }
+        WeatherSkyScene::Storm => {
+            shape = push_soft_glow(shape, 272.0, 62.0, 118.0, pal.storm_glow).fill(
+                vec![
+                    [295.0, 0.0],
+                    [250.0, 59.0],
+                    [270.0, 53.0],
+                    [232.0, 108.0],
+                    [283.0, 44.0],
+                    [263.0, 50.0],
+                    [303.0, 0.0],
+                ],
+                pal.lightning_tint,
+            );
+        }
+        _ => {}
+    }
+
+    // 2. Soft feathered atmospheric haze clouds (gentle radial layers instead of hard discs).
+    let cloud_count = if scene == WeatherSkyScene::Clear { 3 } else { 5 };
+    for _ in 0..cloud_count {
+        let cx = 72.0 + rng.next_range(336);
+        let cy = 28.0 + rng.next_range(108);
+        let r = 38.0 + rng.next_range(30);
+        let soft = pal.haze_tint.alpha((pal.haze_tint.a * 0.45).clamp(0.0, 1.0));
+        shape = shape
+            .fill(circle_pts(cx, cy, r, 24), soft)
+            .fill(circle_pts(cx, cy, r * 0.65, 20), soft)
+            .fill(circle_pts(cx - 26.0, cy + 10.0, r * 0.72, 20), soft)
+            .fill(circle_pts(cx + 26.0, cy + 10.0, r * 0.72, 20), soft);
+    }
+    shape
+}
+
 /// Renders the full-bleed atmospheric sky backdrop (sky gradient, distant mountain silhouettes,
 /// weather precipitation/celestial cues, and legibility vignette).
 pub(crate) fn render_weather_sky_backdrop(
@@ -94,57 +167,14 @@ pub(crate) fn render_weather_sky_backdrop(
             .child(base);
     }
 
-    let mut shape = Shape::new().view_box(480.0, 268.0);
     let mut rng = SeededRng(1583);
-
-    // 1. Celestial glow / stars / lightning behind mountains.
-    match scene {
-        WeatherSkyScene::Clear | WeatherSkyScene::Cloud => {
-            if !is_day {
-                for i in 0..38 {
-                    let sx = rng.next_range(480);
-                    let sy = rng.next_range(130);
-                    let sr = if i % 4 == 0 { 1.1 } else { 0.65 };
-                    shape = shape.fill(circle_pts(sx, sy, sr, 8), pal.star_tint);
-                }
-                shape = shape.fill(circle_pts(236.0, 24.0, 56.0, 20), pal.moon_glow_core);
-                shape = shape.fill(crescent_moon_pts(236.0, 24.0, 11.0), pal.ice);
-            } else {
-                shape = shape
-                    .fill(circle_pts(236.0, 18.0, 118.0, 24), pal.sun_glow_outer)
-                    .fill(circle_pts(236.0, 18.0, 52.0, 20), pal.sun_glow_core);
-            }
-        }
-        WeatherSkyScene::Storm => {
-            shape = shape
-                .fill(circle_pts(272.0, 62.0, 116.0, 24), pal.storm_glow)
-                .fill(
-                    vec![
-                        [295.0, 0.0],
-                        [250.0, 59.0],
-                        [270.0, 53.0],
-                        [232.0, 108.0],
-                        [283.0, 44.0],
-                        [263.0, 50.0],
-                        [303.0, 0.0],
-                    ],
-                    pal.lightning_tint,
-                );
-        }
-        _ => {}
-    }
-
-    // 2. Soft atmospheric haze clouds.
-    let cloud_count = if scene == WeatherSkyScene::Clear { 4 } else { 7 };
-    for _ in 0..cloud_count {
-        let cx = 64.0 + rng.next_range(352);
-        let cy = 22.0 + rng.next_range(120);
-        let r = 34.0 + rng.next_range(34);
-        shape = shape
-            .fill(circle_pts(cx, cy, r, 16), pal.haze_tint)
-            .fill(circle_pts(cx - 28.0, cy + 12.0, r * 0.72, 14), pal.haze_tint)
-            .fill(circle_pts(cx + 28.0, cy + 12.0, r * 0.72, 14), pal.haze_tint);
-    }
+    let mut shape = draw_sky_celestial_and_haze(
+        Shape::new().view_box(480.0, 268.0),
+        &mut rng,
+        scene,
+        is_day,
+        pal,
+    );
 
     // 3. Dual layered dark mountain silhouettes across the lower horizon.
     shape = shape

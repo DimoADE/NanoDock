@@ -22,9 +22,9 @@ use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_MENU;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, HHOOK, HOOKPROC, MSG, MsgWaitForMultipleObjects, PM_NOREMOVE, PM_REMOVE,
-    PeekMessageW, PostThreadMessageW, QS_ALLINPUT, SetWindowsHookExW, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WINDOWS_HOOK_ID, WM_QUIT, WM_USER,
+    CallNextHookEx, HHOOK, HOOKPROC, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
+    PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOWS_HOOK_ID, WM_QUIT, WM_USER,
 };
 
 use crate::hit_test::RectPx;
@@ -134,6 +134,7 @@ struct DismissHookServiceHandle {
 
 static DISMISS_HOOK_SERVICE: Mutex<Option<Arc<DismissHookServiceHandle>>> = Mutex::new(None);
 static NEXT_DISMISS_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+const DISMISS_SERVICE_REPLY_TIMEOUT: Duration = Duration::from_millis(800);
 
 fn ensure_dismiss_hook_service() -> Result<Arc<DismissHookServiceHandle>> {
     let mut guard = DISMISS_HOOK_SERVICE
@@ -154,10 +155,17 @@ fn ensure_dismiss_hook_service() -> Result<Arc<DismissHookServiceHandle>> {
         })
         .map_err(|e| CompositorError::win32("spawn(OutsideClickDismissGuard)", e.to_string()))?;
 
-    let (thread_id, hook_thread_rust_id) = match ready_rx.recv() {
+    let (thread_id, hook_thread_rust_id) = match ready_rx.recv_timeout(DISMISS_SERVICE_REPLY_TIMEOUT)
+    {
         Ok(Ok(ids)) => ids,
         Ok(Err(err)) => return Err(err),
-        Err(_) => {
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            return Err(CompositorError::win32(
+                "OutsideClickDismissGuard",
+                "timed out waiting for persistent hook service thread initialization",
+            ));
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
             return Err(CompositorError::win32(
                 "OutsideClickDismissGuard",
                 "persistent hook service thread exited before initialization completed",
@@ -281,16 +289,28 @@ impl OutsideClickDismissGuard {
             }));
         }
         // SAFETY: `service.thread_id` initialized its Win32 message queue before exposing its TID.
-        unsafe {
-            let _ = PostThreadMessageW(
+        if let Err(err) = unsafe {
+            PostThreadMessageW(
                 service.thread_id,
                 WM_DISMISS_SERVICE_CMD,
                 WPARAM(0),
                 LPARAM(0),
-            );
+            )
+        } {
+            let mut q = service
+                .commands
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            q.retain(|cmd| {
+                !matches!(cmd, DismissServiceCommand::Attach(a) if a.session_id == session_id)
+            });
+            return Err(CompositorError::win32(
+                "PostThreadMessageW(WM_DISMISS_SERVICE_CMD)",
+                err.to_string(),
+            ));
         }
 
-        match reply_rx.recv() {
+        match reply_rx.recv_timeout(DISMISS_SERVICE_REPLY_TIMEOUT) {
             Ok(Ok(())) => Ok(Self {
                 session_id,
                 service,
@@ -298,7 +318,36 @@ impl OutsideClickDismissGuard {
                 paused,
             }),
             Ok(Err(err)) => Err(err),
-            Err(_) => Err(CompositorError::win32(
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                shared.stopped.store(true, Ordering::Release);
+                {
+                    let mut q = service
+                        .commands
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    q.retain(|cmd| {
+                        !matches!(cmd, DismissServiceCommand::Attach(a) if a.session_id == session_id)
+                    });
+                    q.push_back(DismissServiceCommand::Detach {
+                        session_id,
+                        done_tx: None,
+                    });
+                }
+                // SAFETY: Best-effort wakeup so any late-attached session is detached cleanly.
+                unsafe {
+                    let _ = PostThreadMessageW(
+                        service.thread_id,
+                        WM_DISMISS_SERVICE_CMD,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+                Err(CompositorError::win32(
+                    "OutsideClickDismissGuard",
+                    "timed out waiting for persistent hook service thread to attach session",
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(CompositorError::win32(
                 "OutsideClickDismissGuard",
                 "persistent hook service thread stopped while attaching session",
             )),
@@ -448,7 +497,14 @@ fn dispatch_dismiss_callback(
     session.fired_callback = true;
     let cb = Arc::clone(&session.on_dismiss);
     if cb_tx.send(Box::new(move || cb())).is_err() {
-        let _ = catch_unwind(AssertUnwindSafe(|| (session.on_dismiss)()));
+        // Never invoke `on_dismiss` synchronously on the persistent hook service thread: doing so
+        // can ABBA-deadlock with a UI thread holding a business lock while awaiting Attach/Detach.
+        let fallback_cb = Arc::clone(&session.on_dismiss);
+        let _ = thread::Builder::new()
+            .name("shell-compositor-dismiss-cb-fallback".to_string())
+            .spawn(move || {
+                let _ = catch_unwind(AssertUnwindSafe(|| fallback_cb()));
+            });
     }
 }
 
@@ -618,8 +674,16 @@ fn run_persistent_dismiss_service_thread(
                 &mut raw_mouse_sub,
             );
 
+            let has_pending_cmd = !commands
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty();
+            if has_pending_cmd {
+                continue;
+            }
+
             let wait_ms = compute_service_wait_ms(&sessions);
-            let _ = MsgWaitForMultipleObjects(None, false, wait_ms, QS_ALLINPUT);
+            let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
 
             let mut quit = false;
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -749,7 +813,7 @@ impl WinXHotkeyGuard {
             .spawn(move || run_winx_hook_thread(thread_stopped, on_trigger, ready_tx))
             .map_err(|e| CompositorError::win32("spawn(WinXHotkeyGuard)", e.to_string()))?;
 
-        match ready_rx.recv() {
+        match ready_rx.recv_timeout(DISMISS_SERVICE_REPLY_TIMEOUT) {
             Ok(Ok(thread_id)) => Ok(Self {
                 thread_id,
                 stopped,
@@ -759,7 +823,14 @@ impl WinXHotkeyGuard {
                 let _ = join_handle.join();
                 Err(err)
             }
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                stopped.store(true, Ordering::Release);
+                Err(CompositorError::win32(
+                    "WinXHotkeyGuard",
+                    "timed out waiting for Win+X hook thread initialization",
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = join_handle.join();
                 Err(CompositorError::win32(
                     "WinXHotkeyGuard",
@@ -827,7 +898,7 @@ fn run_winx_hook_thread(
             .ok();
 
         while !stopped.load(Ordering::Acquire) {
-            let _ = MsgWaitForMultipleObjects(None, false, u32::MAX, QS_ALLINPUT);
+            let _ = MsgWaitForMultipleObjectsEx(None, u32::MAX, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
                     drop(cb_tx);
@@ -840,7 +911,12 @@ fn run_winx_hook_thread(
                 if msg.message == WM_WIN_X_TRIGGERED && !stopped.load(Ordering::Acquire) {
                     inject_win_menu_mask_keyup();
                     if cb_tx.send(Arc::clone(&on_trigger)).is_err() {
-                        let _ = catch_unwind(AssertUnwindSafe(|| on_trigger()));
+                        let fallback_cb = Arc::clone(&on_trigger);
+                        let _ = thread::Builder::new()
+                            .name("shell-compositor-winx-cb-fallback".to_string())
+                            .spawn(move || {
+                                let _ = catch_unwind(AssertUnwindSafe(|| fallback_cb()));
+                            });
                     }
                 }
             }

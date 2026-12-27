@@ -422,21 +422,9 @@ impl NanoIslandState {
     pub fn set_hub_snapshot(&mut self, snapshot: shell_island_core::IslandHubSnapshot) {
         let prev_alert_id = self.hub.active_alert.as_ref().map(|a| a.id.clone());
         let next_alert_id = snapshot.active_alert.as_ref().map(|a| a.id.clone());
+        let next_alert_ttl = snapshot.active_alert.as_ref().map(|a| a.ttl_secs);
         if prev_alert_id != next_alert_id {
-            self.alert_drag_offset_x = 0.0;
-            self.alert_drag_spring.snap(0.0);
-            self.alert_hovered = false;
-            self.fx.last_alert_id_for_reveal = next_alert_id.clone();
-            if next_alert_id.is_some() {
-                if self.reduce_motion {
-                    self.alert_reveal.snap(1.0);
-                } else {
-                    self.alert_reveal.snap(0.0);
-                    self.alert_reveal.set_target(1.0);
-                }
-            } else {
-                self.alert_reveal.snap(0.0);
-            }
+            self.on_active_alert_changed(next_alert_id, next_alert_ttl);
         }
         let im_total: u32 = snapshot
             .devices

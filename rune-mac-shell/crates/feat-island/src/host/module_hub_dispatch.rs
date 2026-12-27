@@ -109,6 +109,8 @@ impl IslandModuleHub {
         self.daily.set_health_config(HealthReminderConfig {
             water_daily_goal_ml: prefs.health_water_goal_ml.clamp(500, 6000),
             water_cup_ml: prefs.health_water_cup_ml.clamp(50, 1000),
+            active_start_hour: 0,
+            active_end_hour: 0,
             sedentary_interval_mins: prefs.health_sedentary_mins.clamp(15, 180),
             eye_care_interval_mins: prefs.health_eye_care_mins.clamp(10, 120),
             ..HealthReminderConfig::default()

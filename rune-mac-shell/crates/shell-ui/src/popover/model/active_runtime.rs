@@ -316,6 +316,12 @@ impl PopoverActiveRuntime {
                     caption, photo_dir,
                 )))
             }
+            PopoverContent::WidgetInlineEditor(ed) => {
+                Self::WidgetSettings(Box::new(WidgetSettingsRuntime::from_settings(
+                    &ed.initial_primary,
+                    &ed.initial_secondary,
+                )))
+            }
             PopoverContent::DownloadsStack { .. } => Self::DownloadsStack(Box::default()),
             PopoverContent::Menu { .. }
             | PopoverContent::Tooltip(_)
@@ -344,6 +350,10 @@ impl PopoverActiveRuntime {
                 | (Self::WidgetGallery(_), PopoverContent::WidgetGallery(_))
                 | (Self::StackEditor(_), PopoverContent::StackEditor(_))
                 | (Self::WidgetSettings(_), PopoverContent::WidgetSettings(_))
+                | (
+                    Self::WidgetSettings(_),
+                    PopoverContent::WidgetInlineEditor(_)
+                )
                 | (
                     Self::DownloadsStack(_),
                     PopoverContent::DownloadsStack { .. }

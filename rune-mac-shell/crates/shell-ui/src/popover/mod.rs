@@ -28,6 +28,7 @@ pub mod gallery_window;
 mod gallery_window_nav;
 pub mod gallery_workshop;
 mod widget_gallery_grid;
+mod widget_inline_editor;
 mod widget_inspector;
 mod widget_settings;
 mod widget_settings_panels;
@@ -138,6 +139,9 @@ pub use tray_overflow::{
 pub use widget_gallery::{
     WIDGET_GALLERY_HEIGHT_DIP, WIDGET_GALLERY_WIDTH_DIP, WidgetGalleryActiveDrag,
     WidgetGalleryMode, WidgetGallerySizeFilter, WidgetGalleryState,
+};
+pub use widget_inline_editor::{
+    WIDGET_INLINE_EDITOR_WIDTH_DIP, WidgetInlineEditorState, widget_inline_editor_size_dip,
 };
 pub use widget_inspector::{
     WIDGET_INSPECTOR_HEIGHT_DIP, WIDGET_INSPECTOR_WIDTH_DIP, WidgetDevInspectorState,

@@ -921,6 +921,8 @@ fn apply_state_to_app_handle(
         st.blur_percent = snap.surface_style.blur_percent;
         st.glass_tinted = snap.surface_style.glass_tinted;
         st.frosted = snap.surface_style.is_frosted();
+        st.low_cost_igpu = snap.surface_style.low_cost_igpu;
+        st.host_backdrop_unavailable = snap.surface_style.host_backdrop_unavailable;
         st.allow_screenshots = snap.allow_screenshots;
         st.dark = snap.dark;
         st.reduce_transparency = snap.reduce_transparency;

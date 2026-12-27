@@ -13,7 +13,7 @@ use shell_win32::DisplayDescriptor;
 use crate::ui::reconcile_cards_to_work_area;
 
 const CURRENT_LAYOUT_SCHEMA_VERSION: u32 = 4;
-const BUILTIN_SEED_VERSION: u32 = 9;
+const BUILTIN_SEED_VERSION: u32 = 11;
 const SEED_VERSION_FILENAME: &str = ".builtin_seed_version";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

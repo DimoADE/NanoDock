@@ -274,15 +274,24 @@ fn build_outside_click_guard(
         let escape_pressed =
             unsafe { ((GetAsyncKeyState(i32::from(VK_ESCAPE.0)) as u16) & 0x8000) != 0 };
         let mut defer_to_menubar_switch = false;
-        if !escape_pressed
-            && let Some(ctrl_arc) = self_weak.upgrade()
-            && let Ok(ctrl) = ctrl_arc.lock()
-            && ctrl.dismiss_generation == expected_gen
-            && let Some(active_kind) = ctrl.active_menubar_trigger()
-        {
-            let mon_id = ctrl
-                .active_monitor_id()
-                .unwrap_or_else(|| runtime_clone.primary_monitor_id());
+        let active_menubar = if !escape_pressed {
+            self_weak.upgrade().and_then(|ctrl_arc| {
+                // Use non-blocking `try_lock` strictly to copy two `Copy` fields so the callback
+                // worker never stalls on `PopoverController` or holds the mutex across Win32 calls.
+                let ctrl = ctrl_arc.try_lock().ok()?;
+                if ctrl.dismiss_generation != expected_gen {
+                    return None;
+                }
+                let active_kind = ctrl.active_menubar_trigger()?;
+                let mon_id = ctrl
+                    .active_monitor_id()
+                    .unwrap_or_else(|| runtime_clone.primary_monitor_id());
+                Some((active_kind, mon_id))
+            })
+        } else {
+            None
+        };
+        if let Some((active_kind, mon_id)) = active_menubar {
             let is_primary = mon_id == 0 || mon_id == runtime_clone.primary_monitor_id();
             if trigger_owner_hwnd != 0
                 && let Some((in_menubar, live_hit)) =
@@ -309,25 +318,23 @@ fn build_outside_click_guard(
             }
         }
         runtime_clone.windows.popover_handle.update(move |state, tx| {
-            let matches_gen = weak_ui
-                .upgrade()
-                .and_then(|ctrl_arc| {
-                    ctrl_arc
-                        .lock()
-                        .ok()
-                        .map(|ctrl| ctrl.dismiss_generation == expected_gen)
-                })
-                .unwrap_or(false);
+            let Some(ctrl_arc) = weak_ui.upgrade() else {
+                return;
+            };
+            let matches_gen = ctrl_arc
+                .lock()
+                .ok()
+                .is_some_and(|ctrl| ctrl.dismiss_generation == expected_gen);
             if !matches_gen {
                 return;
             }
             if defer_to_menubar_switch {
-                if let Some(ctrl_arc) = weak_ui.upgrade()
-                    && let Ok(mut ctrl) = ctrl_arc.lock()
-                    && ctrl.dismiss_generation == expected_gen
-                {
-                    ctrl.rearm_dismiss_guard(&rt_ui, &ctrl_arc, target_ui);
-                }
+                PopoverController::rearm_dismiss_guard_if_gen_arc(
+                    &ctrl_arc,
+                    expected_gen,
+                    &rt_ui,
+                    target_ui,
+                );
                 return;
             }
             // Never dismiss an open popover when a fullscreen screenshot overlay is active
@@ -336,24 +343,24 @@ fn build_outside_click_guard(
                 && (rt_ui.is_screenshot_yield_active()
                     || shell_win32::query_active_screenshot_overlay(&rt_ui.own_hwnds_vec()).active);
             if screenshot_active {
-                if let Some(ctrl_arc) = weak_ui.upgrade()
-                    && let Ok(mut ctrl) = ctrl_arc.lock()
-                    && ctrl.dismiss_generation == expected_gen
-                {
-                    ctrl.rearm_dismiss_guard(&rt_ui, &ctrl_arc, target_ui);
-                }
+                PopoverController::rearm_dismiss_guard_if_gen_arc(
+                    &ctrl_arc,
+                    expected_gen,
+                    &rt_ui,
+                    target_ui,
+                );
                 return;
             }
             // Layered Escape: if Control Center has an inline Wi-Fi password input or
             // iOS floating sheet open, dismiss ONLY that inner sheet first and re-arm
             // the guard so clicking outside or pressing Escape again closes Control Center.
             if escape_pressed && state.handle_escape_key(Some(tx)) {
-                if let Some(ctrl_arc) = weak_ui.upgrade()
-                    && let Ok(mut ctrl) = ctrl_arc.lock()
-                    && ctrl.dismiss_generation == expected_gen
-                {
-                    ctrl.rearm_dismiss_guard(&rt_ui, &ctrl_arc, target_ui);
-                }
+                PopoverController::rearm_dismiss_guard_if_gen_arc(
+                    &ctrl_arc,
+                    expected_gen,
+                    &rt_ui,
+                    target_ui,
+                );
                 return;
             }
             // If a menu item was already clicked and is mid-confirm-flash, flush and
@@ -361,20 +368,13 @@ fn build_outside_click_guard(
             if state.flush_confirm_flash_action() {
                 return;
             }
-            if let Some(ctrl_arc) = weak_ui.upgrade()
-                && let Ok(mut ctrl) = ctrl_arc.lock()
-                && ctrl.dismiss_generation == expected_gen
-            {
-                let dismissed_menubar_kind = if escape_pressed {
-                    None
-                } else {
-                    ctrl.active_menubar_trigger()
-                };
-                ctrl.close_with_state(state, &rt_ui);
-                if let Some(kind) = dismissed_menubar_kind {
-                    ctrl.record_outside_menubar_dismiss(kind);
-                }
-            }
+            PopoverController::close_with_state_if_gen_arc(
+                &ctrl_arc,
+                expected_gen,
+                !escape_pressed,
+                state,
+                &rt_ui,
+            );
         });
     });
     let dismiss_options = OutsideClickDismissOptions {
@@ -470,6 +470,146 @@ impl PopoverController {
             self_arc,
         ) {
             self.dismiss_guard = Some(guard);
+        }
+    }
+
+    /// Lock-free variant of [`Self::rearm_dismiss_guard`] guarded by `expected_gen`: drops the
+    /// previous guard and starts the replacement `OutsideClickDismissGuard` strictly OUTSIDE
+    /// `Mutex<PopoverController>`.
+    pub(super) fn rearm_dismiss_guard_if_gen_arc(
+        popovers: &Arc<Mutex<PopoverController>>,
+        expected_gen: u64,
+        runtime: &Arc<ShellRuntime>,
+        dismiss_target: PopoverDismissTarget,
+    ) {
+        let prep = {
+            let Ok(mut ctrl) = popovers.lock() else {
+                return;
+            };
+            if ctrl.dismiss_generation != expected_gen || ctrl.active_source.is_none() {
+                return;
+            }
+            ctrl.dismiss_generation = ctrl.dismiss_generation.wrapping_add(1);
+            let next_gen = ctrl.dismiss_generation;
+            let effective_target = ctrl
+                .active_dismiss_target
+                .clone()
+                .unwrap_or(dismiss_target);
+            let paused = ctrl.should_pause_dismiss_guard(runtime);
+            let sync_slot = ctrl.outside_dismiss_sync_slot();
+            let old_guard = ctrl.dismiss_guard.take();
+            (old_guard, effective_target, next_gen, paused, sync_slot)
+        };
+        let (old_guard, effective_target, next_gen, paused, sync_slot) = prep;
+        drop(old_guard);
+        if let Ok(guard) = build_outside_click_guard(
+            effective_target,
+            next_gen,
+            paused,
+            sync_slot,
+            runtime,
+            popovers,
+        ) {
+            let stale = {
+                let Ok(mut ctrl) = popovers.lock() else {
+                    drop(guard);
+                    return;
+                };
+                if ctrl.dismiss_generation == next_gen && ctrl.active_source.is_some() {
+                    ctrl.dismiss_guard.replace(guard)
+                } else {
+                    Some(guard)
+                }
+            };
+            drop(stale);
+        }
+    }
+
+    /// Lock-free variant of [`Self::install_or_update_dismiss_guard`]: drops stale guards and
+    /// creates new `OutsideClickDismissGuard` sessions strictly OUTSIDE `Mutex<PopoverController>`.
+    pub(super) fn install_or_update_dismiss_guard_arc(
+        popovers: &Arc<Mutex<PopoverController>>,
+        needs_dismiss_guard: bool,
+        dismiss_target: PopoverDismissTarget,
+        expected_gen: u64,
+        runtime: &Arc<ShellRuntime>,
+    ) {
+        enum Action {
+            Done(Option<OutsideClickDismissGuard>),
+            Create {
+                old_guard: Option<OutsideClickDismissGuard>,
+                target: PopoverDismissTarget,
+                paused: bool,
+                sync_slot: super::state::OutsideDismissSyncSlot,
+            },
+        }
+        let action = {
+            let Ok(mut ctrl) = popovers.lock() else {
+                return;
+            };
+            if ctrl.dismiss_generation != expected_gen || ctrl.active_source.is_none() {
+                return;
+            }
+            if !needs_dismiss_guard {
+                Action::Done(ctrl.dismiss_guard.take())
+            } else if let Some(guard) = ctrl.dismiss_guard.as_ref()
+                && !guard.is_dismissed()
+            {
+                guard.update_target(dismiss_target);
+                ctrl.sync_dismiss_guard_paused(runtime);
+                Action::Done(None)
+            } else {
+                let old_guard = ctrl.dismiss_guard.take();
+                let paused = ctrl.should_pause_dismiss_guard(runtime);
+                let sync_slot = ctrl.outside_dismiss_sync_slot();
+                Action::Create {
+                    old_guard,
+                    target: dismiss_target,
+                    paused,
+                    sync_slot,
+                }
+            }
+        };
+        match action {
+            Action::Done(old_guard) => drop(old_guard),
+            Action::Create {
+                old_guard,
+                target,
+                paused,
+                sync_slot,
+            } => {
+                drop(old_guard);
+                match build_outside_click_guard(
+                    target,
+                    expected_gen,
+                    paused,
+                    sync_slot,
+                    runtime,
+                    popovers,
+                ) {
+                    Ok(guard) => {
+                        let stale = {
+                            let Ok(mut ctrl) = popovers.lock() else {
+                                drop(guard);
+                                return;
+                            };
+                            if ctrl.dismiss_generation == expected_gen
+                                && ctrl.active_source.is_some()
+                            {
+                                ctrl.dismiss_guard.replace(guard)
+                            } else {
+                                Some(guard)
+                            }
+                        };
+                        drop(stale);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[shell-app] OutsideClickDismissGuard::start_with_callbacks failed: {err}"
+                        );
+                    }
+                }
+            }
         }
     }
 

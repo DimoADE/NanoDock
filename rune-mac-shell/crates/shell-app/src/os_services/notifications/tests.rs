@@ -167,3 +167,33 @@ fn wpn_event_reducer_handles_added_updated_tag_dedup_and_deleted_none() {
     ));
     assert!(items.is_empty());
 }
+
+#[test]
+fn recv_with_timeout_or_cancel_invokes_cancel_on_timeout_and_returns_ready_value() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (tx, rx) = mpsc::sync_channel::<u32>(1);
+    tx.try_send(7).unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let c1 = Arc::clone(&cancelled);
+    let val = listener::recv_with_timeout_or_cancel(&rx, Duration::from_millis(50), move || {
+        c1.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(val, Some(7));
+    assert!(!cancelled.load(Ordering::SeqCst));
+
+    let (_keep_tx, slow_rx) = mpsc::sync_channel::<u32>(1);
+    let c2 = Arc::clone(&cancelled);
+    let timed_out =
+        listener::recv_with_timeout_or_cancel(&slow_rx, Duration::from_millis(20), move || {
+            c2.store(true, Ordering::SeqCst);
+        });
+    assert_eq!(timed_out, None);
+    assert!(
+        cancelled.load(Ordering::SeqCst),
+        "timeout path must invoke cancellation callback"
+    );
+}

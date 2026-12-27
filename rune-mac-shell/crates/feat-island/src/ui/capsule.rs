@@ -140,30 +140,42 @@ pub(crate) fn island_notch_background_styled(
     blur_percent: u32,
     palette: &IslandPalette,
 ) -> El {
+    island_notch_background_styled_tinted(
+        size,
+        corner_r,
+        notch_edge,
+        style,
+        dark,
+        reduce_transparency,
+        glass_tinted,
+        blur_percent,
+        palette,
+        None,
+    )
+}
+
+/// Renders the GPU concave-eared Edge Notch silhouette with an optional seamless fill override
+/// (used so full-bleed atmospheric pages like the NodeLane Weather Island unify their concave
+/// cat-ears with the sky gradient across all material styles).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn island_notch_background_styled_tinted(
+    size: (f32, f32),
+    corner_r: f32,
+    notch_edge: u8,
+    style: IslandStyleMode,
+    dark: bool,
+    reduce_transparency: bool,
+    glass_tinted: bool,
+    blur_percent: u32,
+    palette: &IslandPalette,
+    fill_override: Option<Color>,
+) -> El {
     let (w, h) = size;
     let rect = [0.0, 0.0, w, h];
-    let spec = match style {
-        IslandStyleMode::LiquidGlass | IslandStyleMode::FloatingCloud => {
-            LiquidBridgeSpec::liquid_glass(
-                rect,
-                corner_r,
-                [0.0; 4],
-                0.0,
-                0.0,
-                dark,
-                reduce_transparency,
-            )
-        }
-        IslandStyleMode::Frosted => LiquidBridgeSpec::frosted_glass(
-            rect,
-            corner_r,
-            [0.0; 4],
-            0.0,
-            0.0,
-            dark,
-            reduce_transparency,
-        ),
-        IslandStyleMode::Classic | IslandStyleMode::CreamWarm => LiquidBridgeSpec::classic(
+    let spec = if fill_override.is_some() {
+        // Full-bleed atmospheric pages (e.g. Weather Island) use opaque matte cat-ears so the
+        // ears match `sky_top`/`sky_bottom` with 0 color seam even in Liquid Glass / Frosted modes.
+        LiquidBridgeSpec::classic(
             rect,
             corner_r,
             [0.0; 4],
@@ -171,10 +183,48 @@ pub(crate) fn island_notch_background_styled(
             0.0,
             if style.is_cream_warm() { false } else { dark },
             reduce_transparency,
-        ),
+        )
+    } else {
+        match style {
+            IslandStyleMode::LiquidGlass | IslandStyleMode::FloatingCloud => {
+                LiquidBridgeSpec::liquid_glass(
+                    rect,
+                    corner_r,
+                    [0.0; 4],
+                    0.0,
+                    0.0,
+                    dark,
+                    reduce_transparency,
+                )
+            }
+            IslandStyleMode::Frosted => LiquidBridgeSpec::frosted_glass(
+                rect,
+                corner_r,
+                [0.0; 4],
+                0.0,
+                0.0,
+                dark,
+                reduce_transparency,
+            ),
+            IslandStyleMode::Classic | IslandStyleMode::CreamWarm => LiquidBridgeSpec::classic(
+                rect,
+                corner_r,
+                [0.0; 4],
+                0.0,
+                0.0,
+                if style.is_cream_warm() { false } else { dark },
+                reduce_transparency,
+            ),
+        }
     };
-    let spec = apply_skin_bridge_palette_styled(spec, style, glass_tinted, blur_percent, palette)
-        .with_notch_edge(notch_edge);
+    let mut spec =
+        apply_skin_bridge_palette_styled(spec, style, glass_tinted, blur_percent, palette)
+            .with_notch_edge(notch_edge);
+    if let Some(fill) = fill_override {
+        spec.refract_strength = 0.0;
+        spec.blur_mix = 0.0;
+        spec = spec.with_palette(color_to_bridge_rgba(fill), spec.rim_rgba);
+    }
     el().key("island-edge-notch-bg")
         .absolute(0.0, 0.0)
         .size(w.max(1.0), h.max(1.0))

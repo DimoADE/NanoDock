@@ -22,9 +22,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-use crate::agent_probe_win::{is_dimo_window, probe_local_agent_activity};
+use crate::agent_probe_win::{
+    AgentActivityMtimes, MtimeActivityTracker, collect_local_agent_probe_raw, is_dimo_window,
+    probe_agents_from_snapshot,
+};
 
 const HINT_STALE_SECS: i64 = 15 * 60;
+/// Abandoned `Thinking` hint files older than 90s must never stay armed and later emit a
+/// phantom `Thinking -> Completed` alert when they expire.
+const THINKING_HINT_STALE_SECS: i64 = 90;
+/// Queued `AiAgentDone` alerts older than 30s are discarded before display so sessions that
+/// finished while NanoIsland was hidden/disabled never resurrect as "newly completed".
+pub const STALE_AGENT_ALERT_SECS: i64 = 30;
 const COMPLETED_HOLD_SECS: i64 = 60;
 const COMPLETED_ALERT_TTL_SECS: u32 = 12;
 const APPROVAL_ALERT_TTL_SECS: u32 = 20;
@@ -237,7 +246,12 @@ pub fn read_hint_files_in_dir(dir: &Path, now_unix_secs: i64) -> Vec<AgentHintSi
         if signal.updated_unix_secs == 0 {
             signal.updated_unix_secs = now_unix_secs;
         }
-        if now_unix_secs - signal.updated_unix_secs > HINT_STALE_SECS {
+        let max_age = if signal.status == AiAgentStatus::Thinking {
+            THINKING_HINT_STALE_SECS
+        } else {
+            HINT_STALE_SECS
+        };
+        if now_unix_secs - signal.updated_unix_secs > max_age {
             continue;
         }
         signals.push(signal);
@@ -441,11 +455,12 @@ fn merge_hint_signal(
 #[derive(Debug)]
 pub struct AiAgentWatcher {
     hint_dirs: Vec<PathBuf>,
+    mtime_tracker: MtimeActivityTracker,
     previous_states: HashMap<String, AiAgentStatus>,
     completed_hold_until: HashMap<String, i64>,
     entries: Vec<AiAgentEntry>,
     dismissed_completed: HashSet<String>,
-    pending_alerts: Vec<IslandAlertBanner>,
+    pending_alerts: Vec<(i64, IslandAlertBanner)>,
 }
 
 impl AiAgentWatcher {
@@ -458,6 +473,7 @@ impl AiAgentWatcher {
     pub fn with_hint_dirs(hint_dirs: Vec<PathBuf>) -> Self {
         Self {
             hint_dirs,
+            mtime_tracker: MtimeActivityTracker::default(),
             previous_states: HashMap::new(),
             completed_hold_until: HashMap::new(),
             entries: Vec::new(),
@@ -471,6 +487,16 @@ impl AiAgentWatcher {
         &self.hint_dirs
     }
 
+    /// Filters raw filesystem activity timestamps through the sustained-activity tracker so
+    /// startup baselines and one-shot metadata/checkpoint touches never enter `Thinking`.
+    pub(crate) fn filter_sustained_mtimes(
+        &mut self,
+        raw: AgentActivityMtimes,
+        now_unix_secs: i64,
+    ) -> AgentActivityMtimes {
+        self.mtime_tracker.filter_sustained(raw, now_unix_secs)
+    }
+
     /// Polls live Win32 top-level windows, read-only hint directories, and running local CLI
     /// agent processes, returning any newly emitted completion/approval alerts.
     pub fn poll_system(&mut self, now_unix_secs: i64) -> Vec<IslandAlertBanner> {
@@ -479,7 +505,9 @@ impl AiAgentWatcher {
         for dir in &self.hint_dirs {
             file_hints.extend(read_hint_files_in_dir(dir, now_unix_secs));
         }
-        let probe_hints = probe_local_agent_activity(&windows, now_unix_secs);
+        let (procs, raw_mtimes) = collect_local_agent_probe_raw(&windows);
+        let filtered_mtimes = self.filter_sustained_mtimes(raw_mtimes, now_unix_secs);
+        let probe_hints = probe_agents_from_snapshot(&procs, &windows, filtered_mtimes, now_unix_secs);
         let hints = merge_file_and_probe_hints(file_hints, probe_hints);
         self.ingest_observations(&windows, &hints, now_unix_secs)
     }
@@ -565,7 +593,10 @@ impl AiAgentWatcher {
 
         self.previous_states = next_states;
         self.entries = next_entries;
-        self.pending_alerts.extend(new_alerts.iter().cloned());
+        self.pending_alerts
+            .retain(|(ts, _)| now_unix_secs.saturating_sub(*ts) <= STALE_AGENT_ALERT_SECS);
+        self.pending_alerts
+            .extend(new_alerts.iter().cloned().map(|a| (now_unix_secs, a)));
         new_alerts
     }
 
@@ -588,9 +619,23 @@ impl AiAgentWatcher {
         &self.entries
     }
 
-    /// Drains all queued completion/approval alert banners.
+    /// Drains all queued completion/approval alert banners, discarding any that aged past
+    /// [`STALE_AGENT_ALERT_SECS`] relative to `now_unix_secs`.
+    pub fn take_alerts_at(&mut self, now_unix_secs: i64) -> Vec<IslandAlertBanner> {
+        std::mem::take(&mut self.pending_alerts)
+            .into_iter()
+            .filter_map(|(ts, banner)| {
+                (now_unix_secs.saturating_sub(ts) <= STALE_AGENT_ALERT_SECS).then_some(banner)
+            })
+            .collect()
+    }
+
+    /// Drains all currently queued completion/approval alert banners.
     pub fn take_alerts(&mut self) -> Vec<IslandAlertBanner> {
         std::mem::take(&mut self.pending_alerts)
+            .into_iter()
+            .map(|(_, banner)| banner)
+            .collect()
     }
 }
 

@@ -9,12 +9,11 @@ use shell_widget_ir::{CallbackToken, WidgetRenderMode, WidgetTree};
 
 use shell_ui::colors::{island_palette_for_style_tinted, island_rgb_color};
 use nano_i18n::UiLocale;
-use shell_ui::motion::SPRING_ISLAND_DETACH;
 use shell_ui::widget_renderer::{render_widget_tree_localized, resolve_widget_palette};
 
 use super::capsule::widget_background_for_island_style;
 use super::copy::island_copy;
-use super::expanded::{render_page_body, stable_widget_instance_id};
+use super::expanded::{builtin_page_accent, render_page_body, stable_widget_instance_id};
 pub use super::model::{ISLAND_DETACHED_RADIUS_DIP, ISLAND_DETACHED_SHADOW_PAD_DIP};
 use super::state::{
     ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_W_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_AI_AGENTS,
@@ -287,7 +286,8 @@ fn render_detached_header(s: &DetachedIslandState) -> El {
         s.reduce_transparency,
         s.album_accent_rgb,
     );
-    let accent = island_rgb_color(s.accent_rgb, 0.95);
+    let accent = builtin_page_accent(&s.widget_id, &palette)
+        .unwrap_or_else(|| island_rgb_color(s.accent_rgb, 0.95));
 
     let drag_handle = row()
         .key("detached-drag-handle")
@@ -562,11 +562,7 @@ pub fn detached_island_view(s: &DetachedIslandState) -> El {
         .key(format!("detached-island-card-{}", s.widget_id))
         .absolute(pad, pad)
         .size(w, h)
-        .motion(if s.reduce_motion {
-            Spring::NONE
-        } else {
-            SPRING_ISLAND_DETACH
-        })
+        .motion(Spring::NONE)
         .hit()
         .on_hover_change(|state: &mut DetachedIslandState, inside: bool, _| {
             state.hovered = inside;

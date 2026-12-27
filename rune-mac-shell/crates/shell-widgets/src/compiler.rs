@@ -13,9 +13,9 @@ use crate::host::context::enter_fallback_log;
 use crate::host::log::install_shared_log_and_io_modules;
 use crate::host::{
     HostExecSlot, HostLogBuffer, install_action_modules, install_clipboard_module,
-    install_compute_module, install_config_module, install_i18n_module, install_net_module,
-    install_photos_module, install_storage_module, install_telemetry_modules,
-    install_weather_module,
+    install_compute_module, install_config_module, install_i18n_module, install_market_module,
+    install_net_module, install_photos_module, install_storage_module, install_telemetry_modules,
+    install_translate_module, install_weather_module,
 };
 use crate::manifest::decode_manifest_value;
 
@@ -123,6 +123,8 @@ fn build_shared_sandbox_context() -> Result<SharedSandboxContext, String> {
     install_clipboard_module(&mut ctx, exec_slot.clone()).map_err(|e| e.to_string())?;
     install_net_module(&mut ctx, exec_slot.clone()).map_err(|e| e.to_string())?;
     install_weather_module(&mut ctx, exec_slot.clone()).map_err(|e| e.to_string())?;
+    install_translate_module(&mut ctx, exec_slot.clone()).map_err(|e| e.to_string())?;
+    install_market_module(&mut ctx, exec_slot.clone()).map_err(|e| e.to_string())?;
     install_config_module(&mut ctx, exec_slot.clone()).map_err(|e| e.to_string())?;
     install_storage_module(&mut ctx, exec_slot.clone()).map_err(|e| e.to_string())?;
     install_compute_module(&mut ctx, exec_slot.clone()).map_err(|e| e.to_string())?;

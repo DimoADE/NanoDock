@@ -438,36 +438,56 @@ impl AppsLauncherState {
     }
 
     /// Hydrates prebuilt GPU icon handles (mipmaps generated off the UI thread) into every
-    /// matching tile across `all_apps`, `filtered_apps`, and `recent_apps` in O(tiles).
+    /// matching tile across `all_apps`, `filtered_apps`, `recent_apps`, and `start_search_results`
+    /// in `O(batch)` for `all_apps` (via `app_index_by_id`) and a single pass for secondary lists.
     /// Returns the number of updates that matched at least one tile.
     pub fn update_app_icon_handles_batch(&mut self, updates: Vec<(String, MipmapIconHandle)>) -> usize {
-        let mut applied = 0usize;
-        for (app_id, handle) in updates {
-            let mut matched = false;
-            let mut adopt = |items: &mut [AppsLauncherItem]| {
-                for item in items.iter_mut().filter(|item| item.id == app_id) {
-                    item.set_gpu_icon(handle.clone());
-                    matched = true;
-                }
-            };
-            adopt(&mut self.all_apps);
-            if let Some(ref mut filtered) = self.filtered_apps {
-                adopt(filtered);
-            }
-            adopt(&mut self.recent_apps);
-            for item in self
-                .start_search_results
-                .iter_mut()
-                .filter(|item| item.id == app_id)
+        if updates.is_empty() {
+            return 0;
+        }
+        if self.app_index_by_id.len() != self.all_apps.len() {
+            self.rebuild_app_index();
+        }
+        let mut matched = vec![false; updates.len()];
+        for (u_idx, (app_id, handle)) in updates.iter().enumerate() {
+            if let Some(&idx) = self.app_index_by_id.get(app_id.as_str())
+                && let Some(item) = self.all_apps.get_mut(idx)
+                && item.id == *app_id
             {
                 item.set_gpu_icon(handle.clone());
-                matched = true;
-            }
-            if matched {
-                applied += 1;
+                matched[u_idx] = true;
             }
         }
-        applied
+        let has_secondary = self.filtered_apps.as_ref().is_some_and(|v| !v.is_empty())
+            || !self.recent_apps.is_empty()
+            || !self.start_search_results.is_empty();
+        if has_secondary {
+            let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(updates.len());
+            for (u_idx, (app_id, _)) in updates.iter().enumerate() {
+                by_id.insert(app_id.as_str(), u_idx);
+            }
+            if let Some(ref mut filtered) = self.filtered_apps {
+                for item in filtered.iter_mut() {
+                    if let Some(&u_idx) = by_id.get(item.id.as_str()) {
+                        item.set_gpu_icon(updates[u_idx].1.clone());
+                        matched[u_idx] = true;
+                    }
+                }
+            }
+            for item in &mut self.recent_apps {
+                if let Some(&u_idx) = by_id.get(item.id.as_str()) {
+                    item.set_gpu_icon(updates[u_idx].1.clone());
+                    matched[u_idx] = true;
+                }
+            }
+            for item in &mut self.start_search_results {
+                if let Some(&u_idx) = by_id.get(item.id.as_str()) {
+                    item.set_gpu_icon(updates[u_idx].1.clone());
+                    matched[u_idx] = true;
+                }
+            }
+        }
+        matched.into_iter().filter(|&m| m).count()
     }
 
     /// Returns the 0-based index of the first grid item currently visible in the scrolled viewport.

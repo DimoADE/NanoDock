@@ -14,6 +14,7 @@ pub(crate) mod display_helpers;
 pub mod drag_handoff;
 mod gallery;
 pub mod handle;
+mod inline_editor;
 pub mod island_bridge;
 pub mod layout_store;
 pub mod monitor_surfaces;
@@ -26,6 +27,7 @@ mod scenes_dev;
 mod settings_actions;
 pub mod smart_stack;
 pub mod telemetry_bridge;
+mod widget_settings_window;
 pub mod window_wire;
 mod workshop_host;
 

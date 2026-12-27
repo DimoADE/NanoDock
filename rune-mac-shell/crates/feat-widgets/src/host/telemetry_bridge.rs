@@ -9,8 +9,9 @@ use shell_widgets::{
     format_weekday_label, is_allowed_deep_link, localize_city_name, sanitize_clipboard_summary,
 };
 use shell_win32::{
-    FastTelemetrySample, SystemStatus, clipboard_sequence_number, local_timezone_city_label,
-    open_path_safely, sample_fast_cpu_memory_battery, try_read_clipboard_text_preview,
+    FastTelemetrySample, SystemStatus, clipboard_sequence_number, copy_text_to_clipboard,
+    local_timezone_city_label, open_path_safely, sample_fast_cpu_memory_battery,
+    try_read_clipboard_text_preview,
 };
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -197,11 +198,14 @@ fn collect_battery_telemetry(
         });
     }
     for bt in bt_connected {
+        let Some(pct) = bt.battery_percent else {
+            continue;
+        };
         let kind = classify_bt_entry_kind(&bt).to_string();
         batteries.push(BatteryDeviceTelemetry {
             name: bt.name,
             kind,
-            percent: bt.battery_percent.unwrap_or(100).min(100),
+            percent: pct.min(100),
             charging: false,
         });
     }
@@ -305,7 +309,11 @@ pub fn assemble_telemetry_snapshot(
         } else {
             media.fallback_playing
         },
-        media_progress_01: 0.35,
+        media_progress_01: if (media.active && media.is_playing) || (!media.active && media.fallback_playing) {
+            ((sample.unix_secs % 180) as f64 / 180.0).clamp(0.05, 0.98)
+        } else {
+            0.0
+        },
         clipboard_char_count: sample.sanitized_clip.chars().count(),
         clipboard_preview: sample.sanitized_clip,
         clipboard_mime: if last_clip.is_empty() {
@@ -360,5 +368,13 @@ pub fn dispatch_host_action(action: HostAction, bridge: &dyn WidgetsHostBridge) 
                 }
             }
         }
+        HostAction::CopyClipboardText(text) => {
+            std::thread::spawn(move || {
+                if let Err(err) = copy_text_to_clipboard(&text) {
+                    eprintln!("[feat-widgets] CopyClipboardText failed: {err}");
+                }
+            });
+        }
+        HostAction::SetWidgetSetting { .. } | HostAction::OpenInlineEditor { .. } => {}
     }
 }

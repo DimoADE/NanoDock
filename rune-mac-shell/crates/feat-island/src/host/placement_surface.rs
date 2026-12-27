@@ -252,7 +252,6 @@ mod handoff_tests {
             canvas_rect_px: None,
             animated_handoff: true,
             awaiting_detached_ready: true,
-            main_capsule_px: RectPx::new(830, 8, 1090, 52),
             canvas_expanded_for_bridge: false,
             pending_hide_detached: false,
         });

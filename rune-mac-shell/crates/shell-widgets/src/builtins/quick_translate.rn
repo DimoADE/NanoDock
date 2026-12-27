@@ -2,7 +2,7 @@ pub fn manifest() {
     #{
         id: "quick_translate",
         name: "快捷翻译",
-        description: "读取剪贴板摘要、自动中英互译与离线词典释义，支持外链详译与一键复制译文",
+        description: "实时监听剪贴板在线中英互译、一键写入剪贴板与手动快捷翻译",
         category: "utilities",
         icon: "quote.bubble",
         accent_rgb: [10, 132, 255],
@@ -23,42 +23,8 @@ pub fn manifest() {
     }
 }
 
-fn read_dir_mode() {
-    match ::host::storage::get_str("dir_mode") {
-        Some(v) => v,
-        None => "auto",
-    }
-}
-
-fn has_cjk(text) {
-    for ch in text.chars() {
-        if ch >= '一' && ch <= '龥' {
-            return true;
-        }
-    }
-    false
-}
-
-fn ascii_lower(raw) {
-    let out = "";
-    let count = 0;
-    for ch in raw.chars() {
-        let c = match ch {
-            'A' => 'a', 'B' => 'b', 'C' => 'c', 'D' => 'd', 'E' => 'e',
-            'F' => 'f', 'G' => 'g', 'H' => 'h', 'I' => 'i', 'J' => 'j',
-            'K' => 'k', 'L' => 'l', 'M' => 'm', 'N' => 'n', 'O' => 'o',
-            'P' => 'p', 'Q' => 'q', 'R' => 'r', 'S' => 's', 'T' => 't',
-            'U' => 'u', 'V' => 'v', 'W' => 'w', 'X' => 'x', 'Y' => 'y',
-            'Z' => 'z',
-            other => other,
-        };
-        out = `${out}${c}`;
-        count += 1;
-        if count >= 120 {
-            break;
-        }
-    }
-    out
+fn kv_key(ctx, suffix) {
+    `qt_${ctx.instance_id}_${suffix}`
 }
 
 fn truncate_chars(text, max_chars) {
@@ -75,261 +41,40 @@ fn truncate_chars(text, max_chars) {
     out
 }
 
-fn sanitize_query_uri(raw, max_chars) {
-    let out = "";
-    let count = 0;
-    let prev_dot = false;
-    for ch in raw.chars() {
-        if count >= max_chars {
-            break;
-        }
-        if ch == '\n' || ch == '\r' || ch == '\t' {
-            out = `${out}%20`;
-            prev_dot = false;
-            count += 1;
-            continue;
-        }
-        if ch == ' ' {
-            out = `${out}%20`;
-            prev_dot = false;
-        } else if ch == '&' {
-            out = `${out}%26`;
-            prev_dot = false;
-        } else if ch == '#' {
-            out = `${out}%23`;
-            prev_dot = false;
-        } else if ch == '?' {
-            out = `${out}%3F`;
-            prev_dot = false;
-        } else if ch == '%' {
-            out = `${out}%25`;
-            prev_dot = false;
-        } else if ch == '.' {
-            if !prev_dot {
-                out = `${out}.`;
-                prev_dot = true;
-            }
-        } else {
-            out = `${out}${ch}`;
-            prev_dot = false;
-        }
-        count += 1;
-    }
-    out
+fn read_dir_mode() {
+    ::host::config::get("default_dir", "auto")
 }
 
-fn dict_entries() {
-    [
-        ["hello", "你好"],
-        ["world", "世界"],
-        ["hello world", "你好，世界"],
-        ["thank you", "谢谢"],
-        ["thanks", "谢谢"],
-        ["good morning", "早上好"],
-        ["good night", "晚安"],
-        ["meeting", "会议"],
-        ["schedule", "日程"],
-        ["deadline", "截止日期"],
-        ["summary", "摘要"],
-        ["translate", "翻译"],
-        ["clipboard", "剪贴板"],
-        ["widget", "小组件"],
-        ["widgets", "桌面小组件"],
-        ["design", "设计"],
-        ["developer", "开发者"],
-        ["apple", "苹果"],
-        ["human", "人机"],
-        ["interface", "界面"],
-        ["guidelines", "规范指南"],
-        ["settings", "设置"],
-        ["network", "网络"],
-        ["update", "更新"],
-        ["release", "发布版本"],
-        ["performance", "性能"],
-        ["memory", "内存"],
-        ["battery", "电池"],
-        ["weather", "天气"],
-        ["calendar", "日历"],
-        ["focus", "专注"],
-        ["notes", "备忘录"],
-        ["reminders", "待办提醒"],
-        ["search", "搜索"],
-        ["error", "错误"],
-        ["warning", "警告"],
-        ["success", "成功"],
-        ["confirm", "确认"],
-        ["cancel", "取消"],
-        ["download", "下载"],
-        ["upload", "上传"],
-        ["copy", "复制"],
-        ["paste", "粘贴"],
-        ["window", "窗口"],
-        ["desktop", "桌面"],
-        ["system", "系统"],
-        ["security", "安全"],
-        ["privacy", "隐私"],
-        ["sandbox", "沙盒"],
-        ["plugin", "插件"],
-    ]
+fn read_engine() {
+    ::host::config::get("engine", "google")
 }
 
-fn lookup_exact(norm, to_zh) {
-    let entries = dict_entries();
-    let ei = 0;
-    while ei < entries.len() {
-        let pair = entries[ei];
-        if to_zh {
-            if pair[0] == norm {
-                return pair[1];
-            }
-        } else if pair[1] == norm {
-            return pair[0];
-        }
-        ei += 1;
+fn resolve_source_text(ctx, clip) {
+    let manual = ::host::config::get("manual_text", "");
+    if manual.trim().len() > 0 {
+        return #{ text: manual.trim(), is_manual: true, tag: `m:${manual.trim()}` };
     }
-    ""
-}
-
-fn split_ascii_tokens(norm) {
-    let tokens = [];
-    let cur = "";
-    for ch in norm.chars() {
-        let is_word = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
-        if is_word {
-            cur = `${cur}${ch}`;
-        } else if cur.len() > 0 {
-            tokens.push(cur);
-            cur = "";
-            if tokens.len() >= 16 {
-                break;
-            }
-        }
+    let auto_clip = ::host::config::get_bool("auto_clipboard", true);
+    if !auto_clip {
+        return #{ text: "", is_manual: false, tag: "disabled" };
     }
-    if cur.len() > 0 && tokens.len() < 16 {
-        tokens.push(cur);
+    let preview = clip.preview.trim();
+    if preview.len() == 0 {
+        return #{ text: "", is_manual: false, tag: "empty" };
     }
-    tokens
-}
-
-fn translate_offline(raw, dir_mode) {
-    let clean = raw.trim();
-    if clean.len() == 0 {
-        return #{
-            resolved_dir: if dir_mode == "zh2en" { "zh2en" } else { "en2zh" },
-            result: ::host::i18n::tr("等待剪贴板文本...", "等待剪貼簿文字...", "Copy text to translate"),
-            matched: false,
-            empty: true,
-        };
-    }
-
-    let resolved = if dir_mode == "auto" {
-        if has_cjk(clean) { "zh2en" } else { "en2zh" }
-    } else {
-        dir_mode
+    // Guard against feedback loop right after copying our own translation back to clipboard.
+    let last_copied = match ::host::storage::get_str(kv_key(ctx, "last_copied")) {
+        Some(v) => v,
+        None => "",
     };
-    let to_zh = resolved == "en2zh";
-    let norm = ascii_lower(clean);
-
-    let exact = lookup_exact(norm, to_zh);
-    if exact.len() > 0 {
-        return #{
-            resolved_dir: resolved,
-            result: exact,
-            matched: true,
-            empty: false,
-        };
-    }
-
-    let entries = dict_entries();
-    let hits = [];
-    if to_zh {
-        let tokens = split_ascii_tokens(norm);
-        let ti = 0;
-        while ti < tokens.len() {
-            let tok = tokens[ti];
-            if tok != "https" && tok != "http" && tok != "com" && tok != "www" && tok != "org" {
-                let ei = 0;
-                while ei < entries.len() {
-                    let pair = entries[ei];
-                    if pair[0] == tok {
-                        let dup = false;
-                        let hi = 0;
-                        while hi < hits.len() {
-                            if hits[hi] == pair[1] {
-                                dup = true;
-                                break;
-                            }
-                            hi += 1;
-                        }
-                        if !dup {
-                            hits.push(`${pair[1]}`);
-                        }
-                        break;
-                    }
-                    ei += 1;
-                }
-            }
-            if hits.len() >= 4 {
-                break;
-            }
-            ti += 1;
-        }
-    } else {
-        let ei = 0;
-        while ei < entries.len() {
-            let pair = entries[ei];
-            if clean.contains(pair[1]) {
-                let dup = false;
-                let hi = 0;
-                while hi < hits.len() {
-                    if hits[hi] == pair[0] {
-                        dup = true;
-                        break;
-                    }
-                    hi += 1;
-                }
-                if !dup {
-                    hits.push(`${pair[0]}`);
-                }
-                if hits.len() >= 4 {
-                    break;
-                }
-            }
-            ei += 1;
-        }
-    }
-
-    if hits.len() > 0 {
-        let joined = "";
-        let idx = 0;
-        while idx < hits.len() {
-            if idx == 0 {
-                joined = `${hits[idx]}`;
-            } else {
-                joined = `${joined} · ${hits[idx]}`;
-            }
-            idx += 1;
-        }
-        return #{
-            resolved_dir: resolved,
-            result: joined,
-            matched: true,
-            empty: false,
-        };
-    }
-
-    let short_src = truncate_chars(clean, 36);
-    let fallback_txt = if to_zh {
-        ::host::i18n::tr(`待详译: ${short_src}`, `待詳譯: ${short_src}`, `Web translate: ${short_src}`)
-    } else {
-        `EN: ${short_src}`
+    let last_src = match ::host::storage::get_str(kv_key(ctx, "last_src")) {
+        Some(v) => v,
+        None => "",
     };
-    #{
-        resolved_dir: resolved,
-        result: fallback_txt,
-        matched: false,
-        empty: false,
+    if last_copied.len() > 0 && last_src.len() > 0 && preview == last_copied {
+        return #{ text: last_src, is_manual: false, tag: `c:${last_src}` };
     }
+    #{ text: preview, is_manual: false, tag: `c:${preview}` }
 }
 
 fn dir_badge_text(dir_mode, resolved) {
@@ -345,59 +90,54 @@ fn dir_badge_text(dir_mode, resolved) {
     }
 }
 
-fn build_translate_uri(raw, resolved) {
-    let engine = ::host::config::get("engine", "google");
-    let q = sanitize_query_uri(raw.trim(), 72);
-    if engine == "bing" {
-        let from_l = if resolved == "zh2en" { "zh-Hans" } else { "en" };
-        let to_l = if resolved == "zh2en" { "en" } else { "zh-Hans" };
-        `https://www.bing.com/translator?from=${from_l}&to=${to_l}&text=${q}`
-    } else if engine == "baidu" {
-        let from_l = if resolved == "zh2en" { "zh" } else { "en" };
-        let to_l = if resolved == "zh2en" { "en" } else { "zh" };
-        `https://fanyi.baidu.com/#${from_l}/${to_l}/${q}`
-    } else {
-        let sl = if resolved == "zh2en" { "zh-CN" } else { "en" };
-        let tl = if resolved == "zh2en" { "en" } else { "zh-CN" };
-        `https://translate.google.com/?sl=${sl}&tl=${tl}&op=translate&text=${q}`
-    }
-}
-
-pub fn on_action(_ctx, slot_id) {
+pub fn on_action(ctx, slot_id) {
+    let dir_mode = read_dir_mode();
+    let engine = read_engine();
     if slot_id == "toggle_dir" {
-        let cur = read_dir_mode();
-        let next = if cur == "auto" {
+        let next = if dir_mode == "auto" {
             "en2zh"
-        } else if cur == "en2zh" {
+        } else if dir_mode == "en2zh" {
             "zh2en"
         } else {
             "auto"
         };
-        ::host::storage::set_str("dir_mode", next);
-        ::host::storage::set_str("copied_tag", "");
+        ::host::config::set("default_dir", next);
+        ::host::storage::set_str(kv_key(ctx, "copied_tag"), "");
     } else if slot_id == "copy_result" {
         let clip = ::host::clipboard::summary();
-        let preview = `${clip.preview}`;
-        let dir_mode = read_dir_mode();
-        let tr = translate_offline(preview, dir_mode);
-        if !tr.empty {
-            ::host::storage::set_str("copied_text", `${tr.result}`);
-            ::host::storage::set_str("copied_tag", `${clip.seq}:${dir_mode}`);
+        let src = resolve_source_text(ctx, clip);
+        if src.text.len() > 0 {
+            let tr = ::host::translate::translate(src.text, dir_mode, engine);
+            if tr.result.len() > 0 {
+                ::host::clipboard::set_text(tr.result);
+                ::host::storage::set_str(kv_key(ctx, "last_copied"), `${tr.result}`);
+                ::host::storage::set_str(kv_key(ctx, "last_src"), `${src.text}`);
+                ::host::storage::set_str(kv_key(ctx, "copied_tag"), `${src.tag}:${dir_mode}`);
+            }
         }
     } else if slot_id == "open_web" {
         let clip = ::host::clipboard::summary();
-        let preview = `${clip.preview}`;
-        let dir_mode = read_dir_mode();
-        let tr = translate_offline(preview, dir_mode);
-        let uri = build_translate_uri(preview, tr.resolved_dir);
-        ::host::actions::open_uri(uri);
+        let src = resolve_source_text(ctx, clip);
+        if src.text.len() > 0 {
+            let tr = ::host::translate::translate(src.text, dir_mode, engine);
+            let uri = ::host::translate::web_url(src.text, tr.resolved_dir, engine);
+            ::host::actions::open_uri(uri);
+        }
+    } else if slot_id == "edit_input" {
+        ::host::actions::open_inline_editor("translate_input", -1);
+    } else if slot_id == "clear_manual" {
+        ::host::config::set("manual_text", "");
+        ::host::storage::set_str(kv_key(ctx, "copied_tag"), "");
     }
 }
 
 pub fn render(ctx) {
     let clip = ::host::clipboard::summary();
     let dir_mode = read_dir_mode();
-    let tr = translate_offline(clip.preview, dir_mode);
+    let engine = read_engine();
+    let src = resolve_source_text(ctx, clip);
+    let tr = ::host::translate::translate(src.text, dir_mode, engine);
+
     let dir_lbl = dir_badge_text(dir_mode, tr.resolved_dir);
     let short_dir = if tr.resolved_dir == "zh2en" {
         ::host::i18n::tr("中→英", "中→英", "Z→E")
@@ -405,10 +145,40 @@ pub fn render(ctx) {
         ::host::i18n::tr("英→中", "英→中", "E→Z")
     };
 
-    let cur_tag = `${clip.seq}:${dir_mode}`;
-    let is_copied = match ::host::storage::get_str("copied_tag") {
-        Some(v) => v == cur_tag && !tr.empty,
+    let cur_tag = `${src.tag}:${dir_mode}`;
+    let is_copied = match ::host::storage::get_str(kv_key(ctx, "copied_tag")) {
+        Some(v) => v == cur_tag && src.text.len() > 0,
         None => false,
+    };
+
+    let has_result = tr.result.len() > 0;
+    let display_res = if src.text.len() == 0 {
+        ::host::i18n::tr("复制任意文本或点击输入翻译", "複製任意文字或點擊輸入翻譯", "Copy text or tap Edit")
+    } else if has_result {
+        `${tr.result}`
+    } else if tr.status == "loading" {
+        ::host::i18n::tr("正在翻译…", "正在翻譯…", "Translating…")
+    } else {
+        ::host::i18n::tr("离线无匹配词条，可点详译查看", "離線無匹配詞條，可點詳譯查看", "Offline · Tap Web to translate")
+    };
+
+    let mode_tag = if tr.provider == "google" {
+        "Google"
+    } else if tr.provider == "mymemory" {
+        "MyMemory"
+    } else if tr.provider == "glossary" {
+        ::host::i18n::tr("词典", "詞典", "Glossary")
+    } else if tr.status == "loading" {
+        ::host::i18n::tr("翻译中", "翻譯中", "Loading")
+    } else {
+        ::host::i18n::tr("离线", "離線", "Offline")
+    };
+    let mode_role = if tr.provider == "google" || tr.provider == "mymemory" {
+        "positive"
+    } else if tr.provider == "glossary" {
+        "accent"
+    } else {
+        "secondary"
     };
 
     let title = ::host::i18n::tr("快捷翻译", "快捷翻譯", "Translate");
@@ -420,18 +190,14 @@ pub fn render(ctx) {
     let copy_icon = if is_copied { "checkmark" } else { "doc.on.clipboard" };
     let copy_role = if is_copied { "positive" } else { "accent" };
     let web_lbl = ::host::i18n::tr("详译", "詳譯", "Web");
-    let src_display = if tr.empty {
-        ::host::i18n::tr("剪贴板为空，复制任意词句即刻翻译", "剪貼簿為空，複製任意詞句即刻翻譯", "Clipboard empty")
+    let input_lbl = ::host::i18n::tr("输入", "輸入", "Type");
+    let src_display = if src.text.len() == 0 {
+        ::host::i18n::tr("剪贴板为空，复制词句即刻在线翻译", "剪貼簿為空，複製詞句即刻線上翻譯", "Clipboard empty")
     } else {
-        truncate_chars(clip.preview, 54)
+        truncate_chars(src.text, 58)
     };
-    let compact_res = truncate_chars(tr.result, 24);
-    let mode_tag = if tr.matched {
-        ::host::i18n::tr("离线词典", "離線詞典", "Glossary")
-    } else {
-        ::host::i18n::tr("快速摘要", "快速摘要", "Summary")
-    };
-    let rel_score = if !tr.empty { 0.88 } else { 0.62 };
+    let compact_res = truncate_chars(display_res, 24);
+    let rel_score = if src.text.len() > 0 { 0.88 } else { 0.62 };
 
     if ctx.size == "island_compact" {
         return ui::tree(
@@ -476,7 +242,7 @@ pub fn render(ctx) {
                     ui::spacer("sp", 2.0),
                     ui::button("cp", "", "copy_result", copy_role, #{ symbol: copy_icon, min_w: 24.0, min_h: 24.0 }),
                 ]),
-                ui::text("res", truncate_chars(tr.result, 36), "caption", 12.0, #{ role: "primary", bold: true, max_lines: 2 }),
+                ui::text("res", truncate_chars(display_res, 38), "caption", 12.0, #{ role: "primary", bold: true, max_lines: 2 }),
             ]),
         );
     }
@@ -510,9 +276,9 @@ pub fn render(ctx) {
                     "platter",
                     ui::row("rr", 6.0, 0.0, "center", [
                         ui::icon("ri", "sparkles", 13.0, "accent"),
-                        ui::text("rt", tr.result, "body", 13.0, #{ role: "primary", bold: true, max_lines: 1 }),
+                        ui::text("rt", display_res, "body", 13.0, #{ role: "primary", bold: true, max_lines: 1 }),
                         ui::spacer("rsp", 4.0),
-                        ui::badge("mt", mode_tag, None, if tr.matched { "positive" } else { "secondary" }),
+                        ui::badge("mt", mode_tag, None, mode_role),
                     ]),
                 ),
                 ui::row("acts", 6.0, 0.0, "center", [
@@ -552,7 +318,7 @@ pub fn render(ctx) {
                     ui::spacer("sp", 4.0),
                     ui::text("d", short_dir, "micro", 11.0, #{ role: "accent", bold: true }),
                 ]),
-                ui::text("res", truncate_chars(tr.result, 32), "micro", 11.0, #{ role: "secondary", max_lines: 2 }),
+                ui::text("res", truncate_chars(display_res, 32), "micro", 11.0, #{ role: "secondary", max_lines: 2 }),
                 ui::spacer("sp_b", 0.0),
             ]),
         );
@@ -570,11 +336,12 @@ pub fn render(ctx) {
                     ui::spacer("sp", 2.0),
                     ui::button("sw", "", "toggle_dir", "secondary", #{ symbol: "arrow.up.arrow.down", min_w: 24.0, min_h: 24.0 }),
                 ]),
-                ui::badge("dir", dir_lbl, None, "accent"),
-                ui::text("res", truncate_chars(tr.result, 48), "body", 12.5, #{ role: "primary", bold: true, max_lines: 3 }),
+                ui::badge("dir", `${dir_lbl} · ${mode_tag}`, None, mode_role),
+                ui::text("res", truncate_chars(display_res, 48), "body", 12.5, #{ role: "primary", bold: true, max_lines: 3 }),
                 ui::spacer("sp_b", 0.0),
                 ui::row("btns", 5.0, 0.0, "center", [
                     ui::button("cp", copy_lbl, "copy_result", copy_role, #{ symbol: copy_icon, min_h: 26.0 }),
+                    ui::button("in", "", "edit_input", "secondary", #{ symbol: "magnifyingglass", min_w: 26.0, min_h: 26.0 }),
                     ui::button("wb", "", "open_web", "secondary", #{ symbol: "arrow.up.right.square", min_w: 26.0, min_h: 26.0 }),
                 ]),
             ]),
@@ -582,11 +349,21 @@ pub fn render(ctx) {
     }
 
     if ctx.size == "large" {
-        let priv_note = ::host::i18n::tr(
-            "纯沙盒剪贴板摘要读取 · 零全局键盘钩子冲突",
-            "純沙盒剪貼簿摘要讀取 · 零全域鍵盤鉤子衝突",
-            "Sandboxed clipboard preview · Zero global hook conflicts",
-        );
+        let src_hdr = if src.is_manual {
+            ::host::i18n::tr("手动输入原文", "手動輸入原文", "Manual Input")
+        } else {
+            ::host::i18n::tr("剪贴板原文", "剪貼簿原文", "Clipboard Source")
+        };
+        let src_hdr_row = [
+            ui::icon("si", "doc.on.clipboard", 13.0, "secondary"),
+            ui::text("sl", src_hdr, "caption", 11.5, #{ role: "secondary", bold: true }),
+            ui::spacer("ssp", 4.0),
+        ];
+        if src.is_manual {
+            src_hdr_row.push(ui::button("clr", ::host::i18n::tr("恢复剪贴板", "恢復剪貼簿", "Clipboard"), "clear_manual", "secondary", #{ min_h: 22.0 }));
+        } else {
+            src_hdr_row.push(ui::text("scnt", `${clip.char_count}c`, "micro", 11.0, #{ role: "tertiary", tabular: true }));
+        }
         return ui::tree(
             ui::glass_bg(),
             3,
@@ -604,12 +381,7 @@ pub fn render(ctx) {
                     10.0,
                     "platter",
                     ui::col("sc", 4.0, 0.0, "start", [
-                        ui::row("sh", 5.0, 0.0, "center", [
-                            ui::icon("si", "doc.on.clipboard", 13.0, "secondary"),
-                            ui::text("sl", ::host::i18n::tr("剪贴板原文", "剪貼簿原文", "Clipboard Source"), "caption", 11.5, #{ role: "secondary", bold: true }),
-                            ui::spacer("ssp", 4.0),
-                            ui::text("scnt", `${clip.char_count}c`, "micro", 11.0, #{ role: "tertiary", tabular: true }),
-                        ]),
+                        ui::row("sh", 5.0, 0.0, "center", src_hdr_row),
                         ui::text("sv", src_display, "body", 12.5, #{ role: "primary", max_lines: 3 }),
                     ]),
                 ),
@@ -623,22 +395,28 @@ pub fn render(ctx) {
                             ui::icon("ri", "sparkles", 13.5, "accent"),
                             ui::text("rl", ::host::i18n::tr("译文结果", "譯文結果", "Translation"), "caption", 11.5, #{ role: "accent", bold: true }),
                             ui::spacer("rsp", 4.0),
-                            ui::badge("mt", mode_tag, None, if tr.matched { "positive" } else { "secondary" }),
+                            ui::badge("mt", mode_tag, None, mode_role),
                         ]),
-                        ui::text("rv", tr.result, "headline", 15.0, #{ role: "primary", bold: true, max_lines: 3 }),
+                        ui::text("rv", display_res, "headline", 15.0, #{ role: "primary", bold: true, max_lines: 4 }),
                     ]),
                 ),
                 ui::row("acts", 8.0, 0.0, "center", [
                     ui::button("cp", copy_lbl, "copy_result", copy_role, #{ symbol: copy_icon, min_h: 30.0 }),
-                    ui::button("wb", ::host::i18n::tr("打开在线详译", "開啟線上詳譯", "Open Web Translate"), "open_web", "secondary", #{ symbol: "arrow.up.right.square", min_h: 30.0 }),
+                    ui::button("in", input_lbl, "edit_input", "secondary", #{ symbol: "magnifyingglass", min_h: 30.0 }),
+                    ui::button("wb", web_lbl, "open_web", "secondary", #{ symbol: "arrow.up.right.square", min_h: 30.0 }),
                 ]),
                 ui::spacer("sp_b", 0.0),
-                ui::row("foot", 5.0, 0.0, "center", [
-                    ui::icon("lk", "lock", 12.0, "tertiary"),
-                    ui::text("fn", priv_note, "micro", 11.0, "tertiary"),
-                ]),
             ]),
         );
+    }
+
+    let med_acts = [
+        ui::button("cp", copy_lbl, "copy_result", copy_role, #{ symbol: copy_icon, min_h: 26.0 }),
+        ui::button("in", input_lbl, "edit_input", "secondary", #{ symbol: "magnifyingglass", min_h: 26.0 }),
+        ui::button("wb", web_lbl, "open_web", "secondary", #{ symbol: "arrow.up.right.square", min_h: 26.0 }),
+    ];
+    if src.is_manual {
+        med_acts.push(ui::button("clr", "", "clear_manual", "secondary", #{ symbol: "arrow.clockwise", min_w: 26.0, min_h: 26.0 }));
     }
 
     ui::tree(
@@ -669,17 +447,12 @@ pub fn render(ctx) {
                 "platter",
                 ui::row("rr", 6.0, 0.0, "center", [
                     ui::icon("ri", "sparkles", 13.0, "accent"),
-                    ui::text("rt", tr.result, "body", 13.0, #{ role: "primary", bold: true, max_lines: 1 }),
+                    ui::text("rt", display_res, "body", 13.0, #{ role: "primary", bold: true, max_lines: 1 }),
                     ui::spacer("rsp", 4.0),
-                    ui::badge("mt", mode_tag, None, if tr.matched { "positive" } else { "secondary" }),
+                    ui::badge("mt", mode_tag, None, mode_role),
                 ]),
             ),
-            ui::row("acts", 6.0, 0.0, "center", [
-                ui::button("cp", copy_lbl, "copy_result", copy_role, #{ symbol: copy_icon, min_h: 26.0 }),
-                ui::button("wb", web_lbl, "open_web", "secondary", #{ symbol: "arrow.up.right.square", min_h: 26.0 }),
-                ui::spacer("asp", 2.0),
-                ui::text("cnt", `${clip.char_count}c`, "micro", 11.0, #{ role: "tertiary", tabular: true }),
-            ]),
+            ui::row("acts", 6.0, 0.0, "center", med_acts),
         ]),
     )
 }

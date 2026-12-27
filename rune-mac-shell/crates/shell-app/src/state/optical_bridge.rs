@@ -151,6 +151,9 @@ impl<S: 'static> Compositor<S> for TrackedOpticalCompositor {
 
     fn on_rest(&mut self, all: bool) {
         <OpticalCompositor as Compositor<S>>::on_rest(&mut self.inner, all);
+        self.bridge
+            .live_lens_frame
+            .store(self.inner.has_live_lens_frame(), Ordering::Release);
     }
 }
 

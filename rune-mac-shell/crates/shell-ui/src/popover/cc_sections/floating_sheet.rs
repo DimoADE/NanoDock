@@ -188,7 +188,13 @@ fn render_sheet_header_row(
         })
         .border(
             1.0,
-            Color::WHITE.alpha(if meta.active { 0.22 } else { 0.10 }),
+            if meta.active {
+                Color::WHITE.alpha(0.22)
+            } else if dark {
+                Color::WHITE.alpha(0.10)
+            } else {
+                Color::BLACK.alpha(0.10)
+            },
         )
         .opacity(if meta.dimmed { 0.52 } else { 1.0 })
         .hit()

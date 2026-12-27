@@ -66,7 +66,7 @@ fn handle_change(
             #[cfg(feature = "feat-widgets")]
             if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
                 host.lock()
-                    .open_accessory_settings_on_monitor(&id, None, host.bridge().as_ref());
+                    .open_accessory_settings_on_monitor(&id, None, host.bridge());
             }
             #[cfg(not(feature = "feat-widgets"))]
             let _ = id;
@@ -192,6 +192,13 @@ fn preview_slider(rt: &ShellRuntime, label: Label, value: Option<u32>) {
         Zoom => dock.set_max_scale(next as f32 / 100.0),
         _ => dock.blur_percent = next,
     });
+    if matches!(label, Blur | DockBlur) {
+        #[cfg(feature = "feat-widgets")]
+        if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
+            let next_style = host.lock().surface_style().with_blur_percent(next);
+            host.set_surface_style(next_style);
+        }
+    }
     if let Some(blur) = popover_blur {
         let visible = rt.is_popover_open();
         rt.windows.popover_handle.update_if(move |pop, _| {
@@ -203,11 +210,6 @@ fn preview_slider(rt: &ShellRuntime, label: Label, value: Option<u32>) {
             gallery.update(move |g, _| {
                 g.blur_percent = blur;
             });
-        }
-        #[cfg(feature = "feat-widgets")]
-        if let Some(host) = crate::features::widgets_bridge::active_widgets_handle() {
-            let next_style = host.lock().surface_style().with_blur_percent(blur);
-            host.set_surface_style(next_style);
         }
         rt.sync_shot_appearance();
         let mb_blur = blur.min(100);

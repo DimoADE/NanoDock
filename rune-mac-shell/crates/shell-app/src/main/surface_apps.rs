@@ -165,15 +165,18 @@ pub(super) fn build_shell_surface_apps(
     );
     let dock_app = dock_app.ambient_fps(fps);
     let menubar_app = menubar_app.ambient_fps(fps);
-    let apps_launcher_initial_size_dip = if !is_headless {
+    let initial_launcher_fullscreen = !is_headless
+        && dock_prep.settings_store.settings().launcher_mode
+            == shell_win32::dock_store::LauncherMode::ClassicFullscreen;
+    let apps_launcher_initial_size_dip = if is_headless {
+        (shell_ui::APPS_LAUNCHER_WIDTH_DIP, shell_ui::APPS_LAUNCHER_HEIGHT_DIP)
+    } else if initial_launcher_fullscreen {
+        let scale = (layout.scale as f32).max(0.5);
+        ((layout.monitor_size_px.0 as f32 / scale).max(1.0), (layout.monitor_size_px.1 as f32 / scale).max(1.0))
+    } else {
         (
             shell_ui::APPS_LAUNCHER_WIDTH_DIP + shell_ui::POPOVER_SHADOW_MARGIN_DIP * 2.0,
             shell_ui::APPS_LAUNCHER_HEIGHT_DIP + shell_ui::POPOVER_SHADOW_MARGIN_DIP * 2.0,
-        )
-    } else {
-        (
-            shell_ui::APPS_LAUNCHER_WIDTH_DIP,
-            shell_ui::APPS_LAUNCHER_HEIGHT_DIP,
         )
     };
     let overlays = build_secondary_overlay_apps(
@@ -181,6 +184,7 @@ pub(super) fn build_shell_surface_apps(
         launch_cfg,
         initial_locale,
         apps_launcher_initial_size_dip,
+        initial_launcher_fullscreen,
         &dock_prep.settings_store.settings().preferences.island,
         hosts,
     );

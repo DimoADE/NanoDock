@@ -10,7 +10,7 @@ use shell_ui::colors::{IslandPalette, island_palette_for_style_tinted, island_rg
 use shell_ui::widget_renderer::{render_widget_tree_localized, resolve_widget_palette};
 
 use super::capsule::{
-    hud_kind_icon, island_notch_background_styled, island_surface_chrome_styled,
+    hud_kind_icon, island_notch_background_styled_tinted, island_surface_chrome_styled,
     widget_background_for_island_style,
 };
 use super::copy::{IslandCopy, island_copy, island_v2_page_title};
@@ -55,46 +55,30 @@ fn header_action_button(
     apply_island_press(btn, s)
 }
 
+pub(crate) fn builtin_page_accent(page_id: &str, palette: &IslandPalette) -> Option<Color> {
+    Some(match page_id {
+        ISLAND_PAGE_MEDIA | "media" => palette.accent_media,
+        ISLAND_PAGE_CALENDAR | ISLAND_PAGE_DAILY => palette.accent_daily,
+        ISLAND_PAGE_TODOS => palette.accent_im,
+        ISLAND_PAGE_HEALTH => palette.accent_health,
+        ISLAND_PAGE_SHELF | ISLAND_PAGE_CLIPBOARD | ISLAND_PAGE_SHELF_CLIP => palette.accent_hud,
+        ISLAND_PAGE_MAIL => palette.accent_mail,
+        ISLAND_PAGE_AI_QUOTA | ISLAND_PAGE_AI_AGENTS | ISLAND_PAGE_AI => palette.accent_ai,
+        ISLAND_PAGE_PERFORMANCE | ISLAND_PAGE_NETWORK | "network" => palette.accent_network_down,
+        ISLAND_PAGE_DEVICES => palette.accent_hud,
+        ISLAND_PAGE_MESSAGES => palette.accent_im,
+        ISLAND_PAGE_PRIVACY => palette.accent_privacy_cam,
+        _ => return None,
+    })
+}
+
 pub(crate) fn page_meta(
     s: &NanoIslandState,
     page_id: &str,
     palette: &IslandPalette,
     copy: &'static IslandCopy,
 ) -> (String, Color) {
-    if matches!(
-        page_id,
-        ISLAND_PAGE_MEDIA
-            | ISLAND_PAGE_CALENDAR
-            | ISLAND_PAGE_TODOS
-            | ISLAND_PAGE_HEALTH
-            | ISLAND_PAGE_SHELF
-            | ISLAND_PAGE_CLIPBOARD
-            | ISLAND_PAGE_MAIL
-            | ISLAND_PAGE_AI_QUOTA
-            | ISLAND_PAGE_AI_AGENTS
-            | ISLAND_PAGE_PERFORMANCE
-            | ISLAND_PAGE_DEVICES
-            | ISLAND_PAGE_NETWORK
-            | ISLAND_PAGE_MESSAGES
-            | ISLAND_PAGE_PRIVACY
-            | ISLAND_PAGE_SHELF_CLIP
-            | ISLAND_PAGE_DAILY
-            | ISLAND_PAGE_AI
-    ) {
-        let accent = match page_id {
-            ISLAND_PAGE_MEDIA => palette.accent_media,
-            ISLAND_PAGE_CALENDAR | ISLAND_PAGE_DAILY => palette.accent_daily,
-            ISLAND_PAGE_TODOS => palette.accent_im,
-            ISLAND_PAGE_HEALTH => palette.accent_health,
-            ISLAND_PAGE_SHELF | ISLAND_PAGE_CLIPBOARD | ISLAND_PAGE_SHELF_CLIP => palette.accent_hud,
-            ISLAND_PAGE_MAIL => palette.accent_mail,
-            ISLAND_PAGE_AI_QUOTA | ISLAND_PAGE_AI_AGENTS | ISLAND_PAGE_AI => palette.accent_ai,
-            ISLAND_PAGE_PERFORMANCE | ISLAND_PAGE_NETWORK => palette.accent_network_down,
-            ISLAND_PAGE_DEVICES => palette.accent_hud,
-            ISLAND_PAGE_MESSAGES => palette.accent_im,
-            ISLAND_PAGE_PRIVACY => palette.accent_privacy_cam,
-            _ => palette.accent_media,
-        };
+    if let Some(accent) = builtin_page_accent(page_id, palette) {
         return (island_v2_page_title(page_id, s.locale).to_owned(), accent);
     }
     if let Some(card) = s.mounted_cards.iter().find(|c| c.widget_id == page_id) {
@@ -857,13 +841,18 @@ pub(crate) fn render_expanded_inner(s: &NanoIslandState, palette: &IslandPalette
         .w_full()
         .h_full()
         .px(if multi_page { 10.0 } else { 14.0 })
-        .py(if active_weather.is_some() { 8.0 } else { 12.0 })
+        .py(12.0)
         .gap(if active_weather.is_some() { 4.0 } else { 8.0 })
         .motion(Spring::NONE)
         .child(render_expanded_header(s, eff_palette, copy, &active_page));
 
     if let Some(alert) = &s.hub.active_alert
-        && alert.kind != shell_island_core::IslandAlertKind::AiAgentDone
+        && !matches!(
+            alert.kind,
+            shell_island_core::IslandAlertKind::AiAgentDone
+                | shell_island_core::IslandAlertKind::AiAgentApproval
+                | shell_island_core::IslandAlertKind::HealthReminder
+        )
     {
         content = content.child(render_alert_banner(s, alert, eff_palette));
     }
@@ -954,8 +943,17 @@ pub fn render_expanded_card(
         .child(content);
 
     if s.is_effective_edge_notch() {
+        let active_page = s.active_page_id();
+        let notch_fill_override = weather_nodelane::active_nodelane_weather(s, &active_page)
+            .map(|nw| {
+                weather_nodelane::weather_notch_edge_color(
+                    &nw,
+                    s.config.dock_mode,
+                    s.reduce_transparency,
+                )
+            });
         return base
-            .child(island_notch_background_styled(
+            .child(island_notch_background_styled_tinted(
                 (w, h),
                 corner_r,
                 s.config.dock_mode.notch_edge_code(),
@@ -965,6 +963,7 @@ pub fn render_expanded_card(
                 s.glass_tinted,
                 s.blur_percent,
                 palette,
+                notch_fill_override,
             ))
             .child(clipped_content);
     }

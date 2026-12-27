@@ -5,13 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
     GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
-    HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, IsWindowVisible, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_CAPTION,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX,
+    HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, IsWindowVisible, SET_WINDOW_POS_FLAGS,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SetWindowLongPtrW, SetWindowPos, WS_CAPTION, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
 };
 
 use crate::{CompositorError, Result};
@@ -121,6 +121,21 @@ pub trait TopmostZOrderOps {
     fn set_window_topmost(&self, hwnd: isize) -> Result<()>;
 }
 
+/// Appends `SWP_ASYNCWINDOWPOS` whenever `SetWindowPos` targets a window owned by a different
+/// thread, preventing cross-thread synchronous Win32 window-state interlocks between background
+/// workers and the UI thread.
+#[inline]
+fn cross_thread_swp_flags(hwnd: HWND, base: SET_WINDOW_POS_FLAGS) -> SET_WINDOW_POS_FLAGS {
+    // SAFETY: `GetWindowThreadProcessId` and `GetCurrentThreadId` are lock-free read-only queries.
+    let owner_tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    let cur_tid = unsafe { GetCurrentThreadId() };
+    if owner_tid != 0 && owner_tid != cur_tid {
+        base | SWP_ASYNCWINDOWPOS
+    } else {
+        base
+    }
+}
+
 /// Default live Win32 implementation of [`TopmostZOrderOps`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Win32TopmostZOrderOps;
@@ -206,19 +221,14 @@ impl TopmostZOrderOps for Win32TopmostZOrderOps {
 
     fn set_window_topmost(&self, hwnd: isize) -> Result<()> {
         let hwnd_win = HWND(hwnd as *mut _);
+        let flags = cross_thread_swp_flags(
+            hwnd_win,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
         record_set_window_pos(hwnd);
         // SAFETY: Caller validated `hwnd` via `is_window`.
         unsafe {
-            SetWindowPos(
-                hwnd_win,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            )
-            .map_err(|e| {
+            SetWindowPos(hwnd_win, Some(HWND_TOPMOST), 0, 0, 0, 0, flags).map_err(|e| {
                 CompositorError::win32("SetWindowPos(ensure_shell_overlay_topmost)", e.to_string())
             })
         }
@@ -395,7 +405,10 @@ pub fn yield_shell_overlay_below_screenshot(
     if unsafe { !IsWindow(Some(hwnd_win)).as_bool() } {
         return Ok(());
     }
-    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    let flags = cross_thread_swp_flags(
+        hwnd_win,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+    );
     record_set_window_pos(hwnd);
     // SAFETY: `hwnd_win` is a validated live window; `HWND_NOTOPMOST` strips topmost band cleanly.
     unsafe {

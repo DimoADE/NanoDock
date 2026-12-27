@@ -438,61 +438,6 @@ pub(super) fn rect_encloses_with_pad(outer: RectPx, inner: RectPx, mon: RectPx, 
     outer.left <= need_l && outer.top <= need_t && outer.right >= need_r && outer.bottom >= need_b
 }
 
-/// Computes a static, monitor-clamped bridge envelope covering `main_capsule_px`, `detached_rect_px`,
-/// `base_canvas_px`, and the full `release_gap_dip + pad_dip` reach so the main HWND resizes at
-/// most ONCE per drag session instead of rebuilding the SwapChain on every mouse move.
-pub(super) fn compute_static_bridge_envelope_px(
-    main_capsule_px: RectPx,
-    detached_rect_px: RectPx,
-    base_canvas_px: Option<RectPx>,
-    mon_bounds: RectPx,
-    release_gap_dip: f32,
-    pad_dip: f32,
-    dpi: f32,
-) -> Option<RectPx> {
-    let reach_px = ((release_gap_dip + pad_dip) * dpi).ceil() as i32
-        + detached_rect_px.width().max(detached_rect_px.height());
-    let mut left = main_capsule_px
-        .left
-        .saturating_sub(reach_px)
-        .min(detached_rect_px.left);
-    let mut top = main_capsule_px
-        .top
-        .saturating_sub(reach_px)
-        .min(detached_rect_px.top);
-    let mut right = main_capsule_px
-        .right
-        .saturating_add(reach_px)
-        .max(detached_rect_px.right);
-    let mut bottom = main_capsule_px
-        .bottom
-        .saturating_add(reach_px)
-        .max(detached_rect_px.bottom);
-    if let Some(base) = base_canvas_px {
-        left = left.min(base.left);
-        top = top.min(base.top);
-        right = right.max(base.right);
-        bottom = bottom.max(base.bottom);
-    }
-    let clamped = RectPx::new(
-        left.max(mon_bounds.left),
-        top.max(mon_bounds.top),
-        right.min(mon_bounds.right),
-        bottom.min(mon_bounds.bottom),
-    );
-    if clamped.is_empty() {
-        let pad_px = (pad_dip * dpi).round() as i32;
-        shell_compositor::island_surface::compute_bridge_canvas_rect_px(
-            main_capsule_px,
-            detached_rect_px,
-            mon_bounds,
-            pad_px,
-        )
-    } else {
-        Some(clamped)
-    }
-}
-
 #[cfg(test)]
 mod avoidance_tests {
     use super::*;

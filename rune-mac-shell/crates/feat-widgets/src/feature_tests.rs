@@ -259,6 +259,8 @@ struct ReentrantWidgetsBridge {
     commit_calls: std::sync::atomic::AtomicUsize,
     rollback_calls: std::sync::atomic::AtomicUsize,
     reentrant_syncs: std::sync::atomic::AtomicUsize,
+    wake_registered: std::sync::atomic::AtomicBool,
+    handle_registered: std::sync::atomic::AtomicBool,
 }
 
 impl ReentrantWidgetsBridge {
@@ -270,6 +272,8 @@ impl ReentrantWidgetsBridge {
             commit_calls: std::sync::atomic::AtomicUsize::new(0),
             rollback_calls: std::sync::atomic::AtomicUsize::new(0),
             reentrant_syncs: std::sync::atomic::AtomicUsize::new(0),
+            wake_registered: std::sync::atomic::AtomicBool::new(false),
+            handle_registered: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -379,8 +383,13 @@ impl crate::host::WidgetsHostBridge for ReentrantWidgetsBridge {
         &self,
         _wake: shell_compositor::DesktopWidgetsSurfaceWakeHandle,
     ) {
+        self.wake_registered
+            .store(true, std::sync::atomic::Ordering::Release);
     }
-    fn set_desktop_widgets_handle(&self, _handle: rune::AppHandle<crate::DesktopWidgetsState>) {}
+    fn set_desktop_widgets_handle(&self, _handle: rune::AppHandle<crate::DesktopWidgetsState>) {
+        self.handle_registered
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     fn register_secondary_desktop_widgets_surface(
         &self,
         _monitor_id: isize,
@@ -656,4 +665,33 @@ fn screenshot_yield_preserves_user_allow_screenshots_false_and_initializes_from_
         &rt_ctx,
     );
     assert!(host_handle.lock().allow_screenshots);
+}
+
+#[test]
+fn init_desktop_widgets_surface_registers_primary_wake_and_handle() {
+    let bridge = Arc::new(ReentrantWidgetsBridge::new(Vec::new(), false));
+    let (_app, _handle, host_handle) = init_desktop_widgets_surface(
+        false,
+        false,
+        false,
+        DesktopWidgetsInitLayout {
+            monitor_origin_px: (0, 0),
+            monitor_size_px: (1280, 800),
+            dpi_scale: 1.0,
+        },
+        Arc::clone(&bridge) as Arc<dyn crate::host::WidgetsHostBridge>,
+    );
+    assert!(
+        bridge
+            .wake_registered
+            .load(std::sync::atomic::Ordering::Acquire),
+        "primary desktop widgets surface must register DesktopWidgetsSurfaceWakeHandle for click-through sync"
+    );
+    assert!(
+        bridge
+            .handle_registered
+            .load(std::sync::atomic::Ordering::Acquire),
+        "primary desktop widgets surface must register AppHandle for hover clearing & occlusion sync"
+    );
+    host_handle.lock().shutdown();
 }

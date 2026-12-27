@@ -52,4 +52,6 @@ pub use service::{
 };
 
 #[cfg(test)]
+mod agent_watcher_tests;
+#[cfg(test)]
 mod tests;

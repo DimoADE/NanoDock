@@ -693,6 +693,9 @@ impl NanoIslandPreferences {
             _ => 4,
         };
         self.horizontal_align = self.horizontal_align.min(2);
+        if self.dock_mode == 4 && self.horizontal_align == 0 {
+            self.horizontal_align = 1;
+        }
         self.scale_percent = 100;
         self.monitor_policy = self.monitor_policy.min(1);
         self.expand_trigger = self.expand_trigger.min(1);

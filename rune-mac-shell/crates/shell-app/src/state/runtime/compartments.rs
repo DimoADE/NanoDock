@@ -145,6 +145,8 @@ pub struct WindowRegistry {
     pub popover_handle: AppHandle<PopoverState>,
     pub spotlight_handle: AppHandle<SpotlightState>,
     pub widget_gallery: OnceLock<AppHandle<shell_ui::popover::gallery_window::Gallery>>,
+    pub widget_settings:
+        OnceLock<AppHandle<shell_ui::widget_settings_window::WidgetSettingsWindowState>>,
     pub add_apps_dialog: OnceLock<AppHandle<shell_ui::add_apps_dialog::AddAppsDialogState>>,
     pub onboarding_window: OnceLock<AppHandle<shell_ui::onboarding::OnboardingState>>,
     pub update_prompt_window: OnceLock<AppHandle<shell_ui::update_prompt::UpdatePromptState>>,
@@ -185,6 +187,7 @@ impl WindowRegistry {
             popover_handle,
             spotlight_handle,
             widget_gallery: OnceLock::new(),
+            widget_settings: OnceLock::new(),
             add_apps_dialog: OnceLock::new(),
             onboarding_window: OnceLock::new(),
             update_prompt_window: OnceLock::new(),

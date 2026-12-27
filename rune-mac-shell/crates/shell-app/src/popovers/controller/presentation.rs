@@ -3,27 +3,30 @@
 use std::sync::{Arc, Mutex, Weak};
 
 use shell_compositor::{
-    MonitorBoundsPx, PopoverAnchor, RectPx, compute_popover_rect_px,
-    expand_card_rect_with_shadow_margin_px, get_hwnd_dpi_scale, get_primary_monitor_bounds_px,
-    is_alt_key_down, set_popover_click_through_layered, show_popover_window_with_margin,
-    sync_window_dpi_scale,
+    MonitorBoundsPx, OutsideClickDismissGuard, PopoverAnchor, RectPx, compute_popover_rect_px,
+    expand_card_rect_with_shadow_margin_px, get_primary_monitor_bounds_px, is_alt_key_down,
+    show_popover_window_with_margin,
 };
 use shell_ui::{
     MENUBAR_HEIGHT_DIP, MenuBarTriggerKind, MenuSubmenuSide,
     POPOVER_SUBMENU_GAP_DIP, PopoverContent, compute_max_submenu_width_dip,
     compute_popover_size_dip, popover_corner_radius_dip,
 };
-use shell_win32::{PopoverToggleDecision, decide_toggle_transition, log_info};
+use shell_win32::{PopoverToggleDecision, decide_toggle_transition};
 
-use crate::layout::ShellWindowLayout;
 use crate::state::ShellRuntime;
 use crate::watchdog::{UiStage, enter_ui_stage};
 
 use super::super::control_center::build_about_pc_state;
-use super::dismiss_guard::build_popover_dismiss_target;
+use super::super::volume_hud::VolumeHudController;
+use super::mist::{
+    CenterMist, UnlockedMistAction, execute_present_unlocked, keep_center_mist_behind_popover,
+};
 use super::monitor_context::PopoverMonitorContext;
 use super::source::ActivePopoverSource;
-use super::state::{PendingPopoverShow, PopoverController};
+use super::state::{
+    PendingPopoverShow, PopoverClosePlan, PopoverController, execute_close_plan_unlocked,
+};
 
 fn compute_submenu_side_for_content(
     content: &PopoverContent,
@@ -132,84 +135,56 @@ fn sync_menubar_active_trigger(
     });
 }
 
-fn resolve_present_monitor_context(
-    hwnd: isize,
-    dpi_scale: &mut f32,
-    pending: &PendingPopoverShow,
-    runtime: &ShellRuntime,
-) -> (MonitorBoundsPx, f32, ShellWindowLayout, isize, isize, isize) {
-    if let Some(ctx) = pending.monitor_ctx {
-        let target_scale = ctx.dpi_scale();
-        let zoom = (shell_ui::tokens::shell_scale() as f32).max(0.5);
-        let os_scale = (target_scale / zoom).max(0.5);
-        let current_scale = get_hwnd_dpi_scale(hwnd).max(0.5);
-        if (current_scale - os_scale).abs() > 1e-3 {
-            let _ = sync_window_dpi_scale(hwnd, (os_scale * 96.0).round() as u32);
-        }
-        *dpi_scale = target_scale;
-        let mb_hwnd = if ctx.trigger_owner_hwnd != 0 && !pending.source.is_dock_popover() {
-            ctx.trigger_owner_hwnd
-        } else {
-            runtime.menubar_hwnd_for_monitor(ctx.monitor_id)
-        };
-        (
-            ctx.monitor_bounds_px(),
-            target_scale,
-            ctx.dock_layout,
-            ctx.trigger_dock_hwnd,
-            mb_hwnd,
-            ctx.monitor_id,
-        )
-    } else {
-        let zoom = (shell_ui::tokens::shell_scale() as f32).max(0.5);
-        let cur_scale = get_hwnd_dpi_scale(hwnd).max(0.5) * zoom;
-        *dpi_scale = cur_scale;
-        let default_layout = if pending.source.is_dock_popover() {
-            runtime.current_dock_layout()
-        } else {
-            runtime.current_layout()
-        };
-        (
-            get_primary_monitor_bounds_px(),
-            cur_scale,
-            default_layout,
-            runtime.dock_hwnd(),
-            runtime.menubar_hwnd(),
-            runtime.primary_monitor_id(),
-        )
+fn hide_volume_hud_weak(hud_weak: Option<Weak<Mutex<VolumeHudController>>>) {
+    if let Some(weak) = hud_weak
+        && let Some(hud_arc) = weak.upgrade()
+        && let Ok(mut hud) = hud_arc.lock()
+    {
+        hud.hide();
     }
 }
 
-fn sync_control_center_slider_cache(
-    ctrl: &PopoverController,
-    source: &ActivePopoverSource,
-    runtime: &ShellRuntime,
-) {
-    if matches!(
+struct ShowContentPlan {
+    old_guard: Option<OutsideClickDismissGuard>,
+    hide_volume_hud: Option<Weak<Mutex<VolumeHudController>>>,
+    live_pending: Option<PendingPopoverShow>,
+}
+
+fn sync_runtime_open_flags(runtime: &ShellRuntime, source: &ActivePopoverSource) -> bool {
+    let is_cc = matches!(
         source,
         ActivePopoverSource::MenuBar(MenuBarTriggerKind::ControlCenter)
-    ) {
-        *ctrl
-            .slider_rect_win_dip
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        let slider_cache = Arc::clone(&ctrl.slider_rect_win_dip);
-        runtime.windows.popover_handle.update(move |st, _| {
-            if let Some(r) = st.volume_slider_rect_in_window_dip() {
-                *slider_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
-            }
-        });
-        if let Some(ref sub_arc) = ctrl.surface_subclass
-            && let Ok(sub) = sub_arc.lock()
-        {
-            let _ = sub.post_state_updated();
-        }
-    } else {
-        *ctrl
-            .slider_rect_win_dip
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+    );
+    let is_net_menu = matches!(
+        source,
+        ActivePopoverSource::MenuBar(MenuBarTriggerKind::Network)
+    );
+    let is_nc = matches!(
+        source,
+        ActivePopoverSource::MenuBar(MenuBarTriggerKind::Clock)
+    );
+    let is_battery = matches!(
+        source,
+        ActivePopoverSource::MenuBar(MenuBarTriggerKind::Battery)
+    );
+    let is_ime = matches!(
+        source,
+        ActivePopoverSource::MenuBar(MenuBarTriggerKind::Ime)
+    );
+    let is_dock_popover = source.is_dock_popover();
+    runtime.set_popover_open(true, is_dock_popover);
+    if is_dock_popover {
+        runtime.wake_dock_surface();
     }
+    runtime.set_menubar_popover_open(source.menubar_trigger_kind().is_some());
+    runtime.set_control_center_open(is_cc);
+    runtime.set_network_menu_open(is_net_menu);
+    runtime.set_notification_center_open(is_nc);
+    runtime.set_battery_popover_open(is_battery);
+    runtime.set_ime_popover_open(is_ime);
+    runtime.set_window_fan_open(source.is_window_fan());
+    runtime.set_tray_overflow_open(source.is_tray_overflow());
+    is_cc || is_nc || is_net_menu || is_battery || is_ime
 }
 
 impl PopoverController {
@@ -229,6 +204,126 @@ impl PopoverController {
         self_arc: &Arc<Mutex<Self>>,
     ) {
         self.open_or_toggle_on_monitor(source, anchor, None, content, runtime, self_arc);
+    }
+
+    /// Lock-free variant of [`Self::open_or_toggle_on_monitor`]: drops `Mutex<PopoverController>`
+    /// before executing Win32 `SendMessageTimeoutW`, `SetWindowPos`, `CreateWindowExW`,
+    /// `DestroyWindow`, and `OutsideClickDismissGuard` start/drop.
+    pub fn open_or_toggle_on_monitor_arc(
+        popovers: &Arc<Mutex<Self>>,
+        source: ActivePopoverSource,
+        anchor: PopoverAnchor,
+        monitor_ctx: Option<PopoverMonitorContext>,
+        content: PopoverContent,
+        runtime: &Arc<ShellRuntime>,
+    ) -> Option<MenuBarTriggerKind> {
+        enum Decision {
+            KeepOpen(Option<MenuBarTriggerKind>),
+            ToggleOff(Box<PopoverClosePlan>),
+            Open(Box<ShowContentPlan>),
+        }
+        let decision = {
+            let Ok(mut ctrl) = popovers.lock() else {
+                return None;
+            };
+            let hover_elapsed_ms = ctrl
+                .last_hover_switch_at
+                .map(|t| t.elapsed().as_millis() as u64);
+            match decide_toggle_transition(ctrl.active_source.as_ref(), &source, hover_elapsed_ms) {
+                PopoverToggleDecision::KeepOpenAfterHoverSwitch => {
+                    ctrl.last_hover_switch_at = None;
+                    ctrl.consumed_toggle = false;
+                    Decision::KeepOpen(ctrl.active_menubar_trigger())
+                }
+                PopoverToggleDecision::ToggleOff => {
+                    let plan = ctrl.prepare_close_plan(runtime, false, false, false, true);
+                    ctrl.consumed_toggle = true;
+                    Decision::ToggleOff(Box::new(plan))
+                }
+                PopoverToggleDecision::Open => {
+                    ctrl.last_hover_switch_at = None;
+                    ctrl.consumed_toggle = false;
+                    let animate = ctrl
+                        .active_source
+                        .as_ref()
+                        .is_none_or(ActivePopoverSource::is_tooltip);
+                    let plan = ctrl.prepare_show_content(
+                        None,
+                        source,
+                        anchor,
+                        monitor_ctx,
+                        content,
+                        animate,
+                        true,
+                        runtime,
+                    );
+                    Decision::Open(Box::new(plan))
+                }
+            }
+        };
+
+        match decision {
+            Decision::KeepOpen(kind) => kind,
+            Decision::ToggleOff(plan) => {
+                execute_close_plan_unlocked(*plan, Some(popovers), None, runtime);
+                None
+            }
+            Decision::Open(plan) => {
+                Self::finish_show_content_plan_arc(popovers, *plan, runtime);
+                popovers
+                    .lock()
+                    .ok()
+                    .and_then(|ctrl| ctrl.active_menubar_trigger())
+            }
+        }
+    }
+
+    /// Lock-free MenuBar Hover-to-Switch entry point: switches an already-open MenuBar popover
+    /// in-place while running Win32 presentation and dismiss-guard updates outside the mutex.
+    pub(crate) fn switch_menubar_menu_in_place_arc(
+        popovers: &Arc<Mutex<Self>>,
+        target_kind: MenuBarTriggerKind,
+        anchor: PopoverAnchor,
+        monitor_ctx: Option<PopoverMonitorContext>,
+        content: PopoverContent,
+        runtime: &Arc<ShellRuntime>,
+    ) -> Option<MenuBarTriggerKind> {
+        let plan = {
+            let Ok(mut ctrl) = popovers.lock() else {
+                return None;
+            };
+            if ctrl.active_menubar_trigger().is_none()
+                || ctrl.active_menubar_trigger() == Some(target_kind)
+            {
+                return None;
+            }
+            ctrl.last_hover_switch_at = None;
+            ctrl.prepare_show_content(
+                None,
+                ActivePopoverSource::MenuBar(target_kind),
+                anchor,
+                monitor_ctx,
+                content,
+                false,
+                true,
+                runtime,
+            )
+        };
+        Self::finish_show_content_plan_arc(popovers, plan, runtime);
+        Some(target_kind)
+    }
+
+    fn finish_show_content_plan_arc(
+        popovers: &Arc<Mutex<Self>>,
+        plan: ShowContentPlan,
+        runtime: &Arc<ShellRuntime>,
+    ) {
+        drop(plan.old_guard);
+        hide_volume_hud_weak(plan.hide_volume_hud);
+        if let Some(pending) = plan.live_pending {
+            runtime.windows.popover_handle.show();
+            Self::present_on_live_hwnd_arc(popovers, pending, false, runtime);
+        }
     }
 
     /// Monitor-aware variant of [`Self::open_or_toggle`] anchoring Dock popovers onto a specific
@@ -329,39 +424,40 @@ impl PopoverController {
             let expected_tip_gen = self.tooltip_generation;
             let self_weak: Weak<Mutex<Self>> = Arc::downgrade(self_arc);
             let rt_ui = Arc::clone(runtime);
-            let arc_ui = Arc::clone(self_arc);
             let source = ActivePopoverSource::TrayTooltip(tray_id);
             let was_visible = self.active_source.is_some();
             runtime.windows.popover_handle.update(move |state, _| {
                 let Some(ctrl_arc) = self_weak.upgrade() else {
                     return;
                 };
-                let Ok(mut ctrl) = ctrl_arc.lock() else {
-                    return;
+                let plan = {
+                    let Ok(mut ctrl) = ctrl_arc.lock() else {
+                        return;
+                    };
+                    if ctrl.tooltip_generation != expected_tip_gen {
+                        return;
+                    }
+                    if let Some(ref active) = ctrl.active_source
+                        && !active.is_tooltip()
+                    {
+                        return;
+                    }
+                    if was_visible && ctrl.active_source.is_none() {
+                        return;
+                    }
+                    let animate = ctrl.active_source.is_none();
+                    ctrl.prepare_show_content(
+                        Some(state),
+                        source,
+                        anchor,
+                        monitor_ctx,
+                        content,
+                        animate,
+                        false,
+                        &rt_ui,
+                    )
                 };
-                if ctrl.tooltip_generation != expected_tip_gen {
-                    return;
-                }
-                if let Some(ref active) = ctrl.active_source
-                    && !active.is_tooltip()
-                {
-                    return;
-                }
-                if was_visible && ctrl.active_source.is_none() {
-                    return;
-                }
-                let animate = ctrl.active_source.is_none();
-                ctrl.show_content_with_state(
-                    Some(state),
-                    source,
-                    anchor,
-                    monitor_ctx,
-                    content,
-                    animate,
-                    false,
-                    &rt_ui,
-                    &arc_ui,
-                );
+                Self::finish_show_content_plan_arc(&ctrl_arc, plan, &rt_ui);
             });
             return;
         }
@@ -450,7 +546,7 @@ impl PopoverController {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn show_content_with_state(
+    fn prepare_show_content(
         &mut self,
         state: Option<&mut shell_ui::PopoverState>,
         source: ActivePopoverSource,
@@ -460,8 +556,7 @@ impl PopoverController {
         animate_entrance: bool,
         needs_dismiss_guard: bool,
         runtime: &Arc<ShellRuntime>,
-        self_arc: &Arc<Mutex<Self>>,
-    ) {
+    ) -> ShowContentPlan {
         let _stage = enter_ui_stage(UiStage::PopoverShow);
         self.deferred_release_at = None;
         runtime.set_tooltip_release_delay(None);
@@ -477,16 +572,17 @@ impl PopoverController {
                 .dismiss_guard
                 .as_ref()
                 .is_some_and(|g| !g.is_dismissed());
-        if !reuse_guard {
-            self.dismiss_guard = None;
+        let old_guard = if !reuse_guard {
             self.dismiss_generation = self.dismiss_generation.wrapping_add(1);
-        }
+            self.dismiss_guard.take()
+        } else {
+            None
+        };
         let expected_gen = self.dismiss_generation;
 
         let size_dip = compute_popover_size_dip(&content);
         let corner_radius_dip = popover_corner_radius_dip(&content);
         let menubar_trigger = source.menubar_trigger_kind();
-        let is_dock_popover = source.is_dock_popover();
 
         let active_alt = is_alt_key_down();
         runtime.set_option_alt_held(active_alt);
@@ -534,30 +630,8 @@ impl PopoverController {
             dismiss_generation: expected_gen,
         };
 
-        let is_cc = matches!(
-            source,
-            ActivePopoverSource::MenuBar(MenuBarTriggerKind::ControlCenter)
-        );
-        let is_net_menu = matches!(
-            source,
-            ActivePopoverSource::MenuBar(MenuBarTriggerKind::Network)
-        );
-        let is_nc = matches!(
-            source,
-            ActivePopoverSource::MenuBar(MenuBarTriggerKind::Clock)
-        );
-        let is_battery = matches!(
-            source,
-            ActivePopoverSource::MenuBar(MenuBarTriggerKind::Battery)
-        );
-        let is_ime = matches!(
-            source,
-            ActivePopoverSource::MenuBar(MenuBarTriggerKind::Ime)
-        );
-        let is_window_fan = source.is_window_fan();
-        if is_cc || is_nc || is_net_menu || is_battery || is_ime {
-            self.hide_volume_hud_now();
-        }
+        let should_hide_hud = sync_runtime_open_flags(runtime, &source);
+        let hide_volume_hud = should_hide_hud.then(|| self.volume_hud.clone()).flatten();
         self.active_source = Some(source);
         self.active_content = Some(cached_content);
         self.active_submenu_side = submenu_side;
@@ -566,50 +640,214 @@ impl PopoverController {
         self.active_parent_card_rect_px = Some(parent_card_rect_px);
         self.last_anchor = Some(anchor);
         self.last_monitor_ctx = monitor_ctx;
-        runtime.set_popover_open(true, is_dock_popover);
-        if is_dock_popover { runtime.wake_dock_surface(); }
-        runtime.set_menubar_popover_open(menubar_trigger.is_some());
-        runtime.set_control_center_open(is_cc);
-        runtime.set_network_menu_open(is_net_menu);
-        runtime.set_notification_center_open(is_nc);
-        runtime.set_battery_popover_open(is_battery);
-        runtime.set_ime_popover_open(is_ime);
-        runtime.set_window_fan_open(is_window_fan);
-        runtime.set_tray_overflow_open(is_tray_overflow);
 
         if self.hwnd == 0 {
-            let card_rect_px = compute_popover_rect_px(anchor, size_dip, pre_monitor, pre_scale);
-            self.active_card_rect_px = Some(card_rect_px);
-            if !self.release_on_close {
-                let frame_dip = [
-                    card_rect_px.left as f32 / pre_scale,
-                    card_rect_px.top as f32 / pre_scale,
-                    size_dip.0.max(1.0),
-                    size_dip.1.max(1.0),
-                ];
-                runtime.windows.popover_handle.update(move |_, tx| {
-                    tx.instant();
-                    tx.set_window_frame(frame_dip);
-                });
-                runtime.windows.popover_handle.show();
-                return;
-            }
-            let (outer_rect_px, _) = expand_card_rect_with_shadow_margin_px(
-                card_rect_px,
-                shadow_margin,
+            self.queue_lazy_popover_show(
+                pending,
+                pre_monitor,
                 pre_scale,
+                shadow_margin,
+                runtime,
             );
-            self.pending_show = Some(pending);
-            runtime
-                .windows.popover_handle
-                .set_position((outer_rect_px.left, outer_rect_px.top));
+            return ShowContentPlan {
+                old_guard,
+                hide_volume_hud,
+                live_pending: None,
+            };
+        }
+
+        ShowContentPlan {
+            old_guard,
+            hide_volume_hud,
+            live_pending: Some(pending),
+        }
+    }
+
+    fn queue_lazy_popover_show(
+        &mut self,
+        pending: PendingPopoverShow,
+        pre_monitor: MonitorBoundsPx,
+        pre_scale: f32,
+        shadow_margin: f32,
+        runtime: &ShellRuntime,
+    ) {
+        let card_rect_px =
+            compute_popover_rect_px(pending.anchor, pending.size_dip, pre_monitor, pre_scale);
+        self.active_card_rect_px = Some(card_rect_px);
+        if !self.release_on_close {
+            let frame_dip = [
+                card_rect_px.left as f32 / pre_scale,
+                card_rect_px.top as f32 / pre_scale,
+                pending.size_dip.0.max(1.0),
+                pending.size_dip.1.max(1.0),
+            ];
+            runtime.windows.popover_handle.update(move |_, tx| {
+                tx.instant();
+                tx.set_window_frame(frame_dip);
+            });
             runtime.windows.popover_handle.show();
             return;
         }
-
-        // Route show through `AppHandle` to cancel any pending queued `Hide` before revealing.
+        let (outer_rect_px, _) =
+            expand_card_rect_with_shadow_margin_px(card_rect_px, shadow_margin, pre_scale);
+        self.pending_show = Some(pending);
+        runtime
+            .windows
+            .popover_handle
+            .set_position((outer_rect_px.left, outer_rect_px.top));
         runtime.windows.popover_handle.show();
-        self.present_on_live_hwnd(pending, false, runtime, self_arc);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn show_content_with_state(
+        &mut self,
+        state: Option<&mut shell_ui::PopoverState>,
+        source: ActivePopoverSource,
+        anchor: PopoverAnchor,
+        monitor_ctx: Option<PopoverMonitorContext>,
+        content: PopoverContent,
+        animate_entrance: bool,
+        needs_dismiss_guard: bool,
+        runtime: &Arc<ShellRuntime>,
+        self_arc: &Arc<Mutex<Self>>,
+    ) {
+        let plan = self.prepare_show_content(
+            state,
+            source,
+            anchor,
+            monitor_ctx,
+            content,
+            animate_entrance,
+            needs_dismiss_guard,
+            runtime,
+        );
+        drop(plan.old_guard);
+        hide_volume_hud_weak(plan.hide_volume_hud);
+        if let Some(pending) = plan.live_pending {
+            // Route show through `AppHandle` to cancel any pending queued `Hide` before revealing.
+            runtime.windows.popover_handle.show();
+            self.present_on_live_hwnd(pending, false, runtime, self_arc);
+        }
+    }
+
+    pub(super) fn present_on_live_hwnd_arc(
+        popovers: &Arc<Mutex<Self>>,
+        pending: PendingPopoverShow,
+        defer_mist_reveal: bool,
+        runtime: &Arc<ShellRuntime>,
+    ) {
+        let expected_gen = pending.dismiss_generation;
+        let Some(snap) = ({
+            let Ok(mut ctrl) = popovers.lock() else {
+                return;
+            };
+            if ctrl.hwnd == 0
+                || ctrl.dismiss_generation != expected_gen
+                || ctrl.active_source.is_none()
+            {
+                return;
+            }
+            Some(ctrl.snapshot_present_state())
+        }) else {
+            return;
+        };
+
+        let hwnd = snap.hwnd;
+        let outcome = match execute_present_unlocked(snap, &pending, defer_mist_reveal, runtime) {
+            Ok(out) => out,
+            Err(backdrop) => {
+                let backdrop = *backdrop;
+                let stale = {
+                    if let Ok(mut ctrl) = popovers.lock()
+                        && ctrl.hwnd == hwnd
+                        && ctrl.backdrop.is_none()
+                    {
+                        ctrl.backdrop = backdrop;
+                        None
+                    } else {
+                        backdrop
+                    }
+                };
+                drop(stale);
+                Self::close_arc_with_opts(popovers, runtime, false, true);
+                return;
+            }
+        };
+
+        let (committed, old_mist, old_backdrop, post_mist_op) = {
+            let Ok(mut ctrl) = popovers.lock() else {
+                let new_mist = match outcome.mist_action {
+                    UnlockedMistAction::InstallNew(m) => Some(*m),
+                    _ => None,
+                };
+                drop(new_mist);
+                drop(outcome.backdrop);
+                return;
+            };
+            if ctrl.hwnd != hwnd
+                || ctrl.dismiss_generation != expected_gen
+                || ctrl.active_source.is_none()
+            {
+                let new_mist = match outcome.mist_action {
+                    UnlockedMistAction::InstallNew(m) => Some(*m),
+                    _ => None,
+                };
+                (false, new_mist, outcome.backdrop, None)
+            } else {
+                let cleanup = ctrl.commit_unlocked_present(
+                    outcome,
+                    &pending.source,
+                    defer_mist_reveal,
+                    runtime,
+                );
+                (
+                    true,
+                    cleanup.old_mist,
+                    cleanup.old_backdrop,
+                    cleanup.post_mist_op,
+                )
+            }
+        };
+
+        drop(old_mist);
+        drop(old_backdrop);
+        if !committed {
+            return;
+        }
+        if let Some((mist_hwnd, bounds, needs_show)) = post_mist_op {
+            if needs_show {
+                match CenterMist::show_hwnd_behind(mist_hwnd, bounds, hwnd) {
+                    Ok(()) => {
+                        if let Ok(mut ctrl) = popovers.lock()
+                            && ctrl.dismiss_generation == expected_gen
+                            && let Some(mist) = ctrl.mist.as_mut()
+                            && mist.hwnd() == mist_hwnd
+                        {
+                            mist.set_visible(true);
+                        }
+                    }
+                    Err(err) => eprintln!("[shell-app] desktop mist: {err}"),
+                }
+            } else {
+                keep_center_mist_behind_popover(mist_hwnd, hwnd);
+            }
+        }
+
+        let dismiss_target = {
+            popovers
+                .lock()
+                .ok()
+                .and_then(|c| c.active_dismiss_target.clone())
+        };
+        if let Some(target) = dismiss_target {
+            Self::install_or_update_dismiss_guard_arc(
+                popovers,
+                pending.needs_dismiss_guard,
+                target,
+                expected_gen,
+                runtime,
+            );
+        }
     }
 
     pub(super) fn present_on_live_hwnd(
@@ -622,317 +860,42 @@ impl PopoverController {
         if self.hwnd == 0 {
             return;
         }
-
+        let hwnd = self.hwnd;
         let expected_gen = pending.dismiss_generation;
-        let (
-            monitor,
-            scale,
-            dismiss_layout,
-            trigger_dock_hwnd,
-            trigger_menubar_hwnd,
-            trigger_monitor_id,
-        ) = resolve_present_monitor_context(self.hwnd, &mut self.dpi_scale, &pending, runtime);
-        let card_rect_px =
-            compute_popover_rect_px(pending.anchor, pending.size_dip, monitor, scale);
-        let (outer_rect_px, inner_card_client_rect_px) =
-            expand_card_rect_with_shadow_margin_px(card_rect_px, self.active_shadow_margin(), scale);
-        self.active_card_rect_px = Some(card_rect_px);
-        self.active_parent_card_rect_px = Some(card_rect_px);
-        self.active_submenu_card_rect_px = None;
-        self.active_open_submenu = None;
-
-        if let Some(ref sub_arc) = self.surface_subclass
-            && let Ok(sub) = sub_arc.lock()
-        {
-            sub.set_interactive_client_rect(Some(inner_card_client_rect_px));
-        }
-
-        let trigger_owner_hwnd = if pending.source.is_dock_popover() {
-            trigger_dock_hwnd
-        } else {
-            trigger_menubar_hwnd
-        };
-        // Pass `popover_hwnd = 0` so `PopoverDismissTarget` resolves against `card_rect_px`
-        // rather than the expanded 20 DIP shadow-margin window rect.
-        let dismiss_target = build_popover_dismiss_target(
-            0,
-            card_rect_px,
-            &pending.source,
-            pending.anchor,
-            trigger_owner_hwnd,
-            trigger_monitor_id,
-            dismiss_layout,
-            scale,
-        );
-        self.active_dismiss_target = Some(dismiss_target.clone());
-
-        let os_scale = (scale / (shell_ui::tokens::shell_scale() as f32).max(0.5)).max(0.5);
-        let outer_w_dip = (outer_rect_px.width() as f32) / os_scale;
-        let outer_h_dip = (outer_rect_px.height() as f32) / os_scale;
-        let card_offset_dip = (
-            (inner_card_client_rect_px.left as f32) / scale,
-            (inner_card_client_rect_px.top as f32) / scale,
-        );
-
-        let _ = set_popover_click_through_layered(self.hwnd, pending.source.is_tooltip());
-        if let Some(wh) = &self.window_handle {
-            wh.resize_instant((outer_w_dip, outer_h_dip));
-            wh.set_position((outer_rect_px.left, outer_rect_px.top));
-        }
-        log_info(format!(
-            "popover show gen={expected_gen} source={:?} card_rect=({}, {}, {}, {}) outer_rect=({}, {}, {}, {}) card_dip=({:.1}, {:.1}) scale={}",
-            pending.source,
-            card_rect_px.left,
-            card_rect_px.top,
-            card_rect_px.right,
-            card_rect_px.bottom,
-            outer_rect_px.left,
-            outer_rect_px.top,
-            outer_rect_px.right,
-            outer_rect_px.bottom,
-            pending.size_dip.0,
-            pending.size_dip.1,
-            self.dpi_scale
-        ));
-        let wants_keyboard_focus = matches!(
-            pending.source,
-            ActivePopoverSource::WidgetGallery | ActivePopoverSource::WidgetSettings(_)
-        );
-        if !wants_keyboard_focus {
-            self.set_keyboard_focusable(false);
-        }
-        let blur_percent = runtime
-            .stores.settings_store
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .settings()
-            .preferences
-            .blur;
-        if let Some(bd) = self.backdrop.as_mut() {
-            let _ = bd.set_blur_sigma(
-                shell_ui::surface_material::frost_radius_for_blur(blur_percent) * 0.5,
-            );
-        }
-        let reduce_transparency = runtime.effective_reduce_transparency();
-        let is_floating_panel = self.is_window_fan_open()
-            || self
-                .active_content
-                .as_ref()
-                .and_then(shell_ui::popover::floating_panel_regions)
-                .is_some();
-        let mut hidden_backdrop = None;
-        let active_backdrop = if is_floating_panel || reduce_transparency {
-            if let Some(bd) = self.backdrop.as_mut() {
-                let _ = bd.hide();
+        let snap = self.snapshot_present_state();
+        let outcome = match execute_present_unlocked(snap, &pending, defer_mist_reveal, runtime) {
+            Ok(out) => out,
+            Err(backdrop) => {
+                self.backdrop = *backdrop;
+                self.close_inner(runtime, false, true);
+                return;
             }
-            &mut hidden_backdrop
-        } else {
-            &mut self.backdrop
         };
-        if let Err(err) = show_popover_window_with_margin(
-            self.hwnd,
-            active_backdrop,
-            outer_rect_px,
-            card_offset_dip,
-            pending.size_dip,
-            pending.corner_radius_dip,
-            self.dpi_scale,
-        ) {
-            eprintln!("[shell-app] show_popover_window_with_margin failed: {err}");
-            self.close_inner(runtime, false, true);
-            return;
-        }
-        if is_floating_panel {
-            let _ = self.sync_floating_backdrop_with_mist_defer(
-                reduce_transparency,
-                Some(runtime),
-                defer_mist_reveal,
-            );
-        } else {
-            self.sync_standard_popover_glass_capture(
-                runtime,
-                outer_rect_px,
-                [
-                    card_rect_px.left,
-                    card_rect_px.top,
-                    card_rect_px.right,
-                    card_rect_px.bottom,
-                ],
-                reduce_transparency,
-            );
-        }
-
-        if wants_keyboard_focus {
-            self.set_keyboard_focusable(true);
-        }
-
-        sync_control_center_slider_cache(self, &pending.source, runtime);
-        self.install_or_update_dismiss_guard(
-            pending.needs_dismiss_guard,
-            dismiss_target,
-            expected_gen,
-            runtime,
-            self_arc,
-        );
-    }
-
-    pub(super) fn stop_glass_capture(&mut self, runtime: Option<&ShellRuntime>) {
-        self.mist = None;
-        self.pending_mist_reveal = false;
-        if let Some(rt) = runtime {
-            rt.set_center_mist_hwnd(0);
-        }
-        if let Some(slot) = &self.lens_backdrop_tint {
-            slot.set([0.0; 4]);
-        }
-        if let Some(capture) = &mut self.capture {
-            capture.stop();
-        }
-    }
-
-    pub(super) fn sync_floating_backdrop(
-        &mut self,
-        reduce_transparency: bool,
-        runtime: Option<&ShellRuntime>,
-    ) -> bool {
-        self.sync_floating_backdrop_with_mist_defer(reduce_transparency, runtime, false)
-    }
-
-    pub(super) fn sync_floating_backdrop_with_mist_defer(
-        &mut self,
-        reduce_transparency: bool,
-        runtime: Option<&ShellRuntime>,
-        defer_mist_reveal: bool,
-    ) -> bool {
-        if self.is_window_fan_open() {
-            self.stop_glass_capture(runtime);
-            if let Some(backdrop) = &mut self.backdrop {
-                let _ = backdrop.hide();
-            }
-            return true;
-        }
-        let regions = self.active_content.as_ref().and_then(shell_ui::popover::floating_panel_regions);
-        // The footer still uses the Dock lens when notification cards are frosted.
-        let liquid = !reduce_transparency && regions.is_some();
-        if !liquid || self.active_card_rect_px.is_none() {
-            self.stop_glass_capture(runtime);
-        }
-        let mist = liquid
-            && self.active_content.as_ref().is_some_and(shell_ui::popover::has_center_mist)
-            && !super::mist::should_suppress_center_mist(runtime);
-        if !mist {
-            self.mist = None;
-            self.pending_mist_reveal = false;
-            if let Some(rt) = runtime {
-                rt.set_center_mist_hwnd(0);
-            }
-        }
-        let Some(regions) = regions else {
-            return false;
-        };
-        let Some(card) = self.active_card_rect_px else { return true };
-        let scale = self.dpi_scale.max(0.5);
-        let margin = self.active_shadow_margin();
-        let (outer, inner) = expand_card_rect_with_shadow_margin_px(card, margin, scale);
-        let offset = (inner.left as f32 / scale, inner.top as f32 / scale);
-        let mut mist_active = false;
-        if mist {
-            let monitor = self.last_monitor_ctx.map(|ctx| ctx.monitor_bounds_px())
-                .unwrap_or_else(get_primary_monitor_bounds_px);
-            if let Err(error) = self.sync_center_mist(monitor, card, runtime, defer_mist_reveal) {
-                self.mist = None;
-                self.pending_mist_reveal = false;
-                if let Some(rt) = runtime {
-                    rt.set_center_mist_hwnd(0);
+        let cleanup =
+            self.commit_unlocked_present(outcome, &pending.source, defer_mist_reveal, runtime);
+        drop(cleanup.old_mist);
+        drop(cleanup.old_backdrop);
+        if let Some((mist_hwnd, bounds, needs_show)) = cleanup.post_mist_op {
+            if needs_show {
+                if let Err(err) = CenterMist::show_hwnd_behind(mist_hwnd, bounds, hwnd) {
+                    eprintln!("[shell-app] desktop mist: {err}");
+                } else if let Some(mist) = self.mist.as_mut()
+                    && mist.hwnd() == mist_hwnd
+                {
+                    mist.set_visible(true);
                 }
-                eprintln!("[shell-app] desktop mist: {error}");
             } else {
-                if let Some(backdrop) = &mut self.backdrop {
-                    let _ = backdrop.hide();
-                }
-                mist_active = true;
+                keep_center_mist_behind_popover(mist_hwnd, hwnd);
             }
         }
-        let lens_tint = super::mist::resolve_mist_lens_backdrop_tint(
-            mist_active,
-            self.allow_screenshots,
-            self.mist.as_ref().map(super::mist::CenterMist::tint_rgba),
-        );
-        if let Some(slot) = &self.lens_backdrop_tint {
-            slot.set(lens_tint);
-        }
-        if liquid && let Some(capture) = &mut self.capture {
-            // Include the transparent shadow margin so the WGC crop and Rune viewport
-            // share physical pixel coordinates, while passing the tight card rect as the
-            // Z-order lens probe so real windows/wallpaper behind the card refract cleanly
-            // without setting `WDA_EXCLUDEFROMCAPTURE` when screenshots are allowed.
-            capture.sync_with_lens(
-                self.hwnd,
-                (outer.left, outer.top),
-                (outer.width(), outer.height()),
-                Some([card.left, card.top, card.right, card.bottom]),
-                true,
-                self.allow_screenshots,
+        if let Some(target) = self.active_dismiss_target.clone() {
+            self.install_or_update_dismiss_guard(
+                pending.needs_dismiss_guard,
+                target,
+                expected_gen,
+                runtime,
+                self_arc,
             );
-        }
-        if mist_active {
-            return true;
-        }
-        if let Some(backdrop) = &mut self.backdrop
-            && let Err(error) = backdrop.sync_panel_regions(&regions, offset, scale, reduce_transparency)
-        {
-            let _ = backdrop.hide();
-            eprintln!("[shell-app] panel regions: {error}");
-        }
-        true
-    }
-
-    pub(super) fn sync_standard_popover_glass_capture(
-        &mut self,
-        runtime: &ShellRuntime,
-        outer_rect_px: RectPx,
-        lens_rect_px: [i32; 4],
-        reduce_transparency: bool,
-    ) {
-        let (frosted, blur_percent) = {
-            let store = runtime
-                .stores.settings_store
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let p = &store.settings().preferences;
-            (p.frosted, p.blur)
-        };
-        if let Some(bd) = self.backdrop.as_mut() {
-            let _ = bd.set_blur_sigma(
-                shell_ui::surface_material::frost_radius_for_blur(blur_percent) * 0.5,
-            );
-        }
-        if let Some(slot) = &self.lens_backdrop_tint {
-            slot.set([0.0; 4]);
-        }
-        self.mist = None;
-        self.pending_mist_reveal = false;
-        runtime.set_center_mist_hwnd(0);
-        let force_frosted = self
-            .active_source
-            .as_ref()
-            .is_some_and(ActivePopoverSource::is_dock_context_menu);
-        let effective_frosted = frosted || force_frosted;
-        let want_liquid = !reduce_transparency
-            && !effective_frosted
-            && self.hwnd != 0
-            && !self.is_window_fan_open();
-        if want_liquid && let Some(capture) = &mut self.capture {
-            capture.sync_with_lens(
-                self.hwnd,
-                (outer_rect_px.left, outer_rect_px.top),
-                (outer_rect_px.width(), outer_rect_px.height()),
-                Some(lens_rect_px),
-                true,
-                self.allow_screenshots,
-            );
-        } else if let Some(capture) = &mut self.capture {
-            capture.stop();
         }
     }
 

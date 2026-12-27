@@ -209,6 +209,8 @@ pub enum PopoverContent {
     WidgetInspector(WidgetDevInspectorState),
     /// Per-widget independent settings sheet (`380 x 500 DIP`).
     WidgetSettings(WidgetSettingsState),
+    /// Compact card-anchored inline quick-editor (`324 x 122..162 DIP`) for direct CRUD on cards.
+    WidgetInlineEditor(super::super::widget_inline_editor::WidgetInlineEditorState),
 }
 
 impl Default for PopoverContent {
@@ -243,7 +245,8 @@ pub fn popover_corner_radius_dip(content: &PopoverContent) -> f32 {
         | PopoverContent::WidgetGallery(_)
         | PopoverContent::StackEditor(_)
         | PopoverContent::WidgetInspector(_)
-        | PopoverContent::WidgetSettings(_) => POPOVER_CORNER_RADIUS_DIP,
+        | PopoverContent::WidgetSettings(_)
+        | PopoverContent::WidgetInlineEditor(_) => POPOVER_CORNER_RADIUS_DIP,
     }
 }
 

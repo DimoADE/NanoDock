@@ -149,6 +149,33 @@ pub fn localize_builtin_widget_meta(
                 "One-tap access to system settings & developer tools",
             ),
         )),
+        "world_clock" => Some((
+            pick3(loc, "世界时钟", "世界時鐘", "World Clock"),
+            pick3(
+                loc,
+                "多城市跨时区实时对照、昼夜状态与夏令时自动换算",
+                "多城市跨時區即時對照、晝夜狀態與夏令時自動換算",
+                "Multi-city time zones, day/night icons & DST conversion",
+            ),
+        )),
+        "holidays_countdown" => Some((
+            pick3(loc, "节假日与倒数日", "節假日與倒數日", "Holidays & Countdown"),
+            pick3(
+                loc,
+                "法定节假日倒计时、发薪日与自定义纪念日提醒",
+                "法定節假日倒數計時、發薪日與自訂紀念日提醒",
+                "Statutory holidays, payday & custom event countdowns",
+            ),
+        )),
+        "quick_translate" => Some((
+            pick3(loc, "快捷翻译", "快捷翻譯", "Quick Translate"),
+            pick3(
+                loc,
+                "自动监听剪贴板实时中英互译、一键复制译文与在线详译",
+                "自動監聽剪貼簿即時中英互譯、一鍵複製譯文與線上詳譯",
+                "Live clipboard EN↔ZH translation, one-click copy & web lookup",
+            ),
+        )),
         _ => None,
     }
 }

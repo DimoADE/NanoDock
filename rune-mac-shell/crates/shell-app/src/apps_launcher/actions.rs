@@ -42,13 +42,7 @@ pub(super) fn resolve_entry_by_id_impl(
     if let Some(found) = catalog.iter().find(|e| matches_entry(e)).cloned() {
         return Some(found);
     }
-    let merged_live = runtime.merged_launcher_catalog(
-        runtime
-            .spotlight_indexer
-            .as_ref()
-            .map(|idx| idx.list_launcher_apps_snapshot())
-            .unwrap_or_default(),
-    );
+    let merged_live = runtime.merged_launcher_catalog(Vec::new());
     if let Some(found) = merged_live.into_iter().find(|e| matches_entry(e)) {
         return Some(found);
     }

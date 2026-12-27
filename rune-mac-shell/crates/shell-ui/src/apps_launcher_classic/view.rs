@@ -2,10 +2,14 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use macos_kit::icons::MacIcon;
-use rune::{Anim, Color, Cx, El, Spring, TextStyle, col, el, icon, row, text, text_input};
+use rune::{Anim, Color, Cx, El, Live, Spring, TextStyle, Tx, col, el, icon, row, text, text_input};
 
 use super::gestures;
+#[cfg(test)]
+pub(super) use super::glass::configure_launchpad_liquid_spec;
+pub(super) use super::glass::{LaunchpadGlassRole, launchpad_glass};
 use super::grid::{FOLDER_MAX_VISIBLE_ROWS, FolderLayout, Grid, tile_icon_side};
+use super::state::PageAxisState;
 use super::{AppsLauncherState, ClassicState, Tile, folder_name};
 use crate::AppsLauncherItem;
 use crate::apps_launcher::menus::{
@@ -13,15 +17,13 @@ use crate::apps_launcher::menus::{
     build_toolbar_dropdown_menu, jiggle_sequence, remove_badge_el,
 };
 use crate::colors::{
-    GlassMaterialVariant, accent_blue_for, apply_glass_surface,
-    apply_popover_dual_hairline_bezel_with_accessibility, fg_primary, fg_secondary,
-    launchpad_folder_dim_alpha, launchpad_gray_mask, launchpad_surface, launchpad_vignette_edge,
+    accent_blue_for, fg_primary, fg_secondary, launchpad_folder_dim_alpha, launchpad_gray_mask,
+    launchpad_surface, launchpad_vignette_edge,
 };
 use crate::motion::{
     SPRING_LAUNCHPAD_DROP, SPRING_LAUNCHPAD_LIFT, SPRING_LAUNCHPAD_PAGE,
     SPRING_LAUNCHPAD_REORDER, spring_for_motion,
 };
-use crate::surface_material::{SurfaceMaterial, SurfaceShadow};
 
 enum Catalog<'a> {
     Indexed(&'a AppsLauncherState),
@@ -38,112 +40,6 @@ impl<'a> Catalog<'a> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LaunchpadGlassRole {
-    SearchBar,
-    FolderTile,
-    FolderPanel,
-}
-
-pub(super) fn configure_launchpad_liquid_spec(
-    spec: &mut macos_optical::LiquidGlassSpec,
-    dark: bool,
-    role: LaunchpadGlassRole,
-) {
-    let tinted = spec.base_fills[0].0[3] > 0.01;
-    spec.directional_specular_rim = true;
-    // Fullscreen Launchpad sits atop its own `HostBackdropController` blur + dimmed veil;
-    // keep `lip_bezel = false` so `OpticalPass` never routes Launchpad chrome or expanded
-    // folder panels to an external raw-desktop `lens_source` (which would punch straight
-    // through the Launchpad backdrop).
-    spec.lip_bezel = false;
-    spec.corner_smoothing = 0.6;
-    spec.inside_stroke = None;
-    spec.frost_radius = match role {
-        LaunchpadGlassRole::FolderPanel => spec.frost_radius.max(12.0),
-        LaunchpadGlassRole::SearchBar | LaunchpadGlassRole::FolderTile => 0.0,
-    };
-    if !dark {
-        // In Light Launchpad, Dock's downward-darkening Luminosity fill (`172.5/255`) combined
-        // with the translucent Launchpad surface shifts opened folders into murky dark gray.
-        // Use a unified luminous light glass coating across SearchBar, closed FolderTile, and
-        // expanded FolderPanel so opening a folder preserves a stable Light glass background.
-        let light_alpha = match (role, tinted) {
-            (LaunchpadGlassRole::SearchBar, true) => 0.42,
-            (LaunchpadGlassRole::SearchBar, false) => 0.30,
-            (_, true) => 0.48,
-            (_, false) => 0.36,
-        };
-        spec.base_fills = Default::default();
-        spec.base_fills[0] = (
-            [1.0, 1.0, 1.0, light_alpha],
-            macos_optical::FigmaBlendMode::Normal,
-        );
-    }
-    if let Some(physical) = &mut spec.physical {
-        if !dark {
-            physical.tint_alpha = 0.0;
-        }
-        match role {
-            LaunchpadGlassRole::SearchBar => {
-                physical.frost_mix = 0.0;
-                physical.bezel_width_pt = 10.0;
-                physical.glass_thickness_pt = 16.0;
-                physical.specular_opacity = if dark { 0.84 } else { 0.88 };
-                physical.opposite_rim_gain = 0.48;
-            }
-            LaunchpadGlassRole::FolderTile => {
-                physical.frost_mix = 0.0;
-                physical.bezel_width_pt = 9.0;
-                physical.glass_thickness_pt = 15.0;
-                physical.specular_opacity = if dark { 0.82 } else { 0.85 };
-                physical.opposite_rim_gain = 0.45;
-            }
-            LaunchpadGlassRole::FolderPanel => {
-                // Sample & blur the in-window Launchpad backdrop so fading desktop tiles
-                // softly refract beneath the expanded folder without ever leaking raw desktop.
-                physical.frost_mix = 0.45;
-                physical.bezel_width_pt = 16.0;
-                physical.glass_thickness_pt = 22.0;
-                physical.specular_opacity = if dark { 0.88 } else { 0.92 };
-                physical.opposite_rim_gain = 0.50;
-            }
-        }
-    }
-}
-
-/// Applies the project's canonical Liquid Glass (`SurfaceMaterial` -> `base_liquid_glass_spec`)
-/// for Launchpad search bar, folder preview tiles, and expanded folder panels, with automatic
-/// Frosted and Reduce Transparency fallbacks.
-pub(crate) fn launchpad_glass(
-    base: El,
-    s: &AppsLauncherState,
-    scale: f32,
-    role: LaunchpadGlassRole,
-) -> El {
-    let dark = s.dark;
-    let reduced = s.reduce_transparency;
-    if reduced || s.surface_style.is_frosted() {
-        let styled = apply_glass_surface(
-            base.continuous_corners(),
-            GlassMaterialVariant::Regular,
-            dark,
-            reduced,
-        );
-        return apply_popover_dual_hairline_bezel_with_accessibility(styled, scale, dark, reduced);
-    }
-
-    let shadow = match role {
-        LaunchpadGlassRole::SearchBar | LaunchpadGlassRole::FolderTile => SurfaceShadow::Card,
-        LaunchpadGlassRole::FolderPanel => SurfaceShadow::Dock,
-    };
-    SurfaceMaterial::card(s.surface_style, dark, false)
-        .with_dpi_scale(scale)
-        .with_shadow(shadow)
-        .map_liquid_spec(|spec| configure_launchpad_liquid_spec(spec, dark, role))
-        .apply(base)
-}
-
 fn search_bar_rect(width: f32, height: f32, search_bottom: bool) -> (f32, f32, f32) {
     let w = (width * 0.52).clamp(280.0, 380.0);
     let x = (width - w) * 0.5;
@@ -155,6 +51,13 @@ fn search_bar(s: &AppsLauncherState, width: f32, height: f32, scale: f32) -> El 
     let (x, y, w) = search_bar_rect(width, height, s.search_bottom);
     let strings = s.locale.strings();
     let accent = accent_blue_for(s.dark);
+    let bg = launchpad_glass(
+        el().absolute(0.0, 0.0).size(w, 36.0).radius(18.0).inert(),
+        s,
+        scale,
+        LaunchpadGlassRole::SearchBar,
+    )
+    .live_opacity(&s.enter_opacity);
     let field = text_input(&s.query, TextStyle::new(15.0, 460.0))
         .key("classic-search")
         .label(strings.apps_launcher_title)
@@ -163,30 +66,33 @@ fn search_bar(s: &AppsLauncherState, width: f32, height: f32, scale: f32) -> El 
         .color(fg_primary(s.dark))
         .caret(accent, accent.alpha(0.30))
         .placeholder(strings.apps_search_placeholder, fg_secondary(s.dark))
+        .live_opacity(&s.enter_opacity)
         .on_edit(|s: &mut AppsLauncherState| &mut s.query)
         .on_input_change(|s: &mut AppsLauncherState, _| gestures::search(s));
-    launchpad_glass(
-        row().absolute(x, y).size(w, 36.0).radius(18.0),
-        s,
-        scale,
-        LaunchpadGlassRole::SearchBar,
-    )
-    .center_y()
-    .gap(8.0)
-    .pl(14.0)
-    .pr(6.0)
-    .child(icon(&MacIcon::SEARCH, 16.0).color(fg_secondary(s.dark)))
-    .child(field)
-    .children(s.show_shortcut.then(|| {
-        text("Ctrl+Shift+L")
-            .font(TextStyle::new(11.0, 470.0))
-            .color(fg_secondary(s.dark))
-    }))
-    .child(build_dots_menu_button(
-        s.dark,
-        s.toolbar_menu_open,
-        s.locale,
-    ))
+    row()
+        .absolute(x, y)
+        .size(w, 36.0)
+        .center_y()
+        .gap(8.0)
+        .pl(14.0)
+        .pr(6.0)
+        .child(bg)
+        .child(
+            icon(&MacIcon::SEARCH, 16.0)
+                .color(fg_secondary(s.dark))
+                .live_opacity(&s.enter_opacity),
+        )
+        .child(field)
+        .children(s.show_shortcut.then(|| {
+            text("Ctrl+Shift+L")
+                .font(TextStyle::new(11.0, 470.0))
+                .color(fg_secondary(s.dark))
+                .live_opacity(&s.enter_opacity)
+        }))
+        .child(
+            build_dots_menu_button(s.dark, s.toolbar_menu_open, s.locale)
+                .live_opacity(&s.enter_opacity),
+        )
 }
 
 fn folder_preview(
@@ -200,17 +106,26 @@ fn folder_preview(
     let side = size * 0.88;
     let cell = side * 0.29;
     let inset = (side - 3.0 * cell) * 0.5;
-    let mut preview = launchpad_glass(
-        el().size(side, side).radius(side * 0.22),
+    let bg = launchpad_glass(
+        el().absolute(0.0, 0.0)
+            .size(side, side)
+            .radius(side * 0.22)
+            .inert(),
         s,
         scale,
         LaunchpadGlassRole::FolderTile,
-    );
+    )
+    .live_opacity(&s.enter_opacity);
+    let mut preview = el().size(side, side).child(bg);
     for (i, id) in members.iter().take(9).enumerate() {
         if let Some(app) = catalog.get_app(id.as_str()) {
             let x = inset + (i % 3) as f32 * cell;
             let y = inset + (i / 3) as f32 * cell;
-            preview = preview.child(app.classic_icon(cell, prefix, s.icon_tiles).absolute(x, y));
+            preview = preview.child(
+                app.classic_icon(cell, prefix, s.icon_tiles)
+                    .live_opacity(&s.enter_opacity)
+                    .absolute(x, y),
+            );
         }
     }
     el().size(size, size).center().child(preview)
@@ -241,7 +156,8 @@ fn tile(
             };
             (
                 app.title.as_str(),
-                app.classic_icon(side, prefix, s.icon_tiles),
+                app.classic_icon(side, prefix, s.icon_tiles)
+                    .live_opacity(&s.enter_opacity),
                 Some(id.clone()),
             )
         }
@@ -283,10 +199,31 @@ fn tile(
             app_id,
             s.dark,
         )
+        .live_opacity(&s.enter_opacity)
         .absolute(-3.0, -3.0);
         icon_slot = icon_slot.child(badge);
     }
     let ink = fg_primary(s.dark);
+    let label_text = text(if s.hide_labels { "" } else { name })
+        .truncate()
+        .max_w((w - 16.0).max(1.0))
+        .font(TextStyle::new(13.0, 540.0))
+        .color(if selected { Color::WHITE } else { ink });
+    let label_pill = if selected {
+        el().radius(6.0)
+            .px(6.0)
+            .center()
+            .h(20.0)
+            .fill(accent_blue_for(s.dark))
+            .live_opacity(&s.enter_opacity)
+            .child(label_text)
+    } else {
+        el().radius(6.0)
+            .px(6.0)
+            .center()
+            .h(20.0)
+            .child(label_text.live_opacity(&s.enter_opacity))
+    };
     col()
         .size(w, h)
         .center()
@@ -294,24 +231,7 @@ fn tile(
         .role("button")
         .label(name.to_owned())
         .child(icon_slot)
-        .child(
-            el().radius(6.0)
-                .px(6.0)
-                .center()
-                .h(20.0)
-                .fill(if selected {
-                    accent_blue_for(s.dark)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .child(
-                    text(if s.hide_labels { "" } else { name })
-                        .truncate()
-                        .max_w((w - 16.0).max(1.0))
-                        .font(TextStyle::new(13.0, 540.0))
-                        .color(if selected { Color::WHITE } else { ink }),
-                ),
-        )
+        .child(label_pill)
 }
 
 fn drop_slot_guide(cell: (f32, f32), dark: bool) -> El {
@@ -327,15 +247,18 @@ fn drop_slot_guide(cell: (f32, f32), dark: bool) -> El {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dots(
     current: usize,
     total: usize,
-    width: f32,
+    size: (f32, f32),
     y: f32,
     dark: bool,
     prefix: &str,
     spring: Spring,
+    enter_opacity: &Live<f32>,
 ) -> El {
+    let width = size.0;
     let total = total.max(1);
     let shown = total.min(((width - 32.0) / 22.0).max(1.0) as usize);
     let first = current.saturating_sub(shown / 2).min(total - shown);
@@ -352,12 +275,15 @@ fn dots(
                 .center()
                 .role("button")
                 .label(format!("{} / {total}", i + 1))
-                .on_press(move |s: &mut AppsLauncherState| gestures::page(s, i))
+                .on_press(move |s: &mut AppsLauncherState, tx: &mut Tx| {
+                    let _ = gestures::page_animated(s, i, size, 0.0, tx);
+                })
                 .child(
                     el().key(format!("classic-dot-{prefix}-{i}"))
                         .size(if active { 18.0 } else { 7.0 }, 7.0)
                         .radius(3.5)
                         .fill(ink)
+                        .live_opacity(enter_opacity)
                         .motion(spring),
                 ),
         );
@@ -386,7 +312,6 @@ fn folder_scrollbar(fl: FolderLayout, scroll_y: f32, max_y: f32, dark: bool) -> 
 }
 
 struct GridSprings {
-    page: Spring,
     reorder: Spring,
     drop: Spring,
     lift: Spring,
@@ -395,7 +320,6 @@ struct GridSprings {
 impl GridSprings {
     fn for_motion(reduce_motion: bool) -> Self {
         Self {
-            page: spring_for_motion(SPRING_LAUNCHPAD_PAGE, reduce_motion),
             reorder: spring_for_motion(SPRING_LAUNCHPAD_REORDER, reduce_motion),
             drop: spring_for_motion(SPRING_LAUNCHPAD_DROP, reduce_motion),
             lift: spring_for_motion(SPRING_LAUNCHPAD_LIFT, reduce_motion),
@@ -407,9 +331,7 @@ struct GridRenderCtx<'a> {
     grid: Grid,
     viewport_origin: (f32, f32),
     page_stride: (f32, f32),
-    page: usize,
     capacity: usize,
-    swipe: f32,
     prefix: &'static str,
     active: bool,
     gesture: Option<&'a gestures::Gesture>,
@@ -619,9 +541,10 @@ impl Scene<'_> {
         let s = self.state;
         let is_lifted = ctx.gesture.is_some_and(|g| g.index == index);
         let (x, y, frame_anim) = if let Some(g) = ctx.gesture.filter(|_| is_lifted) {
+            let track_off = self.classic.page_axis.offset_xy();
             (
-                g.point[0] - g.grab_offset[0],
-                g.point[1] - g.grab_offset[1],
+                g.point[0] - g.grab_offset[0] - track_off[0],
+                g.point[1] - g.grab_offset[1] - track_off[1],
                 Anim::INSTANT,
             )
         } else {
@@ -630,30 +553,28 @@ impl Scene<'_> {
                 None => index,
             };
             let (sx, sy) = ctx.grid.position(vis % ctx.capacity);
-            let dx = (vis / ctx.capacity) as f32 - ctx.page as f32;
+            let tile_page = (vis / ctx.capacity) as f32;
             let local_x = sx - ctx.viewport_origin.0;
             let local_y = sy - ctx.viewport_origin.1;
             let px = if s.vertical_pages {
                 local_x
             } else {
-                local_x + ctx.page_stride.0 * dx + ctx.swipe
+                local_x + ctx.page_stride.0 * tile_page
             };
             let py = if s.vertical_pages {
-                local_y + ctx.page_stride.1 * dx + ctx.swipe
+                local_y + ctx.page_stride.1 * tile_page
             } else {
                 local_y
             };
-            let anim = if ctx.swipe.abs() > 0.5 {
-                Anim::INSTANT
+            // Container-level `Live` translation drives page swipes and flips with 0 per-tile
+            // page springs; individual tiles animate frames only for reorder make-way or drop.
+            let full_key = format!("classic-{}-{}", ctx.prefix, tile_key(entry));
+            let anim = if self.classic.just_dropped_key.as_deref() == Some(full_key.as_str()) {
+                ctx.springs.drop.into()
+            } else if ctx.gesture.is_some() {
+                ctx.springs.reorder.into()
             } else {
-                let full_key = format!("classic-{}-{}", ctx.prefix, tile_key(entry));
-                if self.classic.just_dropped_key.as_deref() == Some(full_key.as_str()) {
-                    ctx.springs.drop.into()
-                } else if ctx.gesture.is_some() {
-                    ctx.springs.reorder.into()
-                } else {
-                    ctx.springs.page.into()
-                }
+                Anim::INSTANT
             };
             (px, py, anim)
         };
@@ -689,9 +610,7 @@ impl Scene<'_> {
             grid,
             viewport_origin,
             page_stride,
-            page,
             capacity,
-            swipe: if active { self.classic.swipe_offset } else { 0.0 },
             prefix: if folder { "folder" } else { "desktop" },
             active,
             gesture,
@@ -705,20 +624,47 @@ impl Scene<'_> {
             return self.grid_scroll(items, &ctx, folder);
         }
 
-        let mut layer = el().absolute(0.0, 0.0).size(self.size.0, self.size.1);
+        let stride = if s.vertical_pages {
+            self.size.1
+        } else {
+            self.size.0
+        };
+        let dragging_bg = self
+            .classic
+            .drag
+            .as_ref()
+            .is_some_and(|g| g.moving && g.is_background && active);
+        let axis_out_of_sync = self.classic.page_axis.stride <= 0.5
+            || (self.classic.page_axis.stride - stride).abs() > 0.5
+            || self.classic.page_axis.vertical != s.vertical_pages;
+        if (self.classic.page_axis.spring.settled && !dragging_bg) || axis_out_of_sync {
+            self.classic
+                .page_axis
+                .live_offset
+                .snap(PageAxisState::offset_vec(
+                    -(page as f32) * stride,
+                    s.vertical_pages,
+                ));
+        }
+
+        let mut layer = el()
+            .key("classic-page-track")
+            .absolute(0.0, 0.0)
+            .size(self.size.0, self.size.1)
+            .live_offset(&self.classic.page_axis.live_offset);
         let first = page.saturating_sub(1) * capacity;
         let last = ((page + 2) * capacity).min(items.len());
 
         if let Some(slot) = ctx.preview_target {
             let (gx, gy) = grid.position(slot % capacity);
-            let dx = (slot / capacity) as f32 - page as f32;
+            let slot_page = (slot / capacity) as f32;
             let px = if s.vertical_pages {
                 gx
             } else {
-                gx + self.size.0 * dx + ctx.swipe
+                gx + self.size.0 * slot_page
             };
             let py = if s.vertical_pages {
-                gy + self.size.1 * dx + ctx.swipe
+                gy + self.size.1 * slot_page
             } else {
                 gy
             };
@@ -827,6 +773,46 @@ pub(super) fn tile_key(entry: &Tile) -> String {
     }
 }
 
+/// Attaches the full-bleed backdrop leaves onto `root` with individual `live_opacity` bindings
+/// so opening/closing fades directly in the main pass with zero fullscreen offscreen layer.
+fn attach_classic_backdrop_leaves(root: El, s: &AppsLauncherState, (w, h): (f32, f32)) -> El {
+    let surface = launchpad_surface(s.dark);
+    root.child(
+        el().key("classic-surface-backdrop")
+            .absolute(0.0, 0.0)
+            .size(w, h)
+            .fill(if s.reduce_transparency {
+                surface.alpha(1.0)
+            } else {
+                surface
+            })
+            .live_opacity(&s.enter_opacity)
+            .inert(),
+    )
+    .children((!s.reduce_transparency).then(|| {
+        el().key("classic-gray-backdrop-mask")
+            .absolute(0.0, 0.0)
+            .size(w, h)
+            .fill(launchpad_gray_mask(s.dark))
+            .live_opacity(&s.enter_opacity)
+            .inert()
+    }))
+    .child(
+        el().absolute(0.0, 0.0)
+            .size(w, h)
+            .radial_gradient(
+                [0.5, 0.5],
+                [w * 0.72, h * 0.72],
+                [
+                    (0.16, Color::TRANSPARENT),
+                    (1.0, launchpad_vignette_edge(s.dark)),
+                ],
+            )
+            .live_opacity(&s.enter_opacity)
+            .inert(),
+    )
+}
+
 pub(super) fn fullscreen(
     s: &AppsLauncherState,
     c: &ClassicState,
@@ -861,56 +847,33 @@ pub(super) fn fullscreen(
         grid = grid.center().child(
             text(s.locale.strings().apps_empty_search)
                 .font(TextStyle::new(18.0, 500.0))
-                .color(fg_primary(s.dark)),
+                .color(fg_primary(s.dark))
+                .live_opacity(&s.enter_opacity),
         );
     }
 
-    let surface = launchpad_surface(s.dark);
-    let mut root = el()
-        .key(format!("classic-root-{}", s.open_generation))
-        .size(w, h)
-        .clip_soft(0.0)
-        .live_opacity(&s.enter_opacity)
-        .focusable(true)
-        .no_focus_ring()
-        .on_mount(|state: &mut AppsLauncherState, tx| {
-            if !state.open_anim.settled {
-                tx.wake_after(Duration::ZERO);
-            }
-        })
-        .on_key_preview(move |s: &mut AppsLauncherState, ev, tx| gestures::key(s, ev, size, tx))
-        .on_wheel(move |s: &mut AppsLauncherState, e, tx| {
-            gestures::wheel(s, e.dy, tx.clock(), size, tx)
-        })
-        .on_drag(move |s: &mut AppsLauncherState, d, tx| gestures::drag(s, d, size, tx))
-        .on_secondary_press(move |s: &mut AppsLauncherState, pt, _| {
-            gestures::secondary_press(s, [pt.x, pt.y], size);
-        })
-        .fill(if s.reduce_transparency {
-            surface.alpha(1.0)
-        } else {
-            surface
-        })
-        .children((!s.reduce_transparency).then(|| {
-            el().key("classic-gray-backdrop-mask")
-                .absolute(0.0, 0.0)
-                .size(w, h)
-                .fill(launchpad_gray_mask(s.dark))
-                .inert()
-        }))
-        .child(
-            el().absolute(0.0, 0.0)
-                .size(w, h)
-                .radial_gradient(
-                    [0.5, 0.5],
-                    [w * 0.72, h * 0.72],
-                    [
-                        (0.16, Color::TRANSPARENT),
-                        (1.0, launchpad_vignette_edge(s.dark)),
-                    ],
-                )
-                .inert(),
-        );
+    let mut root = attach_classic_backdrop_leaves(
+        el().key(format!("classic-root-{}", s.open_generation))
+            .size(w, h)
+            .clip_soft(0.0)
+            .focusable(true)
+            .no_focus_ring()
+            .on_mount(|state: &mut AppsLauncherState, tx| {
+                if !state.open_anim.settled {
+                    tx.wake_after(Duration::ZERO);
+                }
+            })
+            .on_key_preview(move |s: &mut AppsLauncherState, ev, tx| gestures::key(s, ev, size, tx))
+            .on_wheel(move |s: &mut AppsLauncherState, e, tx| {
+                gestures::wheel(s, e.dy, tx.clock(), size, tx)
+            })
+            .on_drag(move |s: &mut AppsLauncherState, d, tx| gestures::drag(s, d, size, tx))
+            .on_secondary_press(move |s: &mut AppsLauncherState, pt, _| {
+                gestures::secondary_press(s, [pt.x, pt.y], size);
+            }),
+        s,
+        size,
+    );
 
     let folder_presented = c.presented_folder();
     let mut desktop_layer = el()
@@ -924,11 +887,12 @@ pub(super) fn fullscreen(
         desktop_layer = desktop_layer.child(dots(
             c.page,
             tiles.len().div_ceil(c.capacity()),
-            w,
+            size,
             if s.search_bottom { 14.0 } else { h - 36.0 },
             s.dark,
             "desktop",
             page_spring,
+            &s.enter_opacity,
         ));
     }
 
@@ -940,7 +904,7 @@ pub(super) fn fullscreen(
         .live_scale(&s.enter_scale);
 
     if let Some((_, members, _progress)) = folder_presented {
-        c.sync_folder_live(s.reduce_motion);
+        c.sync_folder_live_with_enter(s.reduce_motion, s.enter_opacity.get());
         desktop_layer = desktop_layer
             .live_scale(&c.grid_live_scale)
             .live_opacity(&c.grid_live_opacity)

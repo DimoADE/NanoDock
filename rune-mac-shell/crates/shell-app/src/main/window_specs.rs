@@ -21,7 +21,7 @@ use crate::app::dock_compositor::{
 use crate::app::event_loop::apply_live_display_layout;
 use crate::app::tray_hover::TrayHoverSessionState;
 use crate::layout::{ShellWindowLayout, compute_shell_layout_from_metrics};
-use crate::popovers::{ToastBannerController, VolumeHudController};
+use crate::popovers::{PopoverController, ToastBannerController, VolumeHudController};
 use crate::spotlight::SpotlightController;
 use crate::state::ShellRuntime;
 use crate::watchdog::{UiStage, enter_ui_stage};
@@ -132,6 +132,12 @@ fn push_secondary_app_window_specs(
     windows.push(crate::settings_window::gallery_spec(
         runtime,
         launch_cfg.targeted_window.as_deref() == Some("widget_library"),
+        desktop_widgets_host,
+    ));
+    #[cfg(feature = "feat-widgets")]
+    windows.push(crate::settings_window::widget_settings_spec(
+        runtime,
+        launch_cfg.targeted_window.as_deref() == Some("widget_settings"),
         desktop_widgets_host,
     ));
     windows.push(crate::apps_launcher::add_apps_dialog_spec(
@@ -568,27 +574,22 @@ fn configure_windowless_overlays(
     let pop_created = Arc::clone(&hosts.popover_controller);
     let rt_pop_created = Arc::clone(runtime);
     let pop_drawn = Arc::clone(&hosts.popover_controller);
+    let rt_pop_drawn = Arc::clone(runtime);
     let pop_released = Arc::clone(&hosts.popover_controller);
     let rt_pop_released = Arc::clone(runtime);
     let popover_app = popover_app
         .windowless()
         .release_gpu_when_closed()
         .on_window(move |handle| {
-            if let Some(hwnd) = extract_win32_hwnd(handle)
-                && let Ok(mut ctrl) = pop_created.lock()
-            {
-                ctrl.attach_hwnd(handle, hwnd, &rt_pop_created, &pop_created);
+            if let Some(hwnd) = extract_win32_hwnd(handle) {
+                PopoverController::attach_hwnd_arc(&pop_created, handle, hwnd, &rt_pop_created);
             }
         })
         .on_frame_drawn(move |_| {
-            if let Ok(mut ctrl) = pop_drawn.lock() {
-                ctrl.on_frame_drawn();
-            }
+            PopoverController::on_frame_drawn_arc(&pop_drawn, &rt_pop_drawn);
         })
         .on_window_released(move |_handle| {
-            if let Ok(mut ctrl) = pop_released.lock() {
-                ctrl.on_hwnd_released(&rt_pop_released);
-            }
+            PopoverController::on_hwnd_released_arc(&pop_released, &rt_pop_released);
         });
 
     let sp_created = Arc::clone(&hosts.spotlight_controller);

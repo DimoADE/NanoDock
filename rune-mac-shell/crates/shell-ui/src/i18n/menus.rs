@@ -220,8 +220,14 @@ pub fn build_widgets_menu_items(
     dev_mode: bool,
 ) -> Vec<PopoverMenuItem> {
     let s = locale.strings();
+    let settings_label = match locale {
+        UiLocale::ZhCn => "小组件设置…",
+        UiLocale::ZhTw | UiLocale::ZhHk => "小元件設定…",
+        UiLocale::EnUs => "Widget Settings…",
+    };
     vec![
         PopoverMenuItem::action("widgets:gallery", s.menu_widgets_add),
+        PopoverMenuItem::action("widgets:settings", settings_label),
         PopoverMenuItem::Separator,
         PopoverMenuItem::action("widgets:toggle_desktop", s.menu_widgets_show_desktop)
             .checked(show_desktop_widgets),

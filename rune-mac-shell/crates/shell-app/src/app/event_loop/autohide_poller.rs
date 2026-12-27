@@ -581,9 +581,11 @@ fn sync_desktop_widgets_click_through(
         return;
     }
     hitting_monitors.retain(|key| surfaces.iter().any(|(live, _, _)| live == key));
+    let primary_id = runtime.primary_monitor_id();
     for (surf_key, wake, handle_opt) in surfaces {
+        let mon_id = if surf_key == 0 { primary_id } else { surf_key };
         let monitor_fs =
-            fullscreen_monitors.contains(&surf_key) || game_monitor == Some(surf_key);
+            fullscreen_monitors.contains(&mon_id) || game_monitor == Some(mon_id);
         let fs_changed = wake.set_fullscreen_suspended(monitor_fs);
         if fs_changed
             && let Some(ref handle) = handle_opt

@@ -220,6 +220,7 @@ pub(crate) fn sync_widget_backdrop_capture(
         && !surf.is_fullscreen_suspended()
         && !state.reduce_transparency
         && !state.frosted
+        && state.blur_percent > 0
         && state.card_style.is_liquid_glass()
         && backdrop_specs_dip.iter().any(|(_, _, skip)| !*skip);
     let Some(plan) = surf

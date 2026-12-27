@@ -4,7 +4,7 @@ use super::UiLocale;
 use super::settings::Label;
 
 #[rustfmt::skip]
-static ISLAND_TRANSLATIONS: [[&str; 4]; 94] = [
+static ISLAND_TRANSLATIONS: [[&str; 4]; 96] = [
     ["灵动岛", "靈動島", "靈動島", "NanoIsland"],
     ["通用", "一般", "通用", "General"],
     ["模块与插件", "模組與外掛", "模組與插件", "Modules & Plugins"],
@@ -99,6 +99,8 @@ static ISLAND_TRANSLATIONS: [[&str; 4]; 94] = [
     ["高级", "進階", "進階", "Advanced"],
     ["使用鼠标滚轮切换灵动岛显示", "使用滑鼠滾輪切換靈動島顯示", "使用滑鼠滾輪切換靈動島顯示", "Switch Island Pages with Mouse Wheel"],
     ["常驻灵动表情", "常駐靈動表情", "常駐靈動表情", "Resident Dynamic Face"],
+    ["左下", "左下", "左下", "Bottom Left"],
+    ["右下", "右下", "右下", "Bottom Right"],
 ];
 
 const fn island_label_index(label: Label) -> Option<usize> {
@@ -197,6 +199,8 @@ const fn island_label_index(label: Label) -> Option<usize> {
         Label::IslandAdvanced => 91,
         Label::IslandWheelSwitch => 92,
         Label::IslandShowResidentPet => 93,
+        Label::IslandDockBottomLeft => 94,
+        Label::IslandDockBottomRight => 95,
         _ => return None,
     };
     Some(idx)
@@ -307,6 +311,8 @@ mod tests {
             Label::IslandAdvanced,
             Label::IslandWheelSwitch,
             Label::IslandShowResidentPet,
+            Label::IslandDockBottomLeft,
+            Label::IslandDockBottomRight,
         ];
         assert_eq!(labels.len(), ISLAND_TRANSLATIONS.len());
         for lbl in labels {

@@ -122,7 +122,7 @@ const PLUGIN_META_TABLE: &[PluginMetaSpec] = &[
         keys: &["__privacy__"],
         title: ("Privacy Guard", "隱私守護", "隐私守护"),
         summary: ("Camera, mic & screen share", "相機、麥克風與螢幕共用", "摄像头、麦克风与屏幕共享"),
-        accent: [255, 149, 0],
+        accent: [48, 209, 88],
     },
     PluginMetaSpec {
         keys: &["__shelf_clip__"],

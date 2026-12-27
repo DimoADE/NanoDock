@@ -4,7 +4,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use macos_kit::Spring2D;
+use macos_kit::{Spring1D, Spring2D};
 use shell_widget_ir::{CallbackToken, WidgetTree};
 
 /// Built-in page ID for the Media & Lyrics carousel page.
@@ -346,11 +346,18 @@ pub enum IslandDragPhase {
 /// Autonomous spring choreography driving animated Liquid Bridge detach or merge-back handoffs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum IslandBridgeAutoAnim {
-    /// Glides the newly detached pill outward through the `0..64..80 DIP` liquid neck break zone
-    /// before handing off to a standalone floating window at `target_xy_dip`.
-    Detaching { target_xy_dip: [f32; 2] },
-    /// Pulls a released pill smoothly into the main capsule before finalizing merge-back.
-    Merging { target_xy_dip: [f32; 2] },
+    /// Expands and glides the newly detached card out of `start_rect_dip` (nested inside the main
+    /// capsule) through the `0..64..80 DIP` liquid neck break zone to `target_rect_dip`.
+    Detaching {
+        start_rect_dip: [f32; 4],
+        target_rect_dip: [f32; 4],
+    },
+    /// Pulls and shrinks a released card smoothly from `start_rect_dip` into `target_rect_dip`
+    /// (nested inside the main capsule) before finalizing merge-back.
+    Merging {
+        start_rect_dip: [f32; 4],
+        target_rect_dip: [f32; 4],
+    },
 }
 
 /// Active detach/merge drag telemetry driving the GPU liquid metaball bridge.
@@ -362,6 +369,9 @@ pub struct IslandBridgeDragState {
     pub gap_dip: f32,
     pub bridge_t: f32,
     pub spring: Spring2D,
+    /// Unit-progress spring (`0.0 -> 1.0`) driving smooth card size morphing during autonomous
+    /// detach expansion and merge-back absorption.
+    pub morph_spring: Spring1D,
     pub auto_anim: Option<IslandBridgeAutoAnim>,
     /// Guards `callbacks.on_detach_module` so it fires at most once during animated detach handoff.
     pub detach_dispatched: bool,
@@ -370,16 +380,175 @@ pub struct IslandBridgeDragState {
     pub handoff_hold_secs: Option<f32>,
 }
 
+/// Outcome returned by [`IslandBridgeDragState::step_auto_anim`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BridgeAutoAnimStep {
+    pub needs_frame: bool,
+    pub structure_changed: bool,
+    pub enter_detach_phase: bool,
+    pub dispatch_detach: Option<(String, [f32; 2])>,
+    pub auto_finish: bool,
+}
+
 impl IslandBridgeDragState {
-    /// Returns the spring-smoothed detached pill `[x, y, w, h]` in canvas-local DIPs.
+    /// Returns the spring-smoothed detached card `[x, y, w, h]` in canvas-local DIPs.
+    ///
+    /// During manual dragging (`auto_anim.is_none()`), `spring` tracks top-left `(x, y)` 1:1 with
+    /// full card size. During autonomous detach/merge, `spring` tracks card center `(cx, cy)` while
+    /// `morph_spring` smoothly interpolates `(w, h)` between nested capsule and full card sizes.
     #[inline]
     pub fn rendered_detached_rect_dip(&self) -> [f32; 4] {
-        [
-            self.spring.x.value(),
-            self.spring.y.value(),
-            self.detached_rect_dip[2],
-            self.detached_rect_dip[3],
-        ]
+        match self.auto_anim {
+            Some(
+                IslandBridgeAutoAnim::Detaching {
+                    start_rect_dip,
+                    target_rect_dip,
+                }
+                | IslandBridgeAutoAnim::Merging {
+                    start_rect_dip,
+                    target_rect_dip,
+                },
+            ) => {
+                let t = self.morph_spring.value().clamp(0.0, 1.0);
+                let w = (start_rect_dip[2] + (target_rect_dip[2] - start_rect_dip[2]) * t).max(1.0);
+                let h = (start_rect_dip[3] + (target_rect_dip[3] - start_rect_dip[3]) * t).max(1.0);
+                let cx = self.spring.x.value();
+                let cy = self.spring.y.value();
+                [cx - w * 0.5, cy - h * 0.5, w, h]
+            }
+            None => [
+                self.spring.x.value(),
+                self.spring.y.value(),
+                self.detached_rect_dip[2],
+                self.detached_rect_dip[3],
+            ],
+        }
+    }
+
+    /// Computes `(content_opacity, content_scale)` for smooth non-reflowing card content
+    /// transitions during detach expansion and merge-back absorption.
+    #[inline]
+    pub fn content_opacity_and_scale(&self, base_opacity: f32, reduce_motion: bool) -> (f32, f32) {
+        if reduce_motion {
+            return (base_opacity, 1.0);
+        }
+        let dr = self.rendered_detached_rect_dip();
+        match self.auto_anim {
+            Some(IslandBridgeAutoAnim::Detaching {
+                target_rect_dip, ..
+            }) => {
+                let t = self.morph_spring.value().clamp(0.0, 1.0);
+                let fade = ((t - 0.14) / 0.44).clamp(0.0, 1.0);
+                let smooth_fade = fade * fade * (3.0 - 2.0 * fade);
+                let sx = dr[2] / target_rect_dip[2].max(1.0);
+                let sy = dr[3] / target_rect_dip[3].max(1.0);
+                (base_opacity * smooth_fade, sx.min(sy).clamp(0.32, 1.0))
+            }
+            Some(IslandBridgeAutoAnim::Merging { start_rect_dip, .. }) => {
+                let t = self.morph_spring.value().clamp(0.0, 1.0);
+                let out = ((t - 0.28) / 0.52).clamp(0.0, 1.0);
+                let smooth_out = out * out * (3.0 - 2.0 * out);
+                let sx = dr[2] / start_rect_dip[2].max(1.0);
+                let sy = dr[3] / start_rect_dip[3].max(1.0);
+                (
+                    base_opacity * (1.0 - smooth_out),
+                    sx.min(sy).clamp(0.32, 1.0),
+                )
+            }
+            None => (base_opacity, 1.0),
+        }
+    }
+
+    /// Returns `true` when any position or size morph spring is still actively animating.
+    #[inline]
+    pub fn is_animating(&self) -> bool {
+        self.spring.x.is_animating()
+            || self.spring.y.is_animating()
+            || self.morph_spring.is_animating()
+    }
+
+    /// Advances autonomous detach/merge position & size springs by `dt`.
+    pub(crate) fn step_auto_anim(
+        &mut self,
+        main_rect: [f32; 4],
+        phase: IslandPhase,
+        dt: f32,
+        rm: bool,
+    ) -> BridgeAutoAnimStep {
+        let mut out = BridgeAutoAnimStep::default();
+        if self.spring.x.is_animating() || self.spring.y.is_animating() {
+            self.spring.x.step_with_motion(dt, rm);
+            self.spring.y.step_with_motion(dt, rm);
+            out.structure_changed = true;
+        }
+        if self.morph_spring.is_animating() {
+            self.morph_spring.step_with_motion(dt, rm);
+            out.structure_changed = true;
+        }
+        let still = self.is_animating();
+        out.needs_frame = still;
+
+        if let Some(auto_kind) = self.auto_anim {
+            let rendered = self.rendered_detached_rect_dip();
+            let live_gap = rect_edge_gap_dip_f32(main_rect, rendered);
+            self.gap_dip = live_gap;
+            match auto_kind {
+                IslandBridgeAutoAnim::Detaching {
+                    target_rect_dip, ..
+                } => {
+                    let keep = if phase == IslandPhase::BridgingMerge {
+                        live_gap <= ISLAND_BRIDGE_RELEASE_GAP_DIP
+                    } else {
+                        live_gap <= ISLAND_BRIDGE_ACTIVATE_GAP_DIP
+                    };
+                    self.bridge_t = if keep {
+                        ((ISLAND_BRIDGE_RELEASE_GAP_DIP - live_gap) / ISLAND_BRIDGE_RELEASE_GAP_DIP)
+                            .clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    if !keep && phase != IslandPhase::DraggingDetach {
+                        out.enter_detach_phase = true;
+                    }
+                    let target_cx = target_rect_dip[0] + target_rect_dip[2] * 0.5;
+                    let target_cy = target_rect_dip[1] + target_rect_dip[3] * 0.5;
+                    let dist = (self.spring.x.value() - target_cx)
+                        .hypot(self.spring.y.value() - target_cy);
+                    if !still || (dist <= 1.25 && self.morph_spring.value() >= 0.96) {
+                        let target_xy = [target_rect_dip[0], target_rect_dip[1]];
+                        self.spring.snap(target_xy);
+                        self.morph_spring.snap(1.0);
+                        self.detached_rect_dip = target_rect_dip;
+                        self.gap_dip = ISLAND_BRIDGE_RELEASE_GAP_DIP + 16.0;
+                        self.bridge_t = 0.0;
+                        self.auto_anim = None;
+                        self.handoff_hold_secs = Some(ISLAND_DETACH_HANDOFF_TIMEOUT_SECS);
+                        if !self.detach_dispatched {
+                            self.detach_dispatched = true;
+                            out.dispatch_detach = Some((self.widget_id.clone(), target_xy));
+                        }
+                        out.enter_detach_phase = true;
+                        out.needs_frame = false;
+                        out.structure_changed = true;
+                    }
+                }
+                IslandBridgeAutoAnim::Merging {
+                    target_rect_dip, ..
+                } => {
+                    self.bridge_t = ((ISLAND_BRIDGE_RELEASE_GAP_DIP - live_gap)
+                        / ISLAND_BRIDGE_RELEASE_GAP_DIP)
+                        .clamp(0.0, 1.0);
+                    let target_cx = target_rect_dip[0] + target_rect_dip[2] * 0.5;
+                    let target_cy = target_rect_dip[1] + target_rect_dip[3] * 0.5;
+                    let dist = (self.spring.x.value() - target_cx)
+                        .hypot(self.spring.y.value() - target_cy);
+                    if !still || (dist <= 2.0 && self.morph_spring.value() >= 0.94) {
+                        out.auto_finish = true;
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Returns `true` while holding the separated pill after `on_detach_module` was dispatched,

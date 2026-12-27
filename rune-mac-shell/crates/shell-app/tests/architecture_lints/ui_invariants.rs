@@ -7,7 +7,11 @@ fn floating_centers_use_card_regions_before_shared_chrome() {
     let stage = render.find("floating-panel-").expect("transparent center stage");
     let chrome = render.rfind("let card = build_popover_card_chrome(").expect("regular popover chrome");
     assert!(stage < chrome);
-    let host = fs::read_to_string(crates.join("shell-app/src/popovers/controller/presentation.rs")).unwrap();
+    let host = format!(
+        "{}\n{}",
+        fs::read_to_string(crates.join("shell-app/src/popovers/controller/presentation.rs")).unwrap(),
+        fs::read_to_string(crates.join("shell-app/src/popovers/controller/mist.rs")).unwrap(),
+    );
     assert!(host.contains("sync_panel_regions("));
     assert!(host.contains("floating_panel_regions"));
 }

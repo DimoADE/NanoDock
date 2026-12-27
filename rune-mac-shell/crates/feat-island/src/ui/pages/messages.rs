@@ -20,8 +20,7 @@ use nano_i18n::UiLocale;
 use nano_i18n::island::loc4;
 use crate::ui::state::NanoIslandState;
 
-use super::{press_hub_action, render_quick_config_cta, wheel_scroll_list};
-use crate::ui::model::ISLAND_PAGE_MESSAGES;
+use super::{press_hub_action, wheel_scroll_list};
 
 const MAX_VISIBLE_IM: usize = 12;
 
@@ -381,19 +380,6 @@ pub fn render_messages_page(s: &NanoIslandState, palette: &IslandPalette) -> El 
                 .font(TextStyle::new(10.0, 480.0))
                 .color(palette.text_muted),
             )
-            .child(render_quick_config_cta(
-                "island-messages-setup-btn",
-                loc4(
-                    locale,
-                    "配置消息监控",
-                    "設定訊息監控",
-                    "設定訊息監控",
-                    "Configure IM",
-                ),
-                ISLAND_PAGE_MESSAGES,
-                palette.accent_im,
-                palette,
-            ))
     } else {
         let mut counts_by_app: HashMap<ImAppKind, usize> = HashMap::new();
         for entry in unreads.iter().take(MAX_VISIBLE_IM) {

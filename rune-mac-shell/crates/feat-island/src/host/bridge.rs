@@ -12,16 +12,11 @@ use crate::ui::{
 };
 
 use super::bridge_api::IslandHostBridge;
-use super::config::{compute_static_bridge_envelope_px, rect_encloses_with_pad};
+use super::config::rect_encloses_with_pad;
 use super::controller::NanoIslandController;
-use super::detached_full_card::{
-    clamp_bridge_envelope_with_pad_px, resolve_monitor_id_for_point_dip,
-};
+use super::detached_full_card::resolve_monitor_id_for_point_dip;
 use super::detached_pool::{clamp_detached_slots_for_topology, full_card_detached_size_px};
 
-/// Padding (DIP) around the union bridge canvas so EdgeNotch concave ears and drop shadows never
-/// clip while bridging.
-const BRIDGE_CANVAS_PAD_DIP: f32 = 36.0;
 /// Resting separation gap (DIP) beyond the `80 DIP` bridge release threshold for animated detach.
 const ANIMATED_DETACH_GAP_DIP: f32 = 104.0;
 
@@ -34,7 +29,6 @@ pub(crate) struct BridgeSession {
     pub(crate) canvas_rect_px: Option<RectPx>,
     pub(crate) animated_handoff: bool,
     pub(crate) awaiting_detached_ready: bool,
-    pub(crate) main_capsule_px: RectPx,
     /// True only when the main HWND had to be resized beyond its normal `fixed_canvas` to fit the
     /// bridge drag; when `false`, bridge entry/move/exit perform ZERO `SetWindowPos` / SwapChain rebuilds.
     pub(crate) canvas_expanded_for_bridge: bool,
@@ -79,6 +73,7 @@ impl NanoIslandController {
         detached_size_px: (i32, i32),
         host: &dyn IslandHostBridge,
     ) -> BridgeDragOutcome {
+        let _ = self.unshrink_compact_canvas(host);
         let w = detached_size_px.0.max(1);
         let h = detached_size_px.1.max(1);
         let (left, top) = match self.detached_pool.drag_grab_offset_px(widget_id) {
@@ -87,18 +82,12 @@ impl NanoIslandController {
         };
         let detached_rect_px = RectPx::new(left, top, left + w, top + h);
         let main_capsule_px = self
-            .bridge_session
-            .as_ref()
-            .filter(|s| s.canvas_rect_px.is_some() && !s.main_capsule_px.is_empty())
-            .map(|s| s.main_capsule_px)
+            .main_capsule_screen_rect_px(IslandPhase::Compact)
             .unwrap_or_else(|| {
+                let fixed = self.compute_main_rect_px(host, IslandPhase::Compact).0;
+                self.last_window_rect_px = Some(fixed);
                 self.main_capsule_screen_rect_px(IslandPhase::Compact)
-                    .unwrap_or_else(|| {
-                        let fixed = self.compute_main_rect_px(host, IslandPhase::Compact).0;
-                        self.last_window_rect_px = Some(fixed);
-                        self.main_capsule_screen_rect_px(IslandPhase::Compact)
-                            .unwrap_or(fixed)
-                    })
+                    .unwrap_or(fixed)
             });
         let mon_bounds = self.active_monitor_bounds_px;
         let dpi = self.active_dpi_scale.max(0.5);
@@ -117,9 +106,6 @@ impl NanoIslandController {
             .bridge_session
             .as_ref()
             .is_some_and(|s| s.canvas_expanded_for_bridge);
-        let prev_pending_hide = self.bridge_session.as_ref().is_some_and(|s| {
-            s.widget_id.eq_ignore_ascii_case(widget_id) && s.pending_hide_detached
-        });
         let next_bridging = self.prefs.enable_liquid_bridge
             && same_monitor
             && if was_bridging {
@@ -128,7 +114,7 @@ impl NanoIslandController {
                 gap_dip <= ISLAND_BRIDGE_ACTIVATE_GAP_DIP
             };
 
-        let pad_px = (BRIDGE_CANVAS_PAD_DIP * dpi).round() as i32;
+        let pad_px = (12.0 * dpi).round() as i32;
         let (bridge_canvas, canvas_expanded) = if next_bridging {
             self.resolve_bridge_canvas_px(
                 main_capsule_px,
@@ -143,8 +129,7 @@ impl NanoIslandController {
         };
         let active_bridging = bridge_canvas.is_some();
 
-        let (target_canvas_px, pending_hide_detached) = if let Some(canvas_px) = bridge_canvas {
-            let defer_hide = !was_bridging && !self.is_headless;
+        let target_canvas_px = if let Some(canvas_px) = bridge_canvas {
             self.activate_bridge_canvas(
                 widget_id,
                 canvas_px,
@@ -152,9 +137,9 @@ impl NanoIslandController {
                 detached_rect_px,
                 gap_dip,
                 dpi,
-                defer_hide || prev_pending_hide,
+                false,
             );
-            (canvas_px, defer_hide || prev_pending_hide)
+            canvas_px
         } else {
             self.contract_bridge_if_needed(
                 widget_id,
@@ -163,7 +148,7 @@ impl NanoIslandController {
                 prev_expanded,
                 host,
             );
-            (self.last_window_rect_px.unwrap_or(main_capsule_px), false)
+            self.last_window_rect_px.unwrap_or(main_capsule_px)
         };
 
         self.bridge_session = Some(BridgeSession {
@@ -173,9 +158,8 @@ impl NanoIslandController {
             canvas_rect_px: bridge_canvas,
             animated_handoff: false,
             awaiting_detached_ready: false,
-            main_capsule_px,
             canvas_expanded_for_bridge: active_bridging && canvas_expanded,
-            pending_hide_detached,
+            pending_hide_detached: false,
         });
         self.sync_cursor_hit_cache_active();
 
@@ -193,47 +177,18 @@ impl NanoIslandController {
         detached_rect_px: RectPx,
         mon_bounds: RectPx,
         pad_px: i32,
-        dpi: f32,
+        _dpi: f32,
     ) -> Option<(RectPx, bool)> {
-        if let Some(sess) = &self.bridge_session
-            && let Some(existing) = sess.canvas_rect_px
-            && rect_encloses_with_pad(existing, main_capsule_px, mon_bounds, pad_px)
-            && rect_encloses_with_pad(existing, detached_rect_px, mon_bounds, pad_px)
+        // Strictly render the Liquid Bridge inside the already-sized fixed main canvas so live
+        // dragging NEVER invokes `SetWindowPos` or rebuilds the DXGI SwapChain on the main HWND
+        // (eliminates top-pill coordinate teleport, clipped black corners, and left/right cuts).
+        let fixed = self.last_window_rect_px?;
+        if rect_encloses_with_pad(fixed, main_capsule_px, mon_bounds, 0)
+            && rect_encloses_with_pad(fixed, detached_rect_px, mon_bounds, pad_px)
         {
-            return Some((existing, sess.canvas_expanded_for_bridge));
+            return Some((fixed, false));
         }
-        compute_static_bridge_envelope_px(
-            main_capsule_px,
-            detached_rect_px,
-            self.last_window_rect_px,
-            mon_bounds,
-            ISLAND_BRIDGE_RELEASE_GAP_DIP,
-            BRIDGE_CANVAS_PAD_DIP,
-            dpi,
-        )
-        .map(|raw_env| {
-            let env = clamp_bridge_envelope_with_pad_px(
-                raw_env,
-                main_capsule_px,
-                detached_rect_px,
-                mon_bounds,
-                pad_px,
-            );
-            if let Some(fixed) = self.last_window_rect_px
-                && !self
-                    .bridge_session
-                    .as_ref()
-                    .is_some_and(|s| s.canvas_expanded_for_bridge)
-                && fixed.left <= env.left
-                && fixed.top <= env.top
-                && fixed.right >= env.right
-                && fixed.bottom >= env.bottom
-            {
-                return (fixed, false);
-            }
-            let expanded = self.last_window_rect_px != Some(env);
-            (env, expanded)
-        })
+        None
     }
 
     #[inline]
@@ -354,12 +309,12 @@ impl NanoIslandController {
         let ty = raw_y.clamp(mon.top + 8, (mon.bottom - det_h_px - 8).max(mon.top));
         let target_rect_px = RectPx::new(tx, ty, tx + det_w_px, ty + det_h_px);
 
-        let pad_px = (BRIDGE_CANVAS_PAD_DIP * dpi).round() as i32;
+        let pad_px = (12.0 * dpi).round() as i32;
         let can_animate = self.prefs.enable_liquid_bridge
             && !self.reduce_motion
             && self.island_handle.is_some();
         let canvas_opt = if can_animate {
-            if rect_encloses_with_pad(fixed_rect_px, main_capsule_px, mon, pad_px)
+            if rect_encloses_with_pad(fixed_rect_px, main_capsule_px, mon, 0)
                 && rect_encloses_with_pad(fixed_rect_px, target_rect_px, mon, pad_px)
             {
                 Some((fixed_rect_px, false))
@@ -392,7 +347,6 @@ impl NanoIslandController {
                 canvas_rect_px: Some(canvas_px),
                 animated_handoff: true,
                 awaiting_detached_ready: false,
-                main_capsule_px,
                 canvas_expanded_for_bridge: expanded,
                 pending_hide_detached: false,
             });

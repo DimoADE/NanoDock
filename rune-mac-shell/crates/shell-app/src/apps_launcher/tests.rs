@@ -367,7 +367,7 @@ fn classic_layout_cache_serves_warm_opens_and_invalidates_cleanly() {
 
 #[test]
 fn closing_apps_launcher_retains_priority_gpu_icon_handles_for_zero_upload_reopen() {
-    assert_eq!(super::catalog::APPS_LAUNCHER_WARM_GPU_ICONS, 36);
+    assert_eq!(super::catalog::APPS_LAUNCHER_WARM_GPU_ICONS, 80);
     let mut ctrl = AppsLauncherController::new(true);
     let mut priority = Vec::new();
     {
@@ -382,10 +382,14 @@ fn closing_apps_launcher_retains_priority_gpu_icon_handles_for_zero_upload_reope
     ctrl.clear_closed_catalog();
 
     let map = ctrl.session_icons.lock().unwrap_or_else(|e| e.into_inner());
-    assert_eq!(map.len(), 36, "closing retains up to 36 Page 1 GPU icon handles");
+    assert_eq!(
+        map.len(),
+        80,
+        "closing retains up to 80 Page 1 + Page 2 + folder preview GPU icon handles"
+    );
     assert!(map.contains_key("app-0"));
-    assert!(map.contains_key("app-35"));
-    assert!(!map.contains_key("app-36"));
+    assert!(map.contains_key("app-79"));
+    assert!(!map.contains_key("app-80"));
 }
 
 #[test]
@@ -752,37 +756,429 @@ fn release_idle_gpu_resources_guards_active_states_and_releases_when_closed_idle
     );
 
     let mut ctrl = AppsLauncherController::new(true);
+    let mut priority = Vec::new();
     {
         let mut map = ctrl.session_icons.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert("app-0".into(), shell_ui::MipmapIconHandle::new());
-        map.insert("app-1".into(), shell_ui::MipmapIconHandle::new());
+        for i in 0..60 {
+            let id = format!("app-{i}");
+            map.insert(id.clone(), shell_ui::MipmapIconHandle::new());
+            priority.push(id);
+        }
     }
-    ctrl.warm_priority_ids = vec!["app-0".into(), "app-1".into()];
+    ctrl.warm_priority_ids = priority;
 
     // Must never release while open, closing, or pending_open.
     ctrl.is_open = true;
     assert!(!ctrl.release_idle_gpu_resources(&runtime));
-    assert_eq!(ctrl.session_icons.lock().unwrap().len(), 2);
+    assert_eq!(ctrl.session_icons.lock().unwrap().len(), 60);
     ctrl.is_open = false;
 
     ctrl.closing_anim = true;
     assert!(!ctrl.release_idle_gpu_resources(&runtime));
-    assert_eq!(ctrl.session_icons.lock().unwrap().len(), 2);
+    assert_eq!(ctrl.session_icons.lock().unwrap().len(), 60);
     ctrl.closing_anim = false;
 
     ctrl.pending_open = true;
     assert!(!ctrl.release_idle_gpu_resources(&runtime));
-    assert_eq!(ctrl.session_icons.lock().unwrap().len(), 2);
+    assert_eq!(ctrl.session_icons.lock().unwrap().len(), 60);
     ctrl.pending_open = false;
 
-    // Closed & idle: releases session GPU handles and warm priority IDs cleanly.
+    // Closed & idle: gently trims excess offscreen GPU handles down to Page 1 + folder previews
+    // (`APPS_LAUNCHER_IDLE_WARM_GPU_ICONS`) instead of wiping the cache to zero.
     assert!(ctrl.release_idle_gpu_resources(&runtime));
-    assert!(ctrl.session_icons.lock().unwrap().is_empty());
-    assert!(ctrl.warm_priority_ids.is_empty());
+    {
+        let map = ctrl.session_icons.lock().unwrap();
+        assert_eq!(map.len(), super::catalog::APPS_LAUNCHER_IDLE_WARM_GPU_ICONS);
+        assert!(map.contains_key("app-0"));
+        assert!(map.contains_key("app-39"));
+        assert!(!map.contains_key("app-40"));
+    }
+    assert_eq!(
+        ctrl.warm_priority_ids.len(),
+        super::catalog::APPS_LAUNCHER_IDLE_WARM_GPU_ICONS
+    );
 
-    // Subsequent call when already empty & detached is a no-op.
+    // Subsequent call when already trimmed & detached is a no-op.
     assert!(!ctrl.release_idle_gpu_resources(&runtime));
 
     let _ = std::fs::remove_file(pin_path);
     let _ = std::fs::remove_file(settings_path);
+}
+
+#[test]
+fn on_hwnd_released_preserves_warm_gpu_icon_handles_and_stable_ids() {
+    use shell_ui::{DockState, MenuBarState, PopoverState, SpotlightState};
+    use shell_win32::{PinStore, ShellSettingsStore};
+
+    let pid = std::process::id();
+    let base = std::env::temp_dir().join(format!("rune_apps_hwnd_release_{pid}"));
+    let pin_path = base.with_extension("pins.json");
+    let settings_path = base.with_extension("settings.json");
+    let _ = std::fs::remove_file(&pin_path);
+    let _ = std::fs::remove_file(&settings_path);
+
+    let layout = crate::layout::compute_shell_layout_from_metrics(MonitorMetrics::from_raw(
+        0, 0, 1920, 1080, 96,
+    ));
+    let mb_app = rune::App::new(rune::AppSpec::new(
+        "Test MB",
+        layout.menubar_size_dip,
+        MenuBarState::default,
+        shell_ui::menubar_view,
+    ));
+    let dock_app = rune::App::new(rune::AppSpec::new(
+        "Test Dock",
+        layout.dock_size_dip,
+        DockState::default,
+        shell_ui::dock_view,
+    ));
+    let pop_app = rune::App::new(rune::AppSpec::new(
+        "Test Pop",
+        (320.0, 240.0),
+        PopoverState::default,
+        shell_ui::popover_view,
+    ));
+    let sp_app = rune::App::new(rune::AppSpec::new(
+        "Test Spotlight",
+        (640.0, 64.0),
+        SpotlightState::default,
+        shell_ui::spotlight_view,
+    ));
+    let runtime = ShellRuntime::new(
+        layout,
+        true,
+        Arc::new(crate::state::UiIconStore::default()),
+        mb_app.handle(),
+        dock_app.handle(),
+        pop_app.handle(),
+        sp_app.handle(),
+        Vec::new(),
+        PinStore::load_or_seed_at(pin_path.clone(), Vec::new),
+        ShellSettingsStore::load_or_default_at(settings_path.clone()),
+        UiLocale::EnUs,
+        false,
+        None,
+    );
+
+    let mut ctrl = AppsLauncherController::new(true);
+    let mut priority = Vec::new();
+    let mut recorded_ids = Vec::new();
+    {
+        let mut map = ctrl.session_icons.lock().unwrap_or_else(|e| e.into_inner());
+        for i in 0..120 {
+            let id = format!("app-{i}");
+            let handle = shell_ui::MipmapIconHandle::new();
+            recorded_ids.push(handle.id());
+            map.insert(id.clone(), handle);
+            priority.push(id);
+        }
+    }
+    ctrl.warm_priority_ids = priority;
+    ctrl.clear_closed_catalog();
+    ctrl.on_hwnd_released(&runtime);
+
+    let map = ctrl.session_icons.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(map.len(), super::catalog::APPS_LAUNCHER_WARM_GPU_ICONS);
+    for (i, expected_icon_id) in recorded_ids
+        .iter()
+        .enumerate()
+        .take(super::catalog::APPS_LAUNCHER_WARM_GPU_ICONS)
+    {
+        let key = format!("app-{i}");
+        let kept = map
+            .get(&key)
+            .unwrap_or_else(|| panic!("{key} must stay warm across on_hwnd_released"));
+        assert_eq!(
+            kept.id(),
+            *expected_icon_id,
+            "handle id must remain identical so SharedOpticalCache hits without re-uploading"
+        );
+    }
+    assert!(!map.contains_key("app-80"));
+
+    let _ = std::fs::remove_file(pin_path);
+    let _ = std::fs::remove_file(settings_path);
+}
+
+#[test]
+fn launcher_initial_size_dip_matches_fullscreen_monitor_and_floating_card() {
+    let fhd = MonitorMetrics::from_raw(0, 0, 1920, 1080, 96);
+    assert_eq!(
+        super::window::launcher_initial_size_dip(fhd, 64.0, true),
+        (1920.0, 1080.0)
+    );
+    let hidpi = MonitorMetrics::from_raw(0, 0, 2880, 1800, 144);
+    assert_eq!(
+        super::window::launcher_initial_size_dip(hidpi, 64.0, true),
+        (1920.0, 1200.0)
+    );
+    let neg_mon = MonitorMetrics::from_raw(-2560, -120, 0, 1320, 144);
+    let (neg_w, neg_h) = super::window::launcher_initial_size_dip(neg_mon, 64.0, true);
+    assert!((neg_w - (2560.0 / 1.5)).abs() < 0.01);
+    assert!((neg_h - (1440.0 / 1.5)).abs() < 0.01);
+
+    let (fl_w, fl_h) = super::window::launcher_initial_size_dip(fhd, 64.0, false);
+    assert!(
+        (fl_w - (shell_ui::APPS_LAUNCHER_WIDTH_DIP + shell_ui::POPOVER_SHADOW_MARGIN_DIP * 2.0))
+            .abs()
+            <= 1.0
+    );
+    assert!(
+        (fl_h - (shell_ui::APPS_LAUNCHER_HEIGHT_DIP + shell_ui::POPOVER_SHADOW_MARGIN_DIP * 2.0))
+            .abs()
+            <= 1.0
+    );
+}
+
+#[test]
+fn hydration_queue_prioritizes_current_page_then_next_page_lookahead_then_rest() {
+    let make_items = || {
+        let mut items: Vec<LauncherIconMiss> = (0..176)
+            .map(|i| LauncherIconMiss {
+                grid_idx: Some(i),
+                app_id: format!("app-{i}"),
+                icon_path: None,
+                launch_path: None,
+                aumid: None,
+            })
+            .collect();
+        items.push(LauncherIconMiss {
+            grid_idx: None,
+            app_id: "recent-0".into(),
+            icon_path: None,
+            launch_path: None,
+            aumid: None,
+        });
+        items
+    };
+    let mut reference = make_items();
+    let mut queue = super::hydration::HydrationQueue::from_misses(make_items());
+    let vis_start = 35usize; // Page 2 on 7x5 Launchpad
+
+    let mut order = Vec::new();
+    while let Some((item, prio)) = queue.pop_next(vis_start) {
+        let (ref_pos, ref_prio) =
+            pick_next_hydration_index(&reference, vis_start).expect("reference item");
+        let ref_item = reference.remove(ref_pos);
+        assert_eq!(item.app_id, ref_item.app_id);
+        assert_eq!(prio, ref_prio);
+        order.push((item.app_id, prio));
+    }
+    assert_eq!(order[0], ("recent-0".to_string(), true));
+    // Current visible page [35..83) -> 48 items, priority = true
+    assert_eq!(order[1], ("app-35".to_string(), true));
+    assert_eq!(order[48], ("app-82".to_string(), true));
+    // Adjacent next page lookahead [83..131) -> 48 items, priority = false, BEFORE Page 1 (0..35)
+    assert_eq!(order[49], ("app-83".to_string(), false));
+    assert_eq!(order[96], ("app-130".to_string(), false));
+    // Remaining offscreen items start from 0..35 then 131..176
+    assert_eq!(order[97], ("app-0".to_string(), false));
+    assert_eq!(order[131], ("app-34".to_string(), false));
+    assert_eq!(order[132], ("app-131".to_string(), false));
+}
+
+#[test]
+fn hydration_flush_defers_offscreen_and_coalesces_visible_during_enter_animation() {
+    use std::time::Duration;
+    use super::hydration::{FlushDecision, decide_hydration_flush};
+
+    // During 180ms enter animation: offscreen batches strictly hold even when large or queue empty.
+    assert_eq!(
+        decide_hydration_flush(
+            true,
+            24,
+            false,
+            Duration::from_millis(60),
+            Duration::from_millis(60),
+            false
+        ),
+        FlushDecision::Hold
+    );
+    assert_eq!(
+        decide_hydration_flush(
+            false,
+            32,
+            false,
+            Duration::from_millis(120),
+            Duration::from_millis(120),
+            true
+        ),
+        FlushDecision::Hold
+    );
+    // During enter animation: small visible batches coalesce instead of flushing every 20ms.
+    assert_eq!(
+        decide_hydration_flush(
+            false,
+            2,
+            true,
+            Duration::from_millis(40),
+            Duration::from_millis(20),
+            false
+        ),
+        FlushDecision::Hold
+    );
+    // Visible batch flushes once batch threshold (16) or interval (80ms) is reached.
+    assert_eq!(
+        decide_hydration_flush(
+            false,
+            16,
+            true,
+            Duration::from_millis(50),
+            Duration::from_millis(30),
+            false
+        ),
+        FlushDecision::FlushNow
+    );
+    assert_eq!(
+        decide_hydration_flush(
+            false,
+            4,
+            true,
+            Duration::from_millis(100),
+            Duration::from_millis(85),
+            false
+        ),
+        FlushDecision::FlushNow
+    );
+    // After enter animation (>= 180ms): offscreen batches flush normally.
+    assert_eq!(
+        decide_hydration_flush(
+            true,
+            4,
+            false,
+            Duration::from_millis(200),
+            Duration::from_millis(10),
+            false
+        ),
+        FlushDecision::FlushNow
+    );
+    assert_eq!(
+        decide_hydration_flush(
+            false,
+            24,
+            false,
+            Duration::from_millis(220),
+            Duration::from_millis(20),
+            false
+        ),
+        FlushDecision::FlushNow
+    );
+}
+
+#[test]
+fn open_catalog_cache_reuses_reconciled_layout_and_invalidates_on_uwp_or_layout_change() {
+    use shell_ui::{DockState, MenuBarState, PopoverState, SpotlightState};
+    use shell_win32::{PinStore, ShellSettingsStore, SpotlightIndexer};
+
+    let pid = std::process::id();
+    let base = std::env::temp_dir().join(format!("rune_apps_catalog_cache_{pid}"));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("create temp dir");
+
+    let layout = crate::layout::compute_shell_layout_from_metrics(MonitorMetrics::from_raw(
+        0, 0, 1920, 1080, 96,
+    ));
+    let mb_app = rune::App::new(rune::AppSpec::new(
+        "Test MB",
+        layout.menubar_size_dip,
+        MenuBarState::default,
+        shell_ui::menubar_view,
+    ));
+    let dock_app = rune::App::new(rune::AppSpec::new(
+        "Test Dock",
+        layout.dock_size_dip,
+        DockState::default,
+        shell_ui::dock_view,
+    ));
+    let pop_app = rune::App::new(rune::AppSpec::new(
+        "Test Pop",
+        (320.0, 240.0),
+        PopoverState::default,
+        shell_ui::popover_view,
+    ));
+    let sp_app = rune::App::new(rune::AppSpec::new(
+        "Test Spotlight",
+        (640.0, 64.0),
+        SpotlightState::default,
+        shell_ui::spotlight_view,
+    ));
+    let app_a = SpotlightEntry {
+        id: "app:alpha".into(),
+        title: "Alpha".into(),
+        subtitle: "Tools".into(),
+        kind: shell_win32::SpotlightItemKind::Application,
+        category: AppCategory::Utilities,
+        launch_path: Some(PathBuf::from(r"C:\Apps\alpha.exe")),
+        hwnd: None,
+        command_id: None,
+        icon_path: None,
+        aumid: None,
+    };
+    let runtime = Arc::new(ShellRuntime::new(
+        layout,
+        true,
+        Arc::new(crate::state::UiIconStore::default()),
+        mb_app.handle(),
+        dock_app.handle(),
+        pop_app.handle(),
+        sp_app.handle(),
+        Vec::new(),
+        PinStore::load_or_seed_at(base.join("pins.json"), Vec::new),
+        ShellSettingsStore::load_or_default_at(base.join("settings.json")),
+        UiLocale::EnUs,
+        false,
+        Some(SpotlightIndexer::with_preloaded_apps(vec![app_a])),
+    ));
+    let popovers = Arc::new(std::sync::Mutex::new(
+        crate::popovers::PopoverController::new(String::new(), true),
+    ));
+
+    let mut ctrl = AppsLauncherController::new(true);
+    let mut state = AppsLauncherState::new(AppsLauncherCallbacks::default());
+    ctrl.toggle_with_state(&mut state, None, &runtime, &popovers);
+    assert!(ctrl.is_open());
+    assert!(ctrl.last_ranked_entries.is_empty(), "open() must not duplicate-clone catalog into last_ranked_entries");
+    let fp1 = ctrl
+        .open_catalog_cache
+        .as_ref()
+        .expect("cache populated on first open")
+        .fingerprint
+        .clone();
+    assert_eq!(ctrl.open_catalog_cache.as_ref().unwrap().catalog.len(), 1);
+
+    // Close and reopen with unchanged sources: fingerprint matches and cache is reused.
+    ctrl.toggle_with_state(&mut state, None, &runtime, &popovers);
+    assert!(!ctrl.is_open());
+    ctrl.toggle_with_state(&mut state, None, &runtime, &popovers);
+    assert_eq!(
+        ctrl.open_catalog_cache.as_ref().unwrap().fingerprint,
+        fp1,
+        "reopen with unchanged sources must hit CachedOpenCatalog"
+    );
+
+    // Adding a UWP app changes the fingerprint and rebuilds the cache cleanly on next open.
+    ctrl.toggle_with_state(&mut state, None, &runtime, &popovers);
+    runtime.set_discovered_uwp_apps(vec![crate::os_services::AppLaunchEntry {
+        aumid: "Demo.Calc_8wekyb3d8bbwe!App".into(),
+        display_name: "DemoCalc".into(),
+        description: String::new(),
+        package_family_name: "Demo.Calc_8wekyb3d8bbwe".into(),
+        install_dir: None,
+        shell_launch_path: PathBuf::from(r"shell:AppsFolder\Demo.Calc_8wekyb3d8bbwe!App"),
+        logo_rgba: None,
+    }]);
+    ctrl.toggle_with_state(&mut state, None, &runtime, &popovers);
+    let cached2 = ctrl.open_catalog_cache.as_ref().unwrap();
+    assert_ne!(cached2.fingerprint, fp1);
+    assert_eq!(cached2.catalog.len(), 2);
+
+    // Bumping layout cache epoch invalidates fingerprint as well.
+    let fp2 = cached2.fingerprint.clone();
+    classic::invalidate_layout_cache();
+    assert_ne!(
+        super::catalog::compute_open_catalog_fingerprint(&runtime, UiLocale::EnUs),
+        fp2
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
 }

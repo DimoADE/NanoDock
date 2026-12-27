@@ -297,5 +297,8 @@ pub fn compute_popover_size_dip(content: &PopoverContent) -> (f32, f32) {
         PopoverContent::WidgetSettings(_) => {
             (WIDGET_SETTINGS_WIDTH_DIP, WIDGET_SETTINGS_HEIGHT_DIP)
         }
+        PopoverContent::WidgetInlineEditor(ed) => {
+            super::widget_inline_editor::widget_inline_editor_size_dip(ed)
+        }
     }
 }

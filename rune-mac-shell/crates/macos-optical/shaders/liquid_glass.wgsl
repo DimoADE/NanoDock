@@ -645,22 +645,38 @@ fn filtered_bezel_rgb(p: vec2<f32>, scale: f32) -> vec3<f32> {
 }
 
 // Dock-unified hue-preserving Liquid Glass coating for CenterMist-backed cards.
-// Applies the exact same W3C Luminosity + subtle smoked-glass depth to BOTH the flat interior
+// Applies the exact same theme-aware W3C Luminosity + optical coat to BOTH the flat interior
 // and the curved refractive bezel so the entire card reads as one continuous slab of Liquid Glass
-// (zero bezel-vs-interior seam, zero muddy gray wash on colors, never black and never milky white
-// over bright white windows).
-fn apply_mist_glass_tone(raw: vec4<f32>, pres: f32) -> vec4<f32> {
+// (zero bezel-vs-interior seam, zero muddy gray wash on colors):
+// - Dark mode: smoked dark glass preserving white foreground legibility over bright windows.
+// - Light mode: luminous clear-white glass preserving dark foreground legibility over dark or bright wallpapers.
+fn apply_mist_glass_tone(raw: vec4<f32>, pres: f32, dark_mode: bool) -> vec4<f32> {
+    if (dark_mode) {
+        var out = apply_blend_srgba(
+            raw,
+            vec3<f32>(30.0 / 255.0, 30.0 / 255.0, 34.0 / 255.0),
+            0.48 * pres,
+            9u, // W3C Luminosity: tames pure white to ~#808084 while preserving 100% hue/chroma
+        );
+        out = apply_blend_srgba(
+            out,
+            vec3<f32>(20.0 / 255.0, 20.0 / 255.0, 24.0 / 255.0),
+            0.10 * pres,
+            0u,
+        );
+        return out;
+    }
     var out = apply_blend_srgba(
         raw,
-        vec3<f32>(30.0 / 255.0, 30.0 / 255.0, 34.0 / 255.0),
-        0.48 * pres,
-        9u, // W3C Luminosity: tames pure white to ~#808084 while preserving 100% hue/chroma
+        vec3<f32>(244.0 / 255.0, 245.0 / 255.0, 250.0 / 255.0),
+        0.42 * pres,
+        9u, // W3C Luminosity: lifts dark backdrops toward luminous cool-white glass while preserving hue/chroma
     );
     out = apply_blend_srgba(
         out,
-        vec3<f32>(20.0 / 255.0, 20.0 / 255.0, 24.0 / 255.0),
-        0.10 * pres,
-        0u,
+        vec3<f32>(1.0, 1.0, 1.0),
+        0.24 * pres,
+        0u, // Normal: gentle translucent milk-white optical veil for crisp dark-ink readability
     );
     return out;
 }
@@ -793,7 +809,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
             let pres_body = u.shape_params.w;
             if (mist_lens) {
                 let frost_m = desktop_frost(p, true);
-                let body_m = apply_mist_glass_tone(frost_m, pres_body);
+                let body_m = apply_mist_glass_tone(frost_m, pres_body, dark_mode);
                 let rgb_m = select(to_lin3(body_m.rgb), body_m.rgb, u.viewport_flags.z > 0.5);
                 let a_m = body_m.a * cov * clip_a;
                 return vec4<f32>(rgb_m * a_m, a_m);
@@ -866,7 +882,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
                 combined_rgb = mix(frost_ray.rgb, sharp_col, 0.62 * wall);
             }
             mist_refr_raw = combined_rgb;
-            glass = apply_mist_glass_tone(vec4<f32>(combined_rgb, frost_ray.a), pres);
+            glass = apply_mist_glass_tone(vec4<f32>(combined_rgb, frost_ray.a), pres, dark_mode);
         } else if (desktop && directional) {
             // At grazing incidence the curved wall pulls the image inward.
             // Both blur scales follow the same ray and share one opacity.

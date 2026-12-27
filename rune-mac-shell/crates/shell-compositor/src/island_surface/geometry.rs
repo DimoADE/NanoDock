@@ -187,7 +187,8 @@ pub fn compute_island_window_rect_px(input: &IslandPlacementInput) -> RectPx {
         IslandDockEdge::BottomEdge => {
             let x = aligned_x(input.align, mon.left, mon.right, w, margin_px);
             let mut y = mon.bottom - edge_margin_px - h;
-            if input.dock_edge == Some(IslandDockEdge::BottomEdge)
+            if input.align == IslandHorizontalAlign::Center
+                && input.dock_edge == Some(IslandDockEdge::BottomEdge)
                 && let Some(dock) = input.dock_rect_px
                 && !dock.is_empty()
             {
@@ -325,7 +326,8 @@ fn compute_edge_strip_rect_px_for_input(
             let h = depth_px.min(mon.height());
             let x = aligned_x(input.align, mon.left, mon.right, w, margin_px);
             let mut y = mon.bottom - h;
-            if input.dock_edge == Some(IslandDockEdge::BottomEdge)
+            if input.align == IslandHorizontalAlign::Center
+                && input.dock_edge == Some(IslandDockEdge::BottomEdge)
                 && let Some(dock) = input.dock_rect_px
                 && !dock.is_empty()
             {
@@ -646,7 +648,7 @@ fn resolve_horizontal_align_for_edge(
     monitor_bounds_px: RectPx,
 ) -> IslandHorizontalAlign {
     match edge {
-        IslandDockEdge::TopFloating | IslandDockEdge::BottomEdge => {
+        IslandDockEdge::TopFloating => {
             let rel_x =
                 (px - monitor_bounds_px.left) as f32 / monitor_bounds_px.width().max(1) as f32;
             if rel_x < (1.0 / 3.0) {
@@ -655,6 +657,15 @@ fn resolve_horizontal_align_for_edge(
                 IslandHorizontalAlign::Right
             } else {
                 IslandHorizontalAlign::Center
+            }
+        }
+        IslandDockEdge::BottomEdge => {
+            let rel_x =
+                (px - monitor_bounds_px.left) as f32 / monitor_bounds_px.width().max(1) as f32;
+            if rel_x < 0.5 {
+                IslandHorizontalAlign::Left
+            } else {
+                IslandHorizontalAlign::Right
             }
         }
         IslandDockEdge::LeftVertical

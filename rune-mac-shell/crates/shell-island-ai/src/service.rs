@@ -23,10 +23,11 @@ use crate::account_store::{
 use crate::adapter::{
     AdapterRegistry, AiAccountConfig, AiQuotaAdapter, QuotaQueryContext, now_unix_secs,
 };
-use crate::agent_probe_win::probe_local_agent_activity;
+use crate::agent_probe_win::{collect_local_agent_probe_raw, probe_agents_from_snapshot};
 use crate::agent_watcher::{
-    AgentHintSignal, AiAgentWatcher, ObservedWindow, enumerate_top_level_windows,
-    focus_agent_window, merge_file_and_probe_hints, read_hint_files_in_dir,
+    AgentHintSignal, AiAgentWatcher, ObservedWindow, STALE_AGENT_ALERT_SECS,
+    enumerate_top_level_windows, focus_agent_window, merge_file_and_probe_hints,
+    read_hint_files_in_dir,
 };
 use crate::approval::ApprovalCenter;
 use crate::credentials::{AiSecretPayload, CredentialStore, WindowsCredentialStore};
@@ -78,13 +79,23 @@ pub(crate) struct HubState {
     pub(crate) dismissed_auto_ids: Vec<String>,
     pub(crate) quotas: HashMap<String, AiQuotaEntry>,
     pub(crate) watcher: AiAgentWatcher,
-    pub(crate) pending_alerts: Vec<IslandAlertBanner>,
+    pub(crate) pending_alerts: Vec<(Instant, IslandAlertBanner)>,
     pub(crate) refreshing: bool,
     pub(crate) last_refresh_all_at: Option<Instant>,
     pub(crate) last_account_refresh_at: HashMap<String, Instant>,
     pub(crate) pending_refresh_all: bool,
     pub(crate) pending_refresh_accounts: Vec<String>,
     pub(crate) last_status_message: String,
+}
+
+impl HubState {
+    fn push_and_prune_alerts(&mut self, alerts: Vec<IslandAlertBanner>, now: Instant) {
+        let max_age = Duration::from_secs(STALE_AGENT_ALERT_SECS.max(1) as u64);
+        self.pending_alerts
+            .retain(|(ts, _)| now.saturating_duration_since(*ts) <= max_age);
+        self.pending_alerts
+            .extend(alerts.into_iter().map(|b| (now, b)));
+    }
 }
 
 pub(crate) struct ServiceInner {
@@ -249,15 +260,17 @@ impl ServiceInner {
         for dir in &hint_dirs {
             file_hints.extend(read_hint_files_in_dir(dir, now));
         }
-        let probe_hints = probe_local_agent_activity(&windows, now);
-        let hints = merge_file_and_probe_hints(file_hints, probe_hints);
+        let (procs, raw_mtimes) = collect_local_agent_probe_raw(&windows);
 
         let (alerts, changed) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let prev_entries = st.watcher.entries().to_vec();
+            let filtered_mtimes = st.watcher.filter_sustained_mtimes(raw_mtimes, now);
+            let probe_hints = probe_agents_from_snapshot(&procs, &windows, filtered_mtimes, now);
+            let hints = merge_file_and_probe_hints(file_hints, probe_hints);
             let alerts = st.watcher.ingest_observations(&windows, &hints, now);
-            let drained = st.watcher.take_alerts();
-            st.pending_alerts.extend(drained);
+            let drained = st.watcher.take_alerts_at(now);
+            st.push_and_prune_alerts(drained, Instant::now());
             let changed =
                 !alerts.is_empty() || agent_entries_changed(&prev_entries, st.watcher.entries());
             (alerts, changed)
@@ -757,8 +770,8 @@ impl AiHubService {
     ) -> Vec<IslandAlertBanner> {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let new_alerts = st.watcher.ingest_observations(windows, hints, now_unix_secs);
-        let drained = st.watcher.take_alerts();
-        st.pending_alerts.extend(drained);
+        let drained = st.watcher.take_alerts_at(now_unix_secs);
+        st.push_and_prune_alerts(drained, Instant::now());
         new_alerts
     }
 
@@ -833,13 +846,26 @@ impl AiHubService {
         out
     }
 
-    /// Drains queued high-visibility alert banners (e.g. `AiAgentDone` completion/approval alerts).
+    /// Discards any queued historical agent alerts (used when NanoIsland transitions from
+    /// disabled to enabled so previously finished sessions are never replayed as fresh).
+    pub fn clear_pending_alerts(&self) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending_alerts.clear();
+        let _ = st.watcher.take_alerts();
+    }
+
+    /// Drains queued high-visibility alert banners (e.g. `AiAgentDone` completion/approval alerts),
+    /// pruning any completion banners that aged past `STALE_AGENT_ALERT_SECS`.
     pub fn take_alerts(&self) -> Vec<IslandAlertBanner> {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let extra = st.watcher.take_alerts();
-        st.pending_alerts.extend(extra);
-        st.pending_alerts.extend(self.inner.approval.take_alerts());
+        let now_inst = Instant::now();
+        let extra = st.watcher.take_alerts_at(now_unix_secs());
+        st.push_and_prune_alerts(extra, now_inst);
+        st.push_and_prune_alerts(self.inner.approval.take_alerts(), now_inst);
         std::mem::take(&mut st.pending_alerts)
+            .into_iter()
+            .map(|(_, banner)| banner)
+            .collect()
     }
 }
 

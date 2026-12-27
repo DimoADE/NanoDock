@@ -91,7 +91,7 @@ fn ui_icon_store_prunes_dead_dock_and_tray_pixels_on_one_for_one_replacement() {
 #[test]
 fn launcher_icon_lru_retains_large_catalog_and_evicts_least_recently_used() {
     const { assert!(APPS_LAUNCHER_ICON_CACHE_CAPACITY == 192) };
-    const { assert!(APPS_LAUNCHER_IDLE_RETAIN_ICONS == 16) };
+    const { assert!(APPS_LAUNCHER_IDLE_RETAIN_ICONS == 80) };
     let mut lru = LauncherIconLru::new(3);
     lru.insert("a".into(), 2, 2, vec![1; 16], None);
     lru.insert("b".into(), 2, 2, vec![2; 16], None);
@@ -409,10 +409,10 @@ fn idle_trim_evicts_launcher_icons_to_16_invokes_release_cb_and_respects_spotlig
         release_calls_cb.fetch_add(1, Ordering::AcqRel);
     }));
 
-    // Seed 24 launcher icons and 3 Spotlight icons.
+    // Seed `APPS_LAUNCHER_IDLE_RETAIN_ICONS + 8` launcher icons and 3 Spotlight icons.
     {
         let mut cache = runtime.icon_store.launcher_icons.lock().unwrap();
-        for i in 0..24 {
+        for i in 0..(APPS_LAUNCHER_IDLE_RETAIN_ICONS + 8) {
             cache.insert(format!("app-{i}"), 2, 2, vec![i as u8; 16], None);
         }
     }

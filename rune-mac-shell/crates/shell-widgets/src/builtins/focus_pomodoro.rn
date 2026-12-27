@@ -44,85 +44,114 @@ fn read_kv_int(key, fallback) {
     }
 }
 
-fn is_break_phase() {
-    match ::host::storage::get_str("phase") {
+fn kv_key(ctx, suffix) {
+    `p_${ctx.instance_id}_${suffix}`
+}
+
+fn is_break_phase(ctx) {
+    match ::host::storage::get_str(kv_key(ctx, "phase")) {
         Some(v) => v == "break",
         None => false,
     }
 }
 
-fn phase_total_secs() {
+fn phase_total_secs(ctx) {
     let focus_m = ::host::config::get_int("focus_mins", 25);
     if focus_m < 5 { focus_m = 5; }
     if focus_m > 120 { focus_m = 120; }
     let break_m = ::host::config::get_int("break_mins", 5);
     if break_m < 1 { break_m = 1; }
     if break_m > 60 { break_m = 60; }
-    if is_break_phase() { break_m * 60 } else { focus_m * 60 }
+    if is_break_phase(ctx) { break_m * 60 } else { focus_m * 60 }
 }
 
-pub fn on_action(_ctx, slot_id) {
+pub fn on_action(ctx, slot_id) {
     let now = ::host::time::now();
-    let total_secs = phase_total_secs();
-    let running = read_kv_int("running", 0) != 0;
-    let touched = read_kv_int("touched", 0) != 0;
+    let total_secs = phase_total_secs(ctx);
+    let running = read_kv_int(kv_key(ctx, "running"), 0) != 0;
+    let touched = read_kv_int(kv_key(ctx, "touched"), 0) != 0;
+    let last_total = read_kv_int(kv_key(ctx, "last_total"), total_secs);
 
     if slot_id == "toggle_timer" {
         if running {
-            let end_u = read_kv_int("end_unix", 0);
+            let end_u = read_kv_int(kv_key(ctx, "end_unix"), 0);
             let rem = if end_u > now.unix_secs { end_u - now.unix_secs } else { 0 };
-            ::host::storage::set_str("running", "0");
-            ::host::storage::set_str("touched", "1");
-            ::host::storage::set_str("rem_secs", `${rem}`);
+            ::host::storage::set_str(kv_key(ctx, "running"), "0");
+            ::host::storage::set_str(kv_key(ctx, "touched"), "1");
+            ::host::storage::set_str(kv_key(ctx, "rem_secs"), `${rem}`);
+            ::host::storage::set_str(kv_key(ctx, "last_total"), `${total_secs}`);
         } else {
-            let cur = if touched { read_kv_int("rem_secs", total_secs) } else { total_secs };
+            let cur = if touched && last_total == total_secs {
+                read_kv_int(kv_key(ctx, "rem_secs"), total_secs)
+            } else {
+                total_secs
+            };
             if cur <= 0 { cur = total_secs; }
             let end_u = now.unix_secs + cur;
-            ::host::storage::set_str("running", "1");
-            ::host::storage::set_str("touched", "1");
-            ::host::storage::set_str("rem_secs", `${cur}`);
-            ::host::storage::set_str("end_unix", `${end_u}`);
+            ::host::storage::set_str(kv_key(ctx, "running"), "1");
+            ::host::storage::set_str(kv_key(ctx, "touched"), "1");
+            ::host::storage::set_str(kv_key(ctx, "rem_secs"), `${cur}`);
+            ::host::storage::set_str(kv_key(ctx, "end_unix"), `${end_u}`);
+            ::host::storage::set_str(kv_key(ctx, "last_total"), `${total_secs}`);
         }
     } else if slot_id == "reset_timer" {
-        ::host::storage::set_str("running", "0");
-        ::host::storage::set_str("touched", "0");
-        ::host::storage::set_str("end_unix", "0");
-        ::host::storage::set_str("rem_secs", `${total_secs}`);
+        ::host::storage::set_str(kv_key(ctx, "running"), "0");
+        ::host::storage::set_str(kv_key(ctx, "touched"), "0");
+        ::host::storage::set_str(kv_key(ctx, "end_unix"), "0");
+        ::host::storage::set_str(kv_key(ctx, "rem_secs"), `${total_secs}`);
+        ::host::storage::set_str(kv_key(ctx, "last_total"), `${total_secs}`);
     } else if slot_id == "switch_phase" {
-        let next_phase = if is_break_phase() { "focus" } else { "break" };
-        ::host::storage::set_str("phase", next_phase);
-        ::host::storage::set_str("running", "0");
-        ::host::storage::set_str("touched", "0");
-        ::host::storage::set_str("end_unix", "0");
+        let next_phase = if is_break_phase(ctx) { "focus" } else { "break" };
+        ::host::storage::set_str(kv_key(ctx, "phase"), next_phase);
+        ::host::storage::set_str(kv_key(ctx, "running"), "0");
+        ::host::storage::set_str(kv_key(ctx, "touched"), "0");
+        ::host::storage::set_str(kv_key(ctx, "end_unix"), "0");
     }
 }
 
 pub fn render(ctx) {
     let now = ::host::time::now();
-    let break_mode = is_break_phase();
-    let total_secs = phase_total_secs();
-    let running = read_kv_int("running", 0) != 0;
-    let touched = read_kv_int("touched", 0) != 0;
+    let break_mode = is_break_phase(ctx);
+    let total_secs = phase_total_secs(ctx);
+    let running = read_kv_int(kv_key(ctx, "running"), 0) != 0;
+    let touched = read_kv_int(kv_key(ctx, "touched"), 0) != 0;
+    let last_total = read_kv_int(kv_key(ctx, "last_total"), total_secs);
 
     let secs = if running {
-        let end_u = read_kv_int("end_unix", 0);
+        let end_u = read_kv_int(kv_key(ctx, "end_unix"), 0);
         if end_u > 0 {
             let diff = end_u - now.unix_secs;
             if diff > 0 { diff } else { 0 }
         } else {
-            read_kv_int("rem_secs", total_secs)
+            read_kv_int(kv_key(ctx, "rem_secs"), total_secs)
         }
-    } else if touched {
-        read_kv_int("rem_secs", total_secs)
+    } else if touched && last_total == total_secs {
+        read_kv_int(kv_key(ctx, "rem_secs"), total_secs)
     } else {
         total_secs
     };
+
+    let completed = running && secs == 0;
+    if completed {
+        running = false;
+        ::host::storage::set_str(kv_key(ctx, "running"), "0");
+        ::host::storage::set_str(kv_key(ctx, "rem_secs"), "0");
+        if ::host::config::get_bool("auto_switch", false) {
+            let next_phase = if break_mode { "focus" } else { "break" };
+            ::host::storage::set_str(kv_key(ctx, "phase"), next_phase);
+            ::host::storage::set_str(kv_key(ctx, "touched"), "0");
+        }
+    }
 
     if secs > total_secs { secs = total_secs; }
     let mins = secs / 60;
     let rem_s = secs % 60;
     let s_pad = if rem_s < 10 { `0${rem_s}` } else { `${rem_s}` };
-    let clock_str = `${mins}:${s_pad}`;
+    let clock_str = if secs == 0 && touched {
+        ::host::i18n::tr("完成", "完成", "Done")
+    } else {
+        `${mins}:${s_pad}`
+    };
     let progress = if total_secs > 0 { (secs as f64) / (total_secs as f64) } else { 0.0 };
     let next_refresh = if running && secs > 0 { 1 } else { 15 };
     let rel_score = if running && secs > 0 {

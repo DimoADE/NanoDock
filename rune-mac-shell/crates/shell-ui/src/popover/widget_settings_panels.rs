@@ -356,19 +356,27 @@ pub(super) fn render_other_widget_section(
                         .child(option_chip_full("wset-st-us", tr_loc(loc, "绿涨红跌 (美股)", "綠漲紅跌 (美股)", "Green Up (US)"), scheme == "us", inst_id, "color_scheme", "us", p))
                         .child(option_chip_full("wset-st-cn", tr_loc(loc, "红涨绿跌 (A股)", "紅漲綠跌 (台/陸股)", "Red Up (CN/TW)"), scheme == "cn", inst_id, "color_scheme", "cn", p)),
                 )
-                .child(text(tr_loc(loc, "自选行情组合", "自選行情組合", "Watchlist")).font(TextStyle::new(11.5, 650.0)).color(p.sec))
+                .child(text(tr_loc(loc, "自选行情板块", "自選行情板塊", "Market Sector")).font(TextStyle::new(11.5, 650.0)).color(p.sec))
                 .child(
                     row()
                         .w_full()
-                        .gap(6.0)
-                        .child(option_chip_full("wset-st-tech", tr_loc(loc, "科技", "科技", "Tech"), list == "tech", inst_id, "watchlist", "tech", p))
+                        .gap(5.0)
+                        .child(option_chip_full("wset-st-tech", tr_loc(loc, "美股", "美股", "US"), list == "tech", inst_id, "watchlist", "tech", p))
+                        .child(option_chip_full("wset-st-cna", tr_loc(loc, "A股", "A股", "CN"), list == "cn_a", inst_id, "watchlist", "cn_a", p))
+                        .child(option_chip_full("wset-st-hk", tr_loc(loc, "港股", "港股", "HK"), list == "hk_tech", inst_id, "watchlist", "hk_tech", p)),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(5.0)
+                        .child(option_chip_full("wset-st-gold", tr_loc(loc, "金汇", "金匯", "Gold"), list == "fx_gold", inst_id, "watchlist", "fx_gold", p))
                         .child(option_chip_full("wset-st-crypto", tr_loc(loc, "加密", "加密", "Crypto"), list == "crypto", inst_id, "watchlist", "crypto", p))
-                        .child(option_chip_full("wset-st-etf", tr_loc(loc, "指数", "指數", "Index"), list == "etf", inst_id, "watchlist", "etf", p)),
+                        .child(option_chip_full("wset-st-etf", tr_loc(loc, "指数", "指數", "ETF"), list == "etf", inst_id, "watchlist", "etf", p)),
                 )
         }
         "photos_memories" => render_photos_section(s, ws, p),
         "notes_quick" => render_notes_section(s, ws, p),
-        _ => {
+        "shortcuts_quick" => {
             let preset = setting_or(ws, "preset", "system");
             col()
                 .w_full()
@@ -382,6 +390,7 @@ pub(super) fn render_other_widget_section(
                         .child(option_chip_full("wset-sc-dev", tr_loc(loc, "效率开发", "效率開發", "Developer"), preset == "dev", inst_id, "preset", "dev", p)),
                 )
         }
+        _ => col().w_full().gap(6.0),
     }
 }
 

@@ -359,8 +359,12 @@ struct AlertVisual {
     pulse_lamp: bool,
 }
 
-fn alert_visual(s: &NanoIslandState, kind: IslandAlertKind, palette: &IslandPalette) -> AlertVisual {
-    match kind {
+fn alert_visual(
+    s: &NanoIslandState,
+    alert: &IslandAlertBanner,
+    palette: &IslandPalette,
+) -> AlertVisual {
+    match alert.kind {
         IslandAlertKind::MeetingReminder => AlertVisual { accent: palette.accent_daily, glyph: &MacIcon::CALENDAR_DAY, action_glyph: None, pulse_lamp: false },
         IslandAlertKind::PrivacyWarning => {
             let p = &s.hub.devices.privacy;
@@ -377,7 +381,17 @@ fn alert_visual(s: &NanoIslandState, kind: IslandAlertKind, palette: &IslandPale
         IslandAlertKind::AiAgentApproval => AlertVisual { accent: palette.accent_warning, glyph: &MacIcon::SHIELD_CHECK, action_glyph: Some(&MacIcon::TERMINAL), pulse_lamp: true },
         IslandAlertKind::AiAgentDone => AlertVisual { accent: palette.accent_ai, glyph: &MacIcon::SPARKLES_AI, action_glyph: Some(&MacIcon::TERMINAL), pulse_lamp: true },
         IslandAlertKind::TerminalCommandDone => AlertVisual { accent: palette.accent_hud, glyph: &MacIcon::TERMINAL, action_glyph: Some(&MacIcon::TERMINAL), pulse_lamp: false },
-        IslandAlertKind::HealthReminder => AlertVisual { accent: palette.accent_health, glyph: &MacIcon::WATER_DROP, action_glyph: Some(&MacIcon::CHECKMARK), pulse_lamp: false },
+        IslandAlertKind::HealthReminder => {
+            let id = alert.id.as_str();
+            let payload = alert.action_payload.as_deref().unwrap_or_default();
+            if id.starts_with("health-sedentary") || payload == "health:ack:sedentary" {
+                AlertVisual { accent: palette.accent_warning, glyph: &MacIcon::TIMER_RING, action_glyph: Some(&MacIcon::CHECKMARK), pulse_lamp: true }
+            } else if id.starts_with("health-eyecare") || payload == "health:ack:eye_care" {
+                AlertVisual { accent: palette.accent_im, glyph: &MacIcon::EYE, action_glyph: Some(&MacIcon::CHECKMARK), pulse_lamp: true }
+            } else {
+                AlertVisual { accent: palette.accent_health, glyph: &MacIcon::WATER_DROP, action_glyph: Some(&MacIcon::CHECKMARK), pulse_lamp: true }
+            }
+        }
         IslandAlertKind::ImMessage => AlertVisual { accent: palette.accent_im, glyph: &MacIcon::MESSAGE_DOT, action_glyph: None, pulse_lamp: false },
         IslandAlertKind::OtpVerification => AlertVisual { accent: palette.accent_otp, glyph: &MacIcon::KEY_OTP, action_glyph: Some(&MacIcon::COPY_DOC), pulse_lamp: false },
         IslandAlertKind::InputHud | IslandAlertKind::Info => AlertVisual { accent: palette.accent_hud, glyph: &MacIcon::INFO_CIRCLE, action_glyph: None, pulse_lamp: false },
@@ -390,7 +404,7 @@ fn render_standard_alert(
     palette: &IslandPalette,
     banner_w_dip: f32,
 ) -> El {
-    let vis = alert_visual(s, alert.kind, palette);
+    let vis = alert_visual(s, alert, palette);
     let pulse_a = if vis.pulse_lamp && !s.reduce_motion {
         0.50 + 0.50 * (s.alert_pulse_phase.sin() * 0.5 + 0.5).clamp(0.0, 1.0)
     } else {
@@ -419,6 +433,7 @@ fn render_standard_alert(
             | IslandAlertKind::AiAgentApproval
             | IslandAlertKind::AiAgentDone
             | IslandAlertKind::TerminalCommandDone
+            | IslandAlertKind::HealthReminder
     ) {
         vis.accent.alpha(0.55)
     } else {
@@ -427,7 +442,9 @@ fn render_standard_alert(
     let embedded = s.phase == IslandPhase::Expanded
         && !matches!(
             alert.kind,
-            IslandAlertKind::AiAgentDone | IslandAlertKind::AiAgentApproval
+            IslandAlertKind::AiAgentDone
+                | IslandAlertKind::AiAgentApproval
+                | IslandAlertKind::HealthReminder
         );
     let mut shell = banner_shell("island-banner-alert", embedded, border, 16.0, effective_surface_dark(s), palette)
         .child(
@@ -538,5 +555,57 @@ mod tests {
             let palette = island_palette_for_style(true, IslandStyleMode::CreamWarm, false);
             let _ = render_alert_banner(&s, &alert, &palette);
         }
+    }
+
+    #[test]
+    fn health_reminder_renders_as_floating_toast_in_compact_and_expanded_and_wakes_hidden_edge() {
+        let alert = IslandAlertBanner {
+            id: "health-eyecare-123".into(),
+            kind: IslandAlertKind::HealthReminder,
+            title: "护眼 20-20-20".into(),
+            body: "用眼已满 20 分钟，远眺放松一下".into(),
+            action_label: Some("已远眺".into()),
+            action_payload: Some("health:ack:eye_care".into()),
+            ttl_secs: 25,
+        };
+        let mut s = NanoIslandState::new(NanoIslandConfig {
+            auto_hide: true,
+            ..Default::default()
+        });
+        s.phase = IslandPhase::HiddenEdge;
+        let mut snap = s.hub.clone();
+        snap.active_alert = Some(alert.clone());
+        s.set_hub_snapshot(snap);
+
+        assert_eq!(s.phase, IslandPhase::Compact, "new health alert must wake HiddenEdge");
+        let (cw, ch) = s.fixed_canvas_size_dip();
+        assert!(s.alert_banner_rect_dip(cw, ch).is_some(), "compact floating toast rect");
+
+        s.phase = IslandPhase::Expanded;
+        let exp_rect = s
+            .alert_banner_rect_dip(cw, ch)
+            .expect("expanded phase must keep HealthReminder as external floating toast");
+        let cap = s.current_capsule_rect_dip(cw, ch);
+        assert!(exp_rect[1] >= cap[1] + cap[3], "floating toast must sit below expanded island");
+    }
+
+    #[test]
+    fn empty_im_messages_page_omits_manual_setup_button() {
+        let s = NanoIslandState::new(NanoIslandConfig::default());
+        let mut rt = rune::Runtime::new(
+            s,
+            |st, _| {
+                let palette = island_palette_for_style(true, IslandStyleMode::Classic, false);
+                crate::ui::pages::messages::render_messages_page(st, &palette)
+            },
+            (440.0, 220.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("island-im-empty").is_some(), "empty IM state should render");
+        assert!(
+            rt.find("island-messages-setup-btn").is_none(),
+            "IM empty page is auto-configured and must not show manual setup button"
+        );
     }
 }

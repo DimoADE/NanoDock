@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::SPI_SETDESKWALLPAPER;
 use crate::layout::ShellWindowLayout;
 use crate::popovers::{
     PopoverController, PopoverMonitorContext, VolumeHudController, dispatch_ime_action,
-    handle_menubar_trigger_on_monitor, hard_hide_tray_tooltip_bubble, hide_tray_tooltip_bubble,
+    handle_menubar_trigger_on_monitor, hard_hide_tray_tooltip_bubble,
     switch_menubar_menu_in_place_on_monitor,
 };
 use crate::spotlight::SpotlightController;
@@ -101,9 +101,7 @@ fn handle_apple_right_click(
         .lock()
         .is_ok_and(|p| p.active_menubar_trigger() == Some(MenuBarTriggerKind::AppleMenu));
     if already_apple {
-        if let Ok(mut p) = ctx.pop.lock() {
-            p.close(ctx.rt);
-        }
+        PopoverController::close_arc(ctx.pop, ctx.rt);
         return;
     }
     if let Some((_, fsm_trig)) = menubar_trigger_to_session(trig) {
@@ -134,9 +132,7 @@ fn handle_apple_right_click(
                 }
             }
             MenuSessionAction::ClosePopover => {
-                if let Ok(mut p) = ctx.pop.lock() {
-                    p.close(ctx.rt);
-                }
+                PopoverController::close_arc(ctx.pop, ctx.rt);
             }
             _ => {}
         }
@@ -165,9 +161,8 @@ fn handle_menubar_non_trigger_click(
     if matches!(
         ctx.rt.handle_menu_session(MenuSessionEvent::PressMenuBarNonTrigger),
         MenuSessionAction::ClosePopover
-    ) && let Ok(mut p) = ctx.pop.lock()
-    {
-        p.close(ctx.rt);
+    ) {
+        PopoverController::close_arc(ctx.pop, ctx.rt);
     }
 }
 
@@ -250,9 +245,7 @@ fn handle_menubar_mouse_down(
                     } else {
                         ctx.rt.force_close_menu_session();
                     }
-                    if let Ok(mut p) = ctx.pop.lock() {
-                        p.close(ctx.rt);
-                    }
+                    PopoverController::close_arc(ctx.pop, ctx.rt);
                     return;
                 }
                 if active_pop_trigger.is_none()
@@ -304,9 +297,7 @@ fn handle_menubar_mouse_down(
                         );
                     }
                     MenuSessionAction::ClosePopover => {
-                        if let Ok(mut p) = ctx.pop.lock() {
-                            p.close(ctx.rt);
-                        }
+                        PopoverController::close_arc(ctx.pop, ctx.rt);
                     }
                     _ => {}
                 }
@@ -327,7 +318,7 @@ fn handle_menubar_drag_move(
     let pop_hwnd = ctx.rt.popover_hwnd();
     let pop_card_rects = ctx
         .pop
-        .lock()
+        .try_lock()
         .map(|p| p.active_card_rects_px())
         .unwrap_or_default();
     match hit_test_menubar_and_popover_with_cards_px(
@@ -345,7 +336,7 @@ fn handle_menubar_drag_move(
         MenuDragTarget::Popover { client_dip, .. } => {
             let in_card = ctx
                 .pop
-                .lock()
+                .try_lock()
                 .ok()
                 .is_some_and(|p| p.is_window_point_in_card_dip(client_dip.0, client_dip.1));
             if in_card {
@@ -393,7 +384,7 @@ fn handle_menubar_mouse_up(ctx: &MenuBarEventCtx<'_>, screen_x: i32, screen_y: i
     let pop_hwnd = ctx.rt.popover_hwnd();
     let pop_card_rects = ctx
         .pop
-        .lock()
+        .try_lock()
         .map(|p| p.active_card_rects_px())
         .unwrap_or_default();
     let alt_held = ctx.rt.is_option_alt_held();
@@ -417,7 +408,7 @@ fn handle_menubar_mouse_up(ctx: &MenuBarEventCtx<'_>, screen_x: i32, screen_y: i
                 (on_trig, true, None, None)
             }
             MenuDragTarget::Popover { client_dip, .. } => {
-                let pop_hit = ctx.pop.lock().ok().map(|p| {
+                let pop_hit = ctx.pop.try_lock().ok().map(|p| {
                     if let Some(hit) =
                         p.hit_test_active_menu(client_dip.0, client_dip.1, alt_held)
                     {
@@ -443,13 +434,13 @@ fn handle_menubar_mouse_up(ctx: &MenuBarEventCtx<'_>, screen_x: i32, screen_y: i
     });
     match action {
         MenuSessionAction::SettleSticky { .. } => {
-            if let Ok(p) = ctx.pop.lock() {
+            if let Ok(p) = ctx.pop.try_lock() {
                 p.sync_dismiss_guard_paused(ctx.rt);
             }
         }
         MenuSessionAction::ExecuteMenuItem { .. } => {
             if let Some(pt) = pop_dip
-                && let Ok(p) = ctx.pop.lock()
+                && let Ok(p) = ctx.pop.try_lock()
                 && let Some(hit) = p.hit_test_active_menu(pt.0, pt.1, alt_held)
             {
                 ctx.rt.windows.popover_handle.update(move |st, tx| {
@@ -460,9 +451,7 @@ fn handle_menubar_mouse_up(ctx: &MenuBarEventCtx<'_>, screen_x: i32, screen_y: i
             }
         }
         MenuSessionAction::ClosePopover => {
-            if let Ok(mut p) = ctx.pop.lock() {
-                p.close(ctx.rt);
-            }
+            PopoverController::close_arc(ctx.pop, ctx.rt);
         }
         _ => {}
     }
@@ -474,8 +463,26 @@ fn handle_menubar_capture_changed(ctx: &MenuBarEventCtx<'_>) {
         session_state,
         MenuSessionState::OpeningPress { .. } | MenuSessionState::ClosingPress
     ) {
-        if let Ok(mut p) = ctx.pop.lock() {
-            p.close(ctx.rt);
+        if !PopoverController::try_close_arc(ctx.pop, ctx.rt) {
+            // Reentrant `WM_CAPTURECHANGED` while `PopoverController` is held on this thread:
+            // never block on `ctx.pop.lock()` (same-thread self-deadlock). Defer cleanup onto
+            // the UI event loop after the synchronous Win32 call unwinds.
+            let pop_weak = Arc::downgrade(ctx.pop);
+            let rt_defer = Arc::clone(ctx.rt);
+            ctx.rt.windows.popover_handle.update(move |state, _| {
+                let cur_state = rt_defer.menu_session_state();
+                if matches!(
+                    cur_state,
+                    MenuSessionState::OpeningPress { .. } | MenuSessionState::ClosingPress
+                ) {
+                    if let Some(pop_arc) = pop_weak.upgrade() {
+                        PopoverController::close_with_state_arc(&pop_arc, state, &rt_defer);
+                    }
+                    if cur_state == MenuSessionState::ClosingPress {
+                        rt_defer.force_close_menu_session();
+                    }
+                }
+            });
         }
         // Always release `ClosingPress` when capture drops without a matching `WM_LBUTTONUP`
         // so the next click on Control Center / Notification Center is never swallowed.
@@ -493,7 +500,17 @@ fn handle_menubar_capture_changed(ctx: &MenuBarEventCtx<'_>) {
 }
 
 fn handle_menubar_mouse_leave(ctx: &MenuBarEventCtx<'_>) {
-    hide_tray_tooltip_bubble(ctx.rt, ctx.pop);
+    if !PopoverController::try_close_tooltip_only_arc(ctx.pop, ctx.rt) {
+        // Reentrant `WM_MOUSELEAVE` while `PopoverController` is held on this thread:
+        // never block on `pop.lock()`; defer tooltip-only hide onto the next UI turn.
+        let pop_weak = Arc::downgrade(ctx.pop);
+        let rt_defer = Arc::clone(ctx.rt);
+        ctx.rt.windows.popover_handle.update(move |_, _| {
+            if let Some(pop_arc) = pop_weak.upgrade() {
+                let _ = PopoverController::try_close_tooltip_only_arc(&pop_arc, &rt_defer);
+            }
+        });
+    }
     ctx.mb_handle.update_if(|state, _| {
         let mut cleared = false;
         if state.tray_tooltip.hovered().is_some() || state.tray_tooltip.tooltip_visible() {

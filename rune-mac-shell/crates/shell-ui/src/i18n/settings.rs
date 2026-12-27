@@ -523,7 +523,7 @@ pub enum Label {
     SkipThisVersion, OpenReleasePage, NanoWindowOpenBehavior, NanoWindowOpenNew, NanoWindowOpenPreferExisting,
     NanoIslandGroup, IslandGeneral, IslandModules,
     IslandSectionGeneral, IslandEnable, IslandStyleMode, IslandStyleGlass, IslandStyleObsidian,
-    IslandDockMode, IslandDockMenubarFusion, IslandDockTopFloating, IslandDockLeftVertical, IslandDockRightVertical, IslandDockBottomEdge,
+    IslandDockMode, IslandDockMenubarFusion, IslandDockTopFloating, IslandDockLeftVertical, IslandDockRightVertical, IslandDockBottomEdge, IslandDockBottomLeft, IslandDockBottomRight,
     IslandHorizontalAlign, IslandAlignCenter, IslandAlignLeft, IslandAlignRight,
     IslandScalePercent, IslandMonitorPolicy, IslandMonitorPrimary, IslandMonitorFollowCursor,
     IslandSectionInteraction, IslandExpandTrigger, IslandExpandHover, IslandExpandClick,

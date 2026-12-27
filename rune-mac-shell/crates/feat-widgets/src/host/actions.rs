@@ -734,6 +734,18 @@ impl DesktopWidgetsController {
                 }
                 true
             }
+            "widgets:settings" => {
+                if !self.open_unified_widget_settings_window(None, bridge)
+                    && let Some(first_card) = self.layout.cards.first()
+                {
+                    self.open_widget_settings_for_card_on_monitor(
+                        first_card.card_id,
+                        mon_id,
+                        bridge,
+                    );
+                }
+                true
+            }
             "widgets:toggle_desktop" => {
                 self.layout.show_desktop_widgets = !self.layout.show_desktop_widgets;
                 self.persist_layout();
@@ -778,9 +790,21 @@ impl DesktopWidgetsController {
                 }
                 true
             }
+            _ if action_id.starts_with("widgets:nc_settings:") => {
+                let raw = action_id.strip_prefix("widgets:nc_settings:").unwrap_or("");
+                if let Ok(inst_id) = raw.parse::<u64>() {
+                    self.open_widget_settings_for_instance_on_monitor(inst_id, mon_id, bridge);
+                    true
+                } else {
+                    false
+                }
+            }
             _ if action_id.starts_with("widgets:nc_tap:") => {
-                let widget_id = action_id.strip_prefix("widgets:nc_tap:").unwrap_or("");
-                self.handle_nc_tap(widget_id, mon_id, bridge)
+                let rest = action_id.strip_prefix("widgets:nc_tap:").unwrap_or("");
+                let mut parts = rest.split(':');
+                let widget_id = parts.next().unwrap_or("");
+                let inst_id = parts.next().and_then(|s| s.parse::<u64>().ok());
+                self.handle_nc_tap(widget_id, inst_id, mon_id, bridge)
             }
             _ => false,
         }
@@ -789,14 +813,11 @@ impl DesktopWidgetsController {
     fn handle_nc_tap(
         &mut self,
         widget_id: &str,
+        instance_id: Option<u64>,
         mon_id: Option<isize>,
         bridge: &Arc<dyn WidgetsHostBridge>,
     ) -> bool {
         match widget_id {
-            "weather_air" => {
-                self.open_accessory_settings_on_monitor("weather_air", mon_id, bridge.as_ref());
-                true
-            }
             "batteries_devices" => {
                 bridge.close_popover();
                 std::thread::spawn(|| {
@@ -822,7 +843,14 @@ impl DesktopWidgetsController {
                 });
                 true
             }
-            _ => self.handle_widgets_menu_action_on_monitor("widgets:gallery", mon_id, bridge),
+            _ => {
+                if let Some(id) = instance_id {
+                    self.open_widget_settings_for_instance_on_monitor(id, mon_id, bridge);
+                } else {
+                    self.open_accessory_settings_on_monitor(widget_id, mon_id, bridge);
+                }
+                true
+            }
         }
     }
 
@@ -846,7 +874,7 @@ impl DesktopWidgetsController {
         let cmd = parts.next().unwrap_or("");
         match cmd {
             "edit_settings" => {
-                self.open_widget_settings_for_card_on_monitor(card_id, card_mon, bridge.as_ref());
+                self.open_widget_settings_for_card_on_monitor(card_id, card_mon, bridge);
                 true
             }
             "edit_stack" => {

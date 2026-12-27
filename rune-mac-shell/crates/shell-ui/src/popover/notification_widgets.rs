@@ -14,27 +14,55 @@ use super::model::PopoverState;
 use super::notification::NotificationCenterState;
 
 pub(super) const NC_ACCESSORY_TILE_HEIGHT_DIP: f32 = 66.0;
+pub(super) const NC_ACCESSORY_INLINE_HEIGHT_DIP: f32 = 36.0;
 pub(super) const NC_ACCESSORY_ROW_GAP_DIP: f32 = 6.0;
 
 /// Maximum strip height (DIPs) occupied when 3–4 Accessory widgets are mounted in a 2×2 grid.
 pub const NC_ACCESSORY_STRIP_HEIGHT_DIP: f32 =
     NC_ACCESSORY_TILE_HEIGHT_DIP * 2.0 + NC_ACCESSORY_ROW_GAP_DIP;
 
-/// Returns rendered height (DIPs) of the Accessory shelf alone (`0.0` / `66.0` / `138.0`).
-pub fn nc_accessory_strip_height_for_count(count: usize) -> f32 {
-    if count == 0 {
-        0.0
-    } else if count <= 2 {
-        NC_ACCESSORY_TILE_HEIGHT_DIP
-    } else {
-        NC_ACCESSORY_STRIP_HEIGHT_DIP
+fn is_inline_accessory(item: &DesktopWidgetItemView) -> bool {
+    item.tree
+        .as_ref()
+        .is_some_and(|t| t.size == shell_widget_ir::WidgetSize::AccInline)
+}
+
+fn build_accessory_rows(items: &[DesktopWidgetItemView]) -> Vec<(f32, Vec<usize>)> {
+    let mut rows: Vec<(f32, Vec<usize>)> = Vec::new();
+    let mut pending_pair: Vec<usize> = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        if is_inline_accessory(item) {
+            if !pending_pair.is_empty() {
+                rows.push((NC_ACCESSORY_TILE_HEIGHT_DIP, std::mem::take(&mut pending_pair)));
+            }
+            rows.push((NC_ACCESSORY_INLINE_HEIGHT_DIP, vec![idx]));
+        } else {
+            pending_pair.push(idx);
+            if pending_pair.len() == 2 {
+                rows.push((NC_ACCESSORY_TILE_HEIGHT_DIP, std::mem::take(&mut pending_pair)));
+            }
+        }
     }
+    if !pending_pair.is_empty() {
+        rows.push((NC_ACCESSORY_TILE_HEIGHT_DIP, pending_pair));
+    }
+    rows
+}
+
+fn nc_accessory_strip_height_for_items(items: &[DesktopWidgetItemView]) -> f32 {
+    if items.is_empty() {
+        return 0.0;
+    }
+    let rows = build_accessory_rows(items);
+    let total_h: f32 = rows.iter().map(|(h, _)| *h).sum::<f32>()
+        + rows.len().saturating_sub(1) as f32 * NC_ACCESSORY_ROW_GAP_DIP;
+    total_h.min(NC_ACCESSORY_STRIP_HEIGHT_DIP)
 }
 
 /// Returns additional height (DIPs) reserved in Notification Center when `accessory_widgets` is
 /// populated (`0.0` when empty so legacy Notification Center dimensions stay unchanged).
 pub fn compute_nc_accessory_section_height_dip(nc: &NotificationCenterState) -> f32 {
-    let strip_h = nc_accessory_strip_height_for_count(nc.accessory_widgets.len());
+    let strip_h = nc_accessory_strip_height_for_items(&nc.accessory_widgets);
     if strip_h <= 0.0 {
         0.0
     } else {
@@ -81,9 +109,10 @@ pub(super) fn render_nc_accessory_strip(
         on_widget_node_action: &on_widget_node_action,
     };
 
-    let visible: Vec<(usize, &DesktopWidgetItemView)> =
-        nc.accessory_widgets.iter().enumerate().collect();
-    let strip_h = nc_accessory_strip_height_for_count(visible.len());
+    let rows = build_accessory_rows(&nc.accessory_widgets);
+    let total_h: f32 = rows.iter().map(|(h, _)| *h).sum::<f32>()
+        + rows.len().saturating_sub(1) as f32 * NC_ACCESSORY_ROW_GAP_DIP;
+    let strip_h = total_h.min(NC_ACCESSORY_STRIP_HEIGHT_DIP);
 
     let mut strip = col()
         .key("nc-accessory-widgets")
@@ -91,16 +120,18 @@ pub(super) fn render_nc_accessory_strip(
         .h(strip_h)
         .gap(NC_ACCESSORY_ROW_GAP_DIP);
 
-    if visible.len()>4 {
-        strip=strip.scroll(rune::ScrollSpec::default());
+    if total_h > NC_ACCESSORY_STRIP_HEIGHT_DIP + 0.5 {
+        strip = strip.scroll(rune::ScrollSpec::default());
     }
-    for chunk in visible.chunks(2) {
+    for (row_h, indices) in rows {
         let mut r = row()
             .w_full()
-            .h(NC_ACCESSORY_TILE_HEIGHT_DIP)
+            .h(row_h)
             .gap(NC_ACCESSORY_ROW_GAP_DIP);
-        for &(idx, item) in chunk {
-            r = r.child(render_accessory_slot(idx, item, &slot_ctx));
+        for idx in indices {
+            if let Some(item) = nc.accessory_widgets.get(idx) {
+                r = r.child(render_accessory_slot(idx, item, row_h, &slot_ctx));
+            }
         }
         strip = strip.child(r);
     }
@@ -111,9 +142,11 @@ pub(super) fn render_nc_accessory_strip(
 fn render_accessory_slot(
     idx: usize,
     item: &DesktopWidgetItemView,
+    row_h: f32,
     ctx: &NcAccessorySlotCtx<'_>,
 ) -> El {
     let widget_id = item.widget_id.clone();
+    let inst_id = item.instance_id;
     let custom_bg = item
         .tree
         .as_ref()
@@ -129,6 +162,11 @@ fn render_accessory_slot(
         false,
         ctx.aod_mode,
     );
+    let corner_r = if row_h <= NC_ACCESSORY_INLINE_HEIGHT_DIP + 1.0 {
+        12.0
+    } else {
+        16.0
+    };
 
     let slot = col()
         .key(format!("nc-acc-{idx}"))
@@ -137,17 +175,24 @@ fn render_accessory_slot(
         .w(0.0)
         .grow(1.0)
         .min_w(0.0)
-        .h(NC_ACCESSORY_TILE_HEIGHT_DIP)
-        .radius(16.0)
+        .h(row_h)
+        .radius(corner_r)
         .continuous_corners()
-        .clip_rounded(16.0)
+        .clip_rounded(corner_r)
         .hover_brightness(1.08)
         .hit()
-        .on_secondary_press(|st: &mut PopoverState, _, _| super::notification::edit_widgets(st))
         .on_press(move |st: &mut PopoverState| {
-            st.callbacks
+            let _ = st
+                .callbacks
                 .emit_action(crate::popover::PopoverAction::MenuAction(format!(
-                    "widgets:nc_tap:{widget_id}"
+                    "widgets:nc_tap:{widget_id}:{inst_id}"
+                )));
+        })
+        .on_secondary_press(move |st: &mut PopoverState, _, _| {
+            let _ = st
+                .callbacks
+                .emit_action(crate::popover::PopoverAction::MenuAction(format!(
+                    "widgets:nc_settings:{inst_id}"
                 )));
         })
         .motion(Spring::NONE);

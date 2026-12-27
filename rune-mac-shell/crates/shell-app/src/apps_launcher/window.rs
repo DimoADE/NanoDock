@@ -23,6 +23,9 @@ use shell_win32::MonitorMetrics;
 use crate::state::ShellRuntime;
 use crate::watchdog::{UiStage, enter_ui_stage};
 
+use super::catalog::{
+    APPS_LAUNCHER_IDLE_WARM_GPU_ICONS, APPS_LAUNCHER_WARM_GPU_ICONS, retain_warm_session_icons,
+};
 use super::controller::AppsLauncherController;
 
 /// Pending open-latency sample `(open() entered, UI-thread prepare time)`, consumed by the first
@@ -114,6 +117,22 @@ fn launcher_rects(
         compute_apps_launcher_card_rect_px(monitor, pill_height),
         POPOVER_SHADOW_MARGIN_DIP,
         monitor.scale.max(0.5),
+    )
+}
+
+/// Computes the target logical window size `(width_dip, height_dip)` matching `launcher_rects`
+/// on `monitor` so `Host::try_create` allocates the HWND and DX12 SwapChain at exact target
+/// dimensions on the first frame without a follow-up resize.
+pub(super) fn launcher_initial_size_dip(
+    monitor: MonitorMetrics,
+    pill_height: f32,
+    fullscreen: bool,
+) -> (f32, f32) {
+    let (outer_rect, _) = launcher_rects(monitor, pill_height, fullscreen);
+    let scale = monitor.scale.max(0.5);
+    (
+        (outer_rect.width() as f32 / scale).max(1.0),
+        (outer_rect.height() as f32 / scale).max(1.0),
     )
 }
 
@@ -259,7 +278,11 @@ impl AppsLauncherController {
     }
 
     /// Invoked by Rune's `on_window_released` hook right before `Host::release()` tears down the
-    /// hidden Win32 HWND + DX12 SwapChain (0 VRAM & 0 FPS while closed).
+    /// hidden Win32 HWND + DX12 SwapChain (0 SwapChain VRAM & 0 FPS while closed).
+    ///
+    /// Retains the warm priority `MipmapIconHandle`s in `self.session_icons` (instead of clearing
+    /// them) so their `icon_id` stays alive inside the shared cross-window `SharedOpticalCache`,
+    /// giving 100% GPU texture cache hits and 0 mipmap uploads when Launchpad reopens.
     pub fn on_hwnd_released(&mut self, runtime: &ShellRuntime) {
         let _stage = enter_ui_stage(UiStage::WindowLifecycle);
         let old_hwnd = self.hwnd;
@@ -277,12 +300,15 @@ impl AppsLauncherController {
         self.surface_subclass = None;
         self.hwnd = 0;
         self.window_handle = None;
-        if let Ok(mut session) = self.session_icons.lock() {
-            session.clear();
-            session.shrink_to_fit();
+        let _ = retain_warm_session_icons(
+            &self.session_icons,
+            &self.warm_priority_ids,
+            APPS_LAUNCHER_WARM_GPU_ICONS,
+        );
+        if self.warm_priority_ids.len() > APPS_LAUNCHER_WARM_GPU_ICONS {
+            self.warm_priority_ids.truncate(APPS_LAUNCHER_WARM_GPU_ICONS);
+            self.warm_priority_ids.shrink_to_fit();
         }
-        self.warm_priority_ids.clear();
-        self.warm_priority_ids.shrink_to_fit();
         if old_hwnd != 0 {
             runtime.set_apps_launcher_hwnd(0);
             runtime.unregister_own_hwnd(old_hwnd);
@@ -291,21 +317,26 @@ impl AppsLauncherController {
     }
 
     /// Releases any lingering Apps Launcher GPU surface (`WindowHandle` / HWND / DX12 SwapChain)
-    /// and cached GPU session icon handles once the launcher has been closed and idle.
+    /// and gently trims offscreen cached GPU session icon handles down to Page 1 + folder previews
+    /// (`APPS_LAUNCHER_IDLE_WARM_GPU_ICONS`) once the launcher has been closed and idle for 60s.
     ///
     /// Strictly refuses to release while open, playing a close animation, or awaiting initial
     /// window creation (`pending_open`). Returns `true` if any live window/session resource was
-    /// released.
+    /// released or trimmed.
     pub fn release_idle_gpu_resources(&mut self, runtime: &ShellRuntime) -> bool {
         if self.is_open || self.closing_anim || self.pending_open {
             return false;
         }
-        let has_session_icons = self
+        let excess_session_icons = self
             .session_icons
             .lock()
-            .is_ok_and(|session| !session.is_empty());
-        let has_warm_ids = !self.warm_priority_ids.is_empty();
-        if self.window_handle.is_none() && self.hwnd == 0 && !has_session_icons && !has_warm_ids {
+            .is_ok_and(|session| session.len() > APPS_LAUNCHER_IDLE_WARM_GPU_ICONS);
+        let excess_warm_ids = self.warm_priority_ids.len() > APPS_LAUNCHER_IDLE_WARM_GPU_ICONS;
+        if self.window_handle.is_none()
+            && self.hwnd == 0
+            && !excess_session_icons
+            && !excess_warm_ids
+        {
             return false;
         }
         let _stage = enter_ui_stage(UiStage::WindowLifecycle);
@@ -314,12 +345,16 @@ impl AppsLauncherController {
         } else if self.hwnd != 0 {
             runtime.hide_apps_launcher_window();
         }
-        if let Ok(mut session) = self.session_icons.lock() {
-            session.clear();
-            session.shrink_to_fit();
+        let _ = retain_warm_session_icons(
+            &self.session_icons,
+            &self.warm_priority_ids,
+            APPS_LAUNCHER_IDLE_WARM_GPU_ICONS,
+        );
+        if self.warm_priority_ids.len() > APPS_LAUNCHER_IDLE_WARM_GPU_ICONS {
+            self.warm_priority_ids
+                .truncate(APPS_LAUNCHER_IDLE_WARM_GPU_ICONS);
+            self.warm_priority_ids.shrink_to_fit();
         }
-        self.warm_priority_ids.clear();
-        self.warm_priority_ids.shrink_to_fit();
         true
     }
 
@@ -344,10 +379,14 @@ impl AppsLauncherController {
         let pill_h = runtime.current_dock_pill_height_dip();
         if self.hwnd == 0 {
             let (outer_rect, _) = launcher_rects(mon, pill_h, self.fullscreen);
+            let size_dip = launcher_initial_size_dip(mon, pill_h, self.fullscreen);
             self.pending_open = true;
             self.pending_reveal_focus = false;
             self.set_open_state(true);
-            runtime.open_apps_launcher_window_at((outer_rect.left, outer_rect.top));
+            runtime.open_apps_launcher_window_with_geometry(
+                (outer_rect.left, outer_rect.top),
+                size_dip,
+            );
             return;
         }
         // Prepare geometry, DPI sync, and HostBackdrop while the HWND is STILL hidden (`WS_VISIBLE == 0`),
@@ -468,9 +507,19 @@ impl AppsLauncherController {
         if let Some(sub) = self.focus_subclass.as_ref() {
             sub.set_enabled(false);
         }
-        let already_positioned =
-            !keep_visible_while_cloaked && !needs_dpi_sync && get_window_rect_px(self.hwnd) == Some(outer_rect);
-        if !already_positioned {
+        let already_positioned = !needs_dpi_sync && get_window_rect_px(self.hwnd) == Some(outer_rect);
+        if already_positioned {
+            if keep_visible_while_cloaked {
+                // `configure_spotlight_window` stripped `WS_VISIBLE`; restore `WS_VISIBLE` and
+                // topmost Z-order while DWM cloak holds WITHOUT sending `notify_window_geometry_sync`
+                // because exact physical dimensions and DPI already match the newly created SwapChain.
+                let _reposition_guard = RepositionGuard::enter(self.hwnd);
+                if let Err(err) = position_overlay_window_cloaked(self.hwnd, outer_rect) {
+                    eprintln!("[shell-app] AppsLauncher position_overlay_window failed: {err}");
+                    return;
+                }
+            }
+        } else {
             // Position and size atomically under `RepositionGuard` while hidden or DWM-cloaked WITHOUT
             // `WindowHandle::resize_instant` (which clamps to `rcWork` and clips the bottom strip in
             // fullscreen mode), then synchronize winit/Rune DPI & swapchain dimensions before Frame 0.

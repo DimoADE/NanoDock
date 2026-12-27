@@ -201,6 +201,12 @@ impl ShellRuntime {
                 s.tiled_sidebar = tiled_sidebar;
             });
         }
+        if let Some(wset) = std::sync::OnceLock::get(&self.windows.widget_settings) {
+            wset.update(move |s, tx| {
+                tx.set_font_families(font, "Consolas");
+                s.tiled_sidebar = tiled_sidebar;
+            });
+        }
         crate::app::core_hooks::sync_surface_style(dock_surface_style);
         self.sync_shot_appearance();
         if let Some(cb) = self

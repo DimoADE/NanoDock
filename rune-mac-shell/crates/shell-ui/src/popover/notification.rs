@@ -382,12 +382,12 @@ fn render_notification_group_header(
         .child(
             text(grp.app_name)
                 .font(TextStyle::new(12.5, 620.0))
-                .color(fg_primary(true))
+                .color(fg_primary(p.dark))
                 .truncate()
                 .min_w(0.0)
                 .motion(Spring::NONE),
         )
-        .child(icon(arrow, 10.0).color(fg_secondary(true)));
+        .child(icon(arrow, 10.0).color(fg_secondary(p.dark)));
     let grp_header = row()
         .w_full()
         .h(NC_GROUP_HEADER_HEIGHT_DIP)
@@ -405,7 +405,7 @@ fn render_notification_group_header(
             .center()
             .radius(10.0)
             .fill(Color::TRANSPARENT)
-            .hover(popover_hover_fill(true))
+            .hover(popover_hover_fill(p.dark))
             .press(p.pill_press)
             .hit()
             .on_press(move |state: &mut PopoverState| {
@@ -428,7 +428,7 @@ fn render_notification_group_header(
             })
             .child(
                 icon(&NC_DISMISS_X_ICON, 16.0)
-                    .color(fg_secondary(true))
+                    .color(fg_secondary(p.dark))
                     .motion(Spring::NONE),
             ),
     )

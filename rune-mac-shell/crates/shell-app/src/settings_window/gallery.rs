@@ -169,3 +169,107 @@ pub(crate) fn gallery_spec(
         .options(standalone::options(runtime, SIZE, (990., 500.), visible, 0))
         .boxed()
 }
+
+#[cfg(feature = "feat-widgets")]
+pub(crate) fn dispatch_gallery_island_account_action(
+    runtime: &std::sync::Arc<crate::state::ShellRuntime>,
+    action: shell_ui::popover::gallery_island::GalleryIslandAction,
+) -> Option<String> {
+    use nano_i18n::AppUserError;
+    use shell_ui::popover::gallery_island::GalleryIslandAction;
+    use std::time::Duration;
+
+    let rt = std::sync::Arc::clone(runtime);
+    let run = move || {
+        let locale = rt.locale();
+        let feedback = match action {
+            GalleryIslandAction::UpsertMailAccount { config, password } => {
+                match rt.island_upsert_mail_account(config, password) {
+                    Ok(()) => Some(AppUserError::IslandMailAccountSaved.localize(locale)),
+                    Err(e) => Some(e),
+                }
+            }
+            GalleryIslandAction::DeleteMailAccount(id) => {
+                rt.island_delete_mail_account(&id);
+                Some(AppUserError::IslandMailAccountRemoved.localize(locale))
+            }
+            GalleryIslandAction::SyncMailNow => {
+                rt.island_sync_mail_now();
+                Some(AppUserError::IslandMailSyncTriggered.localize(locale))
+            }
+            GalleryIslandAction::UpsertCalendarAccount {
+                account_id,
+                label,
+                provider,
+                endpoint_url,
+                username,
+                password,
+            } => match rt.island_upsert_calendar_account(
+                account_id,
+                label,
+                provider,
+                endpoint_url,
+                username,
+                password,
+            ) {
+                Ok(()) => Some(AppUserError::IslandCalendarAccountSaved.localize(locale)),
+                Err(e) => Some(e),
+            },
+            GalleryIslandAction::DeleteCalendarAccount(id) => {
+                rt.island_delete_calendar_account(&id);
+                Some(AppUserError::IslandCalendarAccountRemoved.localize(locale))
+            }
+            GalleryIslandAction::SyncCalendarNow => {
+                rt.island_sync_calendar_now();
+                Some(AppUserError::IslandCalendarSyncTriggered.localize(locale))
+            }
+            GalleryIslandAction::UpsertAiAccount {
+                account_id,
+                label,
+                provider,
+                endpoint_url,
+                api_key,
+                pin_on_resident_bar,
+            } => match rt.island_upsert_ai_account(
+                account_id,
+                label,
+                provider,
+                endpoint_url,
+                api_key,
+                pin_on_resident_bar,
+            ) {
+                Ok(()) => Some(AppUserError::IslandAiAccountSaved.localize(locale)),
+                Err(e) => Some(e),
+            },
+            GalleryIslandAction::DeleteAiAccount(id) => {
+                rt.island_delete_ai_account(&id);
+                Some(AppUserError::IslandAiAccountRemoved.localize(locale))
+            }
+            GalleryIslandAction::SyncAiNow => {
+                rt.island_sync_ai_now();
+                Some(AppUserError::IslandAiSyncTriggered.localize(locale))
+            }
+            _ => None,
+        };
+        let mail_accounts = rt.island_mail_account_summaries();
+        let calendar_accounts = rt.island_calendar_account_summaries();
+        let ai_accounts = rt.island_ai_account_summaries();
+        if let Some(handle) = std::sync::OnceLock::get(&rt.windows.widget_gallery) {
+            handle.update(move |s, tx| {
+                s.island_studio.mail_accounts = mail_accounts;
+                s.island_studio.calendar_accounts = calendar_accounts;
+                s.island_studio.ai_accounts = ai_accounts;
+                s.island_studio.account_feedback = feedback;
+                tx.wake_after(Duration::ZERO);
+            });
+        }
+    };
+    if runtime.is_headless {
+        run();
+    } else {
+        let _ = std::thread::Builder::new()
+            .name("gallery-island-acct".into())
+            .spawn(run);
+    }
+    None
+}

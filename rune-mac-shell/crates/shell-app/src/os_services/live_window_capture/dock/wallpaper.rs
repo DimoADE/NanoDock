@@ -408,6 +408,16 @@ fn render_wallpaper_crop_bgra(
     Some(out)
 }
 
+fn transcoded_wallpaper_path() -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA")?;
+    let p = PathBuf::from(appdata)
+        .join("Microsoft")
+        .join("Windows")
+        .join("Themes")
+        .join("TranscodedWallpaper");
+    p.is_file().then_some(p)
+}
+
 /// Captures the wallpaper region beneath `target` into a default-usage BGRA8 GPU texture purely
 /// from `IDesktopWallpaper` / `SPI_GETDESKWALLPAPER` + WIC decode (never invoking `PrintWindow` on
 /// `Progman` / `SHELLDLL_DefView`, eliminating desktop icon flicker on minimize/close).
@@ -420,14 +430,29 @@ pub(super) fn capture_wallpaper_texture_if_changed(
     _desktop_hwnd: HWND,
     last_fingerprint: &mut Option<WallpaperFingerprint>,
 ) -> Result<Option<ID3D11Texture2D>, String> {
-    let spec = query_via_desktop_wallpaper_com(target)
+    let mut spec = query_via_desktop_wallpaper_com(target)
         .unwrap_or_else(|| query_via_spi_fallback(target));
+    let had_image_path = spec.path.is_some();
+    if spec.path.as_ref().is_none_or(|p| !p.is_file())
+        && let Some(fallback) = transcoded_wallpaper_path()
+    {
+        spec.path = Some(fallback);
+    }
     let fingerprint = wallpaper_fingerprint(&spec, target);
     if last_fingerprint.as_ref() == Some(&fingerprint) {
         return Ok(None);
     }
     // Decode into a local buffer (no static cache); dropped right after the GPU upload below.
-    let decoded = spec.path.as_deref().and_then(decode_wallpaper);
+    let decoded = spec.path.as_deref().and_then(decode_wallpaper).or_else(|| {
+        transcoded_wallpaper_path()
+            .filter(|fb| spec.path.as_ref() != Some(fb))
+            .and_then(|fb| decode_wallpaper(&fb))
+    });
+    if decoded.is_none() && (had_image_path || spec.path.is_some()) {
+        // Avoid silently uploading an opaque COLOR_DESKTOP black slab that would suppress
+        // HostBackdrop fallback when Windows Spotlight or a custom wallpaper cannot be decoded.
+        return Err("desktop wallpaper image decode failed".to_string());
+    }
     let img_ref = decoded
         .as_ref()
         .map(|(w, h, buf)| (*w, *h, buf.as_slice()));

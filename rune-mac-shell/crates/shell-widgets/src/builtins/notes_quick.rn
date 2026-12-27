@@ -2,7 +2,7 @@ pub fn manifest() {
     #{
         id: "notes_quick",
         name: "备忘录",
-        description: "闪念便签与灵感备忘，支持 NanoIsland 快速切换、新增与勾选短便签条",
+        description: "桌面直接新建、编辑、搜索、置顶与删除便签笔记",
         category: "productivity",
         icon: "note.text",
         accent_rgb: [255, 204, 0],
@@ -23,6 +23,10 @@ pub fn manifest() {
     }
 }
 
+fn kv_key(ctx, suffix) {
+    `nq_${ctx.instance_id}_${suffix}`
+}
+
 fn parse_uint(v, fallback) {
     let started = false;
     let acc = 0;
@@ -41,44 +45,56 @@ fn parse_uint(v, fallback) {
     if started { acc } else { fallback }
 }
 
-fn read_note_idx() {
-    match ::host::storage::get_str("note_idx") {
+fn read_note_idx(ctx) {
+    match ::host::storage::get_str(kv_key(ctx, "note_idx")) {
         Some(v) => parse_uint(v, 0) % 10000,
         None => 0,
     }
 }
 
-fn read_done_mask() {
-    match ::host::storage::get_str("done_mask") {
-        Some(v) => parse_uint(v, 0),
-        None => 0,
+fn ascii_lower(raw) {
+    let out = "";
+    for ch in raw.chars() {
+        let c = match ch {
+            'A' => 'a', 'B' => 'b', 'C' => 'c', 'D' => 'd', 'E' => 'e',
+            'F' => 'f', 'G' => 'g', 'H' => 'h', 'I' => 'i', 'J' => 'j',
+            'K' => 'k', 'L' => 'l', 'M' => 'm', 'N' => 'n', 'O' => 'o',
+            'P' => 'p', 'Q' => 'q', 'R' => 'r', 'S' => 's', 'T' => 't',
+            'U' => 'u', 'V' => 'v', 'W' => 'w', 'X' => 'x', 'Y' => 'y',
+            'Z' => 'z',
+            other => other,
+        };
+        out = `${out}${c}`;
     }
-}
-
-fn bit_for_index(idx) {
-    if idx == 0 { 1 }
-    else if idx == 1 { 2 }
-    else if idx == 2 { 4 }
-    else if idx == 3 { 8 }
-    else if idx == 4 { 16 }
-    else if idx == 5 { 32 }
-    else if idx == 6 { 64 }
-    else if idx == 7 { 128 }
-    else { 0 }
+    out
 }
 
 fn split_note_line(raw_line) {
     let untitled = ::host::i18n::tr("未命名笔记", "未命名筆記", "Untitled");
     let hint_body = ::host::i18n::tr(
-        "点击右键设置补充更多正文细节",
-        "點擊右鍵設定補充更多內文細節",
-        "Right-click to add details",
+        "点击编辑按钮补充正文细节",
+        "點擊編輯按鈕補充內文細節",
+        "Tap edit to add details",
     );
+    let clean_raw = raw_line.trim();
+    let done = false;
+    if clean_raw.starts_with("[x] ") || clean_raw.starts_with("[X] ") {
+        done = true;
+        let stripped = "";
+        let ci = 0;
+        for ch in clean_raw.chars() {
+            if ci >= 4 {
+                stripped = `${stripped}${ch}`;
+            }
+            ci += 1;
+        }
+        clean_raw = stripped.trim();
+    }
     let has_sep = false;
     let ttl = "";
     let body = "";
     let idx = 0;
-    for part in raw_line.split("|") {
+    for part in clean_raw.split("|") {
         if idx == 0 {
             ttl = part.trim();
         } else if idx == 1 {
@@ -92,11 +108,27 @@ fn split_note_line(raw_line) {
     if has_sep {
         let clean_t = if ttl.len() > 0 { `${ttl}` } else { untitled };
         let clean_b = if body.len() > 0 { `${body}` } else { hint_body };
-        [clean_t, clean_b]
+        #{ title: clean_t, body: clean_b, done: done }
     } else {
-        let clean = raw_line.trim();
-        [`${clean}`, hint_body]
+        #{ title: `${clean_raw}`, body: hint_body, done: done }
     }
+}
+
+fn serialize_notes(notes) {
+    let out = "";
+    let i = 0;
+    while i < notes.len() {
+        let n = notes[i];
+        let pfx = if n.done { "[x] " } else { "" };
+        let line = `${pfx}${n.title}|${n.body}`;
+        if out.len() == 0 {
+            out = line;
+        } else {
+            out = `${out}\n${line}`;
+        }
+        i += 1;
+    }
+    out
 }
 
 fn load_notes() {
@@ -108,57 +140,50 @@ fn load_notes() {
             if clean.len() > 0 {
                 list.push(split_note_line(clean));
             }
-            if list.len() >= 6 {
+            if list.len() >= 12 {
                 break;
             }
         }
     }
     if list.len() == 0 {
         list = [
-            [
-                ::host::i18n::tr("产品评审要点", "產品評審要點", "Design Review"),
-                ::host::i18n::tr(
+            #{
+                title: ::host::i18n::tr("产品评审要点", "產品評審要點", "Design Review"),
+                body: ::host::i18n::tr(
                     "对齐桌面小组件视觉叠放、流畅接替动画与拖拽手感。",
                     "對齊桌面小工具視覺疊放、流暢接替動畫與拖曳手感。",
                     "Smart Stack carousel, relay motion & drag.",
                 ),
-            ],
-            [
-                ::host::i18n::tr("本周迭代计划", "本週迭代計畫", "Sprint Plan"),
-                ::host::i18n::tr(
-                    "补齐备忘录组件，完善本地相册目录读取与预览性能优化。",
-                    "補齊備忘錄與本機相簿目錄讀取，最佳化預覽效能。",
-                    "Quick Notes & local photo folder support.",
+                done: false,
+            },
+            #{
+                title: ::host::i18n::tr("本周迭代计划", "本週迭代計畫", "Sprint Plan"),
+                body: ::host::i18n::tr(
+                    "直接在桌面小组件上新增、编辑和整理灵感便签。",
+                    "直接在桌面小工具上新增、編輯與整理靈感便籤。",
+                    "Direct add, edit & pin notes right on the widget.",
                 ),
-            ],
-            [
-                ::host::i18n::tr("生活灵感清单", "生活靈感清單", "Ideas List"),
-                ::host::i18n::tr(
+                done: false,
+            },
+            #{
+                title: ::host::i18n::tr("生活灵感清单", "生活靈感清單", "Ideas List"),
+                body: ::host::i18n::tr(
                     "周末整理书桌与摄影素材文件夹，挑选壁纸主题。",
                     "週末整理書桌與攝影素材資料夾，挑選桌布主題。",
                     "Organize workspace desk & wallpaper sets.",
                 ),
-            ],
-            [
-                ::host::i18n::tr("阅读摘录笔记", "閱讀摘錄筆記", "Reading Note"),
-                ::host::i18n::tr(
+                done: false,
+            },
+            #{
+                title: ::host::i18n::tr("阅读摘录笔记", "閱讀摘錄筆記", "Reading Note"),
+                body: ::host::i18n::tr(
                     "好的界面应当安静退后，把信息与操作自然交到用户手中。",
                     "好的介面應當安靜退後，把資訊與操作自然交到使用者手中。",
                     "Calm interfaces stay out of your way.",
                 ),
-            ],
+                done: false,
+            },
         ];
-    }
-
-    if let Some(extra_raw) = ::host::storage::get_str("extra_notes") {
-        if extra_raw.len() > 0 {
-            for line in extra_raw.split("\n") {
-                let clean = line.trim();
-                if clean.len() > 0 && list.len() < 8 {
-                    list.push(split_note_line(clean));
-                }
-            }
-        }
     }
     list
 }
@@ -175,91 +200,87 @@ fn resolve_folder_label(raw) {
     }
 }
 
-pub fn on_action(_ctx, slot_id) {
+fn parse_action_index(slot_id, prefix) {
+    if !slot_id.starts_with(prefix) {
+        return -1;
+    }
+    let rest = "";
+    let skip = prefix.len();
+    let idx = 0;
+    for ch in slot_id.chars() {
+        if idx >= skip {
+            rest = `${rest}${ch}`;
+        }
+        idx += 1;
+    }
+    parse_uint(rest, 999)
+}
+
+pub fn on_action(ctx, slot_id) {
     let notes = load_notes();
     let total = notes.len();
+    let cur_idx = if total > 0 { read_note_idx(ctx) % total } else { 0 };
+
     if slot_id == "next_note" {
-        let next = (read_note_idx() + 1) % 10000;
-        ::host::storage::set_str("note_idx", `${next}`);
+        if total > 0 {
+            ::host::storage::set_str(kv_key(ctx, "note_idx"), `${(cur_idx + 1) % total}`);
+        }
     } else if slot_id == "prev_note" {
-        let cur = read_note_idx() % total;
-        let prev = if cur == 0 { total - 1 } else { cur - 1 };
-        ::host::storage::set_str("note_idx", `${prev}`);
-    } else if slot_id == "select_0" {
-        ::host::storage::set_str("note_idx", "0");
-    } else if slot_id == "select_1" {
-        ::host::storage::set_str("note_idx", "1");
-    } else if slot_id == "select_2" {
-        ::host::storage::set_str("note_idx", "2");
-    } else if slot_id == "select_3" {
-        ::host::storage::set_str("note_idx", "3");
-    } else if slot_id == "toggle_done_cur" {
-        let active_idx = read_note_idx() % total;
-        let bit = bit_for_index(active_idx);
-        if bit > 0 {
-            let next_mask = read_done_mask() ^ bit;
-            ::host::storage::set_str("done_mask", `${next_mask}`);
+        if total > 0 {
+            let prev = if cur_idx == 0 { total - 1 } else { cur_idx - 1 };
+            ::host::storage::set_str(kv_key(ctx, "note_idx"), `${prev}`);
         }
-    } else if slot_id == "add_quick" {
-        let seq = match ::host::storage::get_str("quick_seq") {
-            Some(v) => parse_uint(v, 0) + 1,
-            None => 1,
-        };
-        ::host::storage::set_str("quick_seq", `${seq}`);
-        let new_ttl = if ::host::i18n::locale() == "en-US" {
-            `Flash Note #${seq}`
-        } else {
-            ::host::i18n::tr(`闪念便签 #${seq}`, `閃念便籤 #${seq}`, `Flash Note #${seq}`)
-        };
-        let new_body = ::host::i18n::tr(
-            "灵动岛快速记录 · 点击勾选完成",
-            "靈動島快速記錄 · 點擊勾選完成",
-            "Quick capture · Tap to check off",
-        );
-        let new_line = `${new_ttl}|${new_body}`;
-        let existing = match ::host::storage::get_str("extra_notes") {
-            Some(v) => v,
-            None => "",
-        };
-        let kept = [];
-        if existing.len() > 0 {
-            for line in existing.split("\n") {
-                let c = line.trim();
-                if c.len() > 0 {
-                    kept.push(`${c}`);
+    } else if slot_id == "add_quick" || slot_id == "add_note" {
+        ::host::actions::open_inline_editor("add_note", -1);
+    } else if slot_id == "edit_cur" {
+        ::host::actions::open_inline_editor("edit_note", cur_idx);
+    } else if slot_id == "search_note" {
+        ::host::actions::open_inline_editor("search_note", -1);
+    } else if slot_id == "clear_search" {
+        ::host::config::set("search_query", "");
+    } else if slot_id == "pin_cur" {
+        if cur_idx > 0 && cur_idx < total {
+            let picked = notes[cur_idx];
+            let reordered = [picked];
+            let i = 0;
+            while i < total {
+                if i != cur_idx {
+                    reordered.push(notes[i]);
                 }
+                i += 1;
             }
+            ::host::config::set("notes_list", serialize_notes(reordered));
+            ::host::storage::set_str(kv_key(ctx, "note_idx"), "0");
         }
-        kept.push(new_line);
-        let out = "";
-        let start = if kept.len() > 4 { kept.len() - 4 } else { 0 };
-        let i = start;
-        while i < kept.len() {
-            if out.len() == 0 {
-                out = `${kept[i]}`;
-            } else {
-                out = `${out}\n${kept[i]}`;
+    } else if slot_id == "del_cur" {
+        if total > 0 {
+            let kept = [];
+            let i = 0;
+            while i < total {
+                if i != cur_idx {
+                    kept.push(notes[i]);
+                }
+                i += 1;
             }
-            i += 1;
+            ::host::config::set("notes_list", serialize_notes(kept));
+            let next_i = if kept.len() == 0 { 0 } else if cur_idx >= kept.len() { kept.len() - 1 } else { cur_idx };
+            ::host::storage::set_str(kv_key(ctx, "note_idx"), `${next_i}`);
         }
-        ::host::storage::set_str("extra_notes", out);
-        let updated_total = load_notes().len();
-        if updated_total > 0 {
-            ::host::storage::set_str("note_idx", `${updated_total - 1}`);
+    } else if slot_id == "toggle_done_cur" {
+        if total > 0 {
+            notes[cur_idx].done = !notes[cur_idx].done;
+            ::host::config::set("notes_list", serialize_notes(notes));
         }
     } else {
-        let bit = if slot_id == "toggle_done_0" { 1 }
-        else if slot_id == "toggle_done_1" { 2 }
-        else if slot_id == "toggle_done_2" { 4 }
-        else if slot_id == "toggle_done_3" { 8 }
-        else if slot_id == "toggle_done_4" { 16 }
-        else if slot_id == "toggle_done_5" { 32 }
-        else if slot_id == "toggle_done_6" { 64 }
-        else if slot_id == "toggle_done_7" { 128 }
-        else { 0 };
-        if bit > 0 {
-            let next_mask = read_done_mask() ^ bit;
-            ::host::storage::set_str("done_mask", `${next_mask}`);
+        let sel = parse_action_index(slot_id, "select_");
+        if sel >= 0 && sel < total {
+            ::host::storage::set_str(kv_key(ctx, "note_idx"), `${sel}`);
+            return;
+        }
+        let tog = parse_action_index(slot_id, "toggle_done_");
+        if tog >= 0 && tog < total {
+            notes[tog].done = !notes[tog].done;
+            ::host::config::set("notes_list", serialize_notes(notes));
         }
     }
 }
@@ -267,23 +288,49 @@ pub fn on_action(_ctx, slot_id) {
 pub fn render(ctx) {
     let folder = resolve_folder_label(::host::config::get("folder_name", "__quick__"));
     let view_mode = ::host::config::get("view_mode", "list");
-    let notes = load_notes();
+    let query = ::host::config::get("search_query", "").trim();
+    let query_l = ascii_lower(query);
+    let all_notes = load_notes();
+
+    let notes = [];
+    let orig_indices = [];
+    let fi = 0;
+    while fi < all_notes.len() {
+        let n = all_notes[fi];
+        let matched = query_l.len() == 0
+            || ascii_lower(n.title).contains(query_l)
+            || ascii_lower(n.body).contains(query_l);
+        if matched {
+            notes.push(n);
+            orig_indices.push(fi);
+        }
+        fi += 1;
+    }
+    if notes.len() == 0 {
+        notes = all_notes;
+        orig_indices = [];
+        let oi = 0;
+        while oi < notes.len() {
+            orig_indices.push(oi);
+            oi += 1;
+        }
+    }
+
     let total = notes.len();
-    let active_idx = read_note_idx() % total;
+    let active_idx = read_note_idx(ctx) % total;
     let active = notes[active_idx];
-    let active_title = active[0];
-    let active_body = active[1];
-    let done_mask = read_done_mask();
+    let active_title = active.title;
+    let active_body = active.body;
+    let active_done = active.done;
 
     let done_count = 0;
     let di = 0;
     while di < total {
-        if (done_mask & bit_for_index(di)) != 0 {
+        if notes[di].done {
             done_count += 1;
         }
         di += 1;
     }
-    let active_done = (done_mask & bit_for_index(active_idx)) != 0;
     let done_01 = if total > 0 { (done_count as f64) / (total as f64) } else { 0.0 };
 
     let count_lbl = if ctx.locale == "en-US" {
@@ -291,8 +338,7 @@ pub fn render(ctx) {
     } else {
         `${total} ${::host::i18n::tr("条", "則", "")}`
     };
-    let next_lbl = ::host::i18n::tr("下一条", "下一則", "Next");
-    let add_lbl = ::host::i18n::tr("闪念", "閃念", "New");
+    let add_lbl = ::host::i18n::tr("新建", "新建", "New");
     let cur_check_icon = if active_done { "checkmark.circle.fill" } else { "circle" };
     let cur_check_role = if active_done { "positive" } else { "warning" };
 
@@ -322,7 +368,7 @@ pub fn render(ctx) {
                 ui::ring("rg", done_01, 26.0, "warning", #{ stroke: 3.0 }),
                 ui::text("cnt", `${done_count}/${total}`, "micro", 11.0, #{ role: "primary", bold: true, tabular: true }),
                 ui::spacer("sp", 2.0),
-                ui::button("add", "", "add_quick", "warning", #{ symbol: "plus", min_w: 26.0, min_h: 26.0 }),
+                ui::button("add", "", "add_note", "warning", #{ symbol: "plus", min_w: 26.0, min_h: 26.0 }),
                 ui::button("nxt", "", "next_note", "secondary", #{ symbol: "arrow.clockwise", min_w: 26.0, min_h: 26.0 }),
             ]),
         );
@@ -342,7 +388,7 @@ pub fn render(ctx) {
                 ]),
                 ui::row("bot", 5.0, 0.0, "center", [
                     ui::button("chk", "", "toggle_done_cur", cur_check_role, #{ symbol: cur_check_icon, min_w: 24.0, min_h: 24.0 }),
-                    ui::button("add", "", "add_quick", "warning", #{ symbol: "plus", min_w: 24.0, min_h: 24.0 }),
+                    ui::button("add", "", "add_note", "warning", #{ symbol: "plus", min_w: 24.0, min_h: 24.0 }),
                     ui::button("nxt", "", "next_note", "secondary", #{ symbol: "arrow.clockwise", min_w: 24.0, min_h: 24.0 }),
                     ui::spacer("sp2", 2.0),
                     ui::text("st", `${done_count}/${total}`, "micro", 11.0, #{ role: "secondary", tabular: true }),
@@ -358,7 +404,7 @@ pub fn render(ctx) {
                 ui::text("f", folder, "headline", 13.5, #{ role: "warning", bold: true, max_lines: 1 }),
                 ui::spacer("sp", 4.0),
                 ui::badge("cnt", `${done_count}/${total}`, None, "warning"),
-                ui::button("add", add_lbl, "add_quick", "warning", #{ symbol: "plus", min_h: 24.0 }),
+                ui::button("add", add_lbl, "add_note", "warning", #{ symbol: "plus", min_h: 24.0 }),
                 ui::button("nxt", "", "next_note", "secondary", #{ symbol: "arrow.clockwise", min_w: 26.0, min_h: 24.0 }),
             ]),
             ui::section(
@@ -379,8 +425,8 @@ pub fn render(ctx) {
         while k < show_lim {
             let pos = (active_idx + k) % total;
             let item = notes[pos];
-            let checked = (done_mask & bit_for_index(pos)) != 0;
-            ie_rows.push(ui::toggle(`it_${k}`, item[0], checked, `toggle_done_${pos}`));
+            let orig = orig_indices[pos];
+            ie_rows.push(ui::toggle(`it_${k}`, item.title, item.done, `toggle_done_${orig}`));
             k += 1;
         }
         return ui::tree(
@@ -429,47 +475,66 @@ pub fn render(ctx) {
             300,
             0.78,
             ui::col("sm", 5.0, 14.0, "stretch", [
-                ui::row("hdr", 5.0, 0.0, "center", [
+                ui::row("hdr", 4.0, 0.0, "center", [
                     ui::icon("i", "note.text", 14.0, "warning"),
                     ui::text("f", folder, "caption", 12.0, #{ role: "warning", bold: true, max_lines: 1 }),
-                    ui::spacer("sp", 4.0),
-                    ui::button("nxt", "", "next_note", "warning", "arrow.clockwise"),
+                    ui::spacer("sp", 2.0),
+                    ui::button("add", "", "add_note", "warning", #{ symbol: "plus", min_w: 22.0, min_h: 22.0 }),
+                    ui::button("edt", "", "edit_cur", "secondary", #{ symbol: "slider.horizontal.3", min_w: 22.0, min_h: 22.0 }),
                 ]),
                 ui::divider("div"),
                 ui::text("ttl", active_title, "headline", 13.5, #{ role: "primary", bold: true, max_lines: 2 }),
                 ui::text("bdy", active_body, "caption", 11.5, #{ role: "secondary", max_lines: 3 }),
                 ui::spacer("sp_s", 0.0),
-                ui::text("idx", `${active_idx + 1} / ${total}`, "micro", 11.0, #{ role: "tertiary", tabular: true }),
+                ui::row("foot", 4.0, 0.0, "center", [
+                    ui::text("idx", `${active_idx + 1}/${total}`, "micro", 11.0, #{ role: "tertiary", tabular: true }),
+                    ui::spacer("fsp", 2.0),
+                    ui::button("del", "", "del_cur", "critical", #{ symbol: "trash", min_w: 22.0, min_h: 22.0 }),
+                    ui::button("nxt", "", "next_note", "secondary", #{ symbol: "forward.fill", min_w: 22.0, min_h: 22.0 }),
+                ]),
             ]),
         );
     }
 
     if ctx.size == "large" {
         let rows = [
-            ui::row("hdr", 6.0, 0.0, "center", [
+            ui::row("hdr", 5.0, 0.0, "center", [
                 ui::icon("i", "note.text", 16.0, "warning"),
                 ui::text("f", folder, "headline", 14.5, #{ role: "warning", bold: true, max_lines: 1 }),
-                ui::spacer("sp", 8.0),
                 ui::badge("cnt", count_lbl, None, "warning"),
-                ui::button("add", add_lbl, "add_quick", "secondary", "plus"),
-                ui::button("nxt", next_lbl, "next_note", "warning", "arrow.clockwise"),
+                ui::spacer("sp", 4.0),
+                ui::button("srch", "", "search_note", if query.len() > 0 { "warning" } else { "secondary" }, #{ symbol: "magnifyingglass", min_w: 26.0, min_h: 26.0 }),
+                ui::button("add", add_lbl, "add_note", "warning", #{ symbol: "plus", min_h: 26.0 }),
             ]),
-            ui::section("feat", 8.0, 10.0, "platter", ui::col("fc", 4.0, 0.0, "start", [
-                ui::row("fh", 5.0, 0.0, "center", [
-                    ui::icon("pi", "pin", 12.0, "warning"),
-                    ui::text("ft", active_title, "headline", 14.0, #{ role: "primary", bold: true, max_lines: 1 }),
-                ]),
-                ui::text("fb", active_body, "caption", 12.0, #{ role: "secondary", max_lines: 2 }),
-            ])),
-            ui::divider("div"),
         ];
-        let limit = if total < 4 { total } else { 4 };
-        let i = 0;
+        if query.len() > 0 {
+            rows.push(ui::row("qbar", 6.0, 0.0, "center", [
+                ui::text("qt", `${::host::i18n::tr("搜索", "搜尋", "Search")}: ${query}`, "micro", 11.0, "warning"),
+                ui::spacer("qsp", 4.0),
+                ui::button("qclr", ::host::i18n::tr("清除", "清除", "Clear"), "clear_search", "secondary", #{ min_h: 22.0 }),
+            ]));
+        }
+        rows.push(ui::section("feat", 8.0, 10.0, "platter", ui::col("fc", 4.0, 0.0, "stretch", [
+            ui::row("fh", 5.0, 0.0, "center", [
+                ui::icon("pi", "pin", 12.0, "warning"),
+                ui::text("ft", active_title, "headline", 14.0, #{ role: "primary", bold: true, max_lines: 1 }),
+                ui::spacer("fsp", 4.0),
+                ui::button("pin", "", "pin_cur", "secondary", #{ symbol: "pin", min_w: 24.0, min_h: 24.0 }),
+                ui::button("edt", "", "edit_cur", "secondary", #{ symbol: "slider.horizontal.3", min_w: 24.0, min_h: 24.0 }),
+                ui::button("del", "", "del_cur", "critical", #{ symbol: "trash", min_w: 24.0, min_h: 24.0 }),
+            ]),
+            ui::text("fb", active_body, "caption", 12.0, #{ role: "secondary", max_lines: 2 }),
+        ])));
+        rows.push(ui::divider("div"));
+        let page_start = if active_idx >= 4 { active_idx - 3 } else { 0 };
+        let limit = if page_start + 4 < total { page_start + 4 } else { total };
+        let i = page_start;
         while i < limit {
             let item = notes[i];
+            let orig = orig_indices[i];
             let is_cur = i == active_idx;
             let sym = if is_cur { "pin" } else { "note.text" };
-            rows.push(ui::button(`n${i}`, item[0], `select_${i}`, if is_cur { "warning" } else { "secondary" }, sym));
+            rows.push(ui::button(`n${i}`, item.title, `select_${orig}`, if is_cur { "warning" } else { "secondary" }, sym));
             i += 1;
         }
         rows.push(ui::spacer("sp_lg", 0.0));
@@ -477,7 +542,7 @@ pub fn render(ctx) {
             ui::glass_bg(),
             300,
             0.84,
-            ui::col("lg", 8.0, 14.0, "stretch", rows),
+            ui::col("lg", 7.0, 14.0, "stretch", rows),
         );
     }
 
@@ -487,12 +552,15 @@ pub fn render(ctx) {
             300,
             0.82,
             ui::col("mp", 6.0, 14.0, "stretch", [
-                ui::row("hdr", 6.0, 0.0, "center", [
+                ui::row("hdr", 5.0, 0.0, "center", [
                     ui::icon("i", "note.text", 15.0, "warning"),
                     ui::text("f", folder, "headline", 13.5, #{ role: "warning", bold: true, max_lines: 1 }),
-                    ui::spacer("sp", 8.0),
                     ui::badge("idx", `${active_idx + 1}/${total}`, None, "warning"),
-                    ui::button("nxt", next_lbl, "next_note", "warning", "arrow.clockwise"),
+                    ui::spacer("sp", 4.0),
+                    ui::button("add", "", "add_note", "warning", #{ symbol: "plus", min_w: 24.0, min_h: 24.0 }),
+                    ui::button("edt", "", "edit_cur", "secondary", #{ symbol: "slider.horizontal.3", min_w: 24.0, min_h: 24.0 }),
+                    ui::button("del", "", "del_cur", "critical", #{ symbol: "trash", min_w: 24.0, min_h: 24.0 }),
+                    ui::button("nxt", "", "next_note", "secondary", #{ symbol: "forward.fill", min_w: 24.0, min_h: 24.0 }),
                 ]),
                 ui::section("pin", 8.0, 10.0, "platter", ui::col("pc", 4.0, 0.0, "start", [
                     ui::text("pt", active_title, "headline", 14.0, #{ role: "primary", bold: true, max_lines: 1 }),
@@ -504,12 +572,16 @@ pub fn render(ctx) {
     }
 
     let med_rows = [
-        ui::row("hdr", 6.0, 0.0, "center", [
+        ui::row("hdr", 4.0, 0.0, "center", [
             ui::icon("i", "note.text", 15.0, "warning"),
             ui::text("f", folder, "headline", 13.5, #{ role: "warning", bold: true, max_lines: 1 }),
-            ui::spacer("sp", 8.0),
-            ui::text("cnt", count_lbl, "caption", 11.5, #{ role: "secondary", tabular: true }),
-            ui::button("nxt", next_lbl, "next_note", "warning", "arrow.clockwise"),
+            ui::text("cnt", count_lbl, "caption", 11.0, #{ role: "secondary", tabular: true }),
+            ui::spacer("sp", 4.0),
+            ui::button("srch", "", "search_note", if query.len() > 0 { "warning" } else { "secondary" }, #{ symbol: "magnifyingglass", min_w: 24.0, min_h: 24.0 }),
+            ui::button("add", "", "add_note", "warning", #{ symbol: "plus", min_w: 24.0, min_h: 24.0 }),
+            ui::button("edt", "", "edit_cur", "secondary", #{ symbol: "slider.horizontal.3", min_w: 24.0, min_h: 24.0 }),
+            ui::button("del", "", "del_cur", "critical", #{ symbol: "trash", min_w: 24.0, min_h: 24.0 }),
+            ui::button("nxt", "", "next_note", "secondary", #{ symbol: "forward.fill", min_w: 24.0, min_h: 24.0 }),
         ]),
         ui::divider("div"),
     ];
@@ -532,11 +604,11 @@ pub fn render(ctx) {
                         11.5,
                         if is_cur { "warning" } else { "tertiary" },
                     ),
-                    ui::text(`rt${mk}`, item[0], "body", 12.5, #{ role: "primary", bold: is_cur, max_lines: 1 }),
+                    ui::text(`rt${mk}`, item.title, "body", 12.5, #{ role: "primary", bold: is_cur, max_lines: 1 }),
                     ui::spacer(`rs${mk}`, 4.0),
                     ui::text(`rn${mk}`, `${note_pos + 1}/${total}`, "micro", 11.0, #{ role: "tertiary", tabular: true }),
                 ]),
-                ui::text(`rb${mk}`, item[1], "caption", 11.5, #{ role: "secondary", max_lines: 1 }),
+                ui::text(`rb${mk}`, item.body, "caption", 11.5, #{ role: "secondary", max_lines: 1 }),
             ]),
         ));
         mk += 1;

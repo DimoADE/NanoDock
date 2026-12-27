@@ -13,8 +13,12 @@ pub fn manifest() {
     }
 }
 
-fn read_idx() {
-    match ::host::storage::get_str("mem_idx") {
+fn kv_key(ctx, suffix) {
+    `pm_${ctx.instance_id}_${suffix}`
+}
+
+fn read_idx(ctx) {
+    match ::host::storage::get_str(kv_key(ctx, "mem_idx")) {
         Some(v) => {
             let started = false;
             let acc = 0;
@@ -48,13 +52,13 @@ fn base_idx_for_theme(theme) {
     }
 }
 
-pub fn on_action(_ctx, slot_id) {
+pub fn on_action(ctx, slot_id) {
     if slot_id == "next_memory" {
-        let next = (read_idx() + 1) % 10000;
-        ::host::storage::set_str("mem_idx", `${next}`);
+        let next = (read_idx(ctx) + 1) % 10000;
+        ::host::storage::set_str(kv_key(ctx, "mem_idx"), `${next}`);
     } else if slot_id == "prev_memory" {
-        let prev = (read_idx() + 9999) % 10000;
-        ::host::storage::set_str("mem_idx", `${prev}`);
+        let prev = (read_idx(ctx) + 9999) % 10000;
+        ::host::storage::set_str(kv_key(ctx, "mem_idx"), `${prev}`);
     }
 }
 
@@ -63,7 +67,7 @@ pub fn render(ctx) {
     let cfg_caption = ::host::config::get("caption", "");
     let show_caption = ::host::config::get_bool("show_caption", true);
     let interval_secs = ::host::config::get_int("interval_secs", 180);
-    let offset = read_idx();
+    let offset = read_idx(ctx);
     let photos = ::host::photos::list();
 
     let is_small = ctx.size == "small";
@@ -99,13 +103,17 @@ pub fn render(ctx) {
         };
         let sub = `${item.date} · ${pick + 1}/${total}`;
 
+        let top_row = [
+            ui::icon("ico", "photo", 15.0, "on_color"),
+            ui::text("tag", header_tag, "caption", 12.0, #{ role: "on_color", bold: true }),
+            ui::spacer("sp", 4.0),
+        ];
+        if !is_small && total > 1 {
+            top_row.push(ui::button("prv", "", "prev_memory", "on_color", #{ symbol: "backward.fill", min_w: 24.0, min_h: 24.0 }));
+        }
+        top_row.push(ui::button("nxt", next_lbl, "next_memory", "on_color", "forward.fill"));
         let rows = [
-            ui::row("top", 6.0, 0.0, "center", [
-                ui::icon("ico", "photo", 15.0, "on_color"),
-                ui::text("tag", header_tag, "caption", 12.0, #{ role: "on_color", bold: true }),
-                ui::spacer("sp", 4.0),
-                ui::button("nxt", next_lbl, "next_memory", "on_color", "arrow.clockwise"),
-            ]),
+            ui::row("top", 6.0, 0.0, "center", top_row),
             ui::spacer("mid", 0.0),
         ];
         if show_caption {

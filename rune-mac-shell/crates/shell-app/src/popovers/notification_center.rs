@@ -36,6 +36,7 @@ pub fn build_notification_center_state(runtime: &ShellRuntime) -> NotificationCe
         .telemetry.last_notifications
         .read()
         .unwrap_or_else(|e| e.into_inner());
+    let fallback_ctx = runtime.notification_icon_fallback_context();
     let items = snap
         .items
         .iter()
@@ -55,7 +56,7 @@ pub fn build_notification_center_state(runtime: &ShellRuntime) -> NotificationCe
                     format!("app:{group_key}")
                 };
                 (key, Some(img))
-            } else if let Some(fallback) = runtime.resolve_notification_fallback_icon(n) {
+            } else if let Some(fallback) = fallback_ctx.resolve_fallback_icon(n) {
                 (format!("app:{group_key}"), Some(fallback))
             } else {
                 let semantic_key = if !n.app_id.trim().is_empty() {

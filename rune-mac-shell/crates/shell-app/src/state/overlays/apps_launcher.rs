@@ -1,5 +1,6 @@
 //! Apps Launcher window handle coordination, toggling, idle icon trim, and recent-launch history.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune::AppHandle;
@@ -8,6 +9,11 @@ use shell_win32::{AppsRecentRecord, MonitorMetrics};
 
 use crate::state::runtime::{AppsLauncherToggleFn, ShellRuntime, SurfaceWakeFn};
 use crate::watchdog::monotonic_now_ms;
+
+thread_local! {
+    static IN_APPS_LAUNCHER_UPDATE: Cell<bool> = const { Cell::new(false) };
+    static PENDING_APPS_LAUNCHER_TX_RESIZE: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
+}
 
 static LAUNCHPAD_LAYOUT_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -23,8 +29,9 @@ pub(crate) fn bump_launchpad_layout_cache_epoch() {
     LAUNCHPAD_LAYOUT_CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
 }
 
-/// Keep the most recently used launcher tiles warm for quick reopens.
-pub const APPS_LAUNCHER_IDLE_RETAIN_ICONS: usize = 16;
+/// Keep the first two pages and common folder preview tiles warm in RAM across 60s idle trims
+/// so reopening Launchpad after idle never falls back to cold disk/COM hydration.
+pub const APPS_LAUNCHER_IDLE_RETAIN_ICONS: usize = 80;
 pub const APPS_LAUNCHER_IDLE_TRIM_DELAY_MS: u64 = 60_000;
 
 impl ShellRuntime {
@@ -259,7 +266,25 @@ impl ShellRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some(h) = handle {
-            h.update(move |state, _| f(state));
+            h.update(move |state, tx| {
+                struct UpdateScopeGuard {
+                    prev: bool,
+                }
+                impl Drop for UpdateScopeGuard {
+                    fn drop(&mut self) {
+                        IN_APPS_LAUNCHER_UPDATE.with(|cell| cell.set(self.prev));
+                    }
+                }
+                let prev = IN_APPS_LAUNCHER_UPDATE.with(|cell| cell.replace(true));
+                let _guard = UpdateScopeGuard { prev };
+                if !prev {
+                    PENDING_APPS_LAUNCHER_TX_RESIZE.with(|cell| cell.set(None));
+                }
+                f(state);
+                if let Some(size_dip) = PENDING_APPS_LAUNCHER_TX_RESIZE.with(|cell| cell.take()) {
+                    tx.resize_window_instant(size_dip);
+                }
+            });
         }
     }
 
@@ -287,6 +312,33 @@ impl ShellRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
         {
+            h.set_position(pos_px);
+            h.show();
+        }
+    }
+
+    /// Synchronizes the target logical window size (`Tx::resize_window_instant`) and physical
+    /// origin (`AppHandle::set_position`) BEFORE `AppHandle::show()` creates the lazily allocated
+    /// HWND + DX12 SwapChain, eliminating the cold double SwapChain resize when opening fullscreen
+    /// Launchpad or switching between Floating Start Menu and Fullscreen Launchpad.
+    pub fn open_apps_launcher_window_with_geometry(
+        &self,
+        pos_px: (i32, i32),
+        size_dip: (f32, f32),
+    ) {
+        if let Some(h) = self
+            .windows.apps_launcher_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            if IN_APPS_LAUNCHER_UPDATE.with(Cell::get) {
+                PENDING_APPS_LAUNCHER_TX_RESIZE.with(|cell| cell.set(Some(size_dip)));
+            } else {
+                h.update(move |_, tx| {
+                    tx.resize_window_instant(size_dip);
+                });
+            }
             h.set_position(pos_px);
             h.show();
         }

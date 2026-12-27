@@ -209,6 +209,13 @@ fn flush_to_edge_aligns_zero_gap_on_all_edges_while_preserving_floating_margins(
     let r_bot_dock = compute_island_window_rect_px(&bot_in);
     assert_eq!(r_bot_dock.bottom, 1004 - 8);
 
+    for corner in [IslandHorizontalAlign::Left, IslandHorizontalAlign::Right] {
+        bot_in.align = corner;
+        let r_corner = compute_island_window_rect_px(&bot_in);
+        assert_eq!(r_corner.bottom, 1080);
+        assert!(is_island_rect_flush_to_anchor_edge(r_corner, bot_in.monitor_bounds_px, IslandDockEdge::BottomEdge, bot_in.menubar_height_px, bot_in.dock_edge, bot_in.dock_rect_px));
+    }
+
     // LeftVertical: flush_to_edge aligns left == monitor_bounds_px.left, still clears same-edge Dock.
     let mut left_in = base_input();
     left_in.island_edge = IslandDockEdge::LeftVertical;
@@ -342,19 +349,11 @@ fn snap_point_to_edge_detects_all_four_edges_and_thirds_alignment() {
         Some((IslandDockEdge::TopFloating, IslandHorizontalAlign::Right))
     );
 
-    // Bottom left / center / right
-    assert_eq!(
-        snap_point_to_edge((200, 1060), mon, thresh),
-        Some((IslandDockEdge::BottomEdge, IslandHorizontalAlign::Left))
-    );
-    assert_eq!(
-        snap_point_to_edge((960, 1075), mon, thresh),
-        Some((IslandDockEdge::BottomEdge, IslandHorizontalAlign::Center))
-    );
-    assert_eq!(
-        snap_point_to_edge((1750, 1050), mon, thresh),
-        Some((IslandDockEdge::BottomEdge, IslandHorizontalAlign::Right))
-    );
+    // Bottom left / right halves (never bottom-center behind the Dock)
+    assert_eq!(snap_point_to_edge((200, 1060), mon, thresh), Some((IslandDockEdge::BottomEdge, IslandHorizontalAlign::Left)));
+    assert_eq!(snap_point_to_edge((950, 1075), mon, thresh), Some((IslandDockEdge::BottomEdge, IslandHorizontalAlign::Left)));
+    assert_eq!(snap_point_to_edge((970, 1075), mon, thresh), Some((IslandDockEdge::BottomEdge, IslandHorizontalAlign::Right)));
+    assert_eq!(snap_point_to_edge((1750, 1050), mon, thresh), Some((IslandDockEdge::BottomEdge, IslandHorizontalAlign::Right)));
 
     // Left and right vertical edges
     assert_eq!(
@@ -374,10 +373,8 @@ fn snap_point_to_edge_detects_all_four_edges_and_thirds_alignment() {
         nearest_edge_for_point((300, 260), mon),
         Some((IslandDockEdge::TopFloating, IslandHorizontalAlign::Left))
     );
-    assert_eq!(
-        nearest_edge_for_point((960, 880), mon),
-        Some((IslandDockEdge::BottomEdge, IslandHorizontalAlign::Center))
-    );
+    assert_eq!(nearest_edge_for_point((950, 880), mon), Some((IslandDockEdge::BottomEdge, IslandHorizontalAlign::Left)));
+    assert_eq!(nearest_edge_for_point((970, 880), mon), Some((IslandDockEdge::BottomEdge, IslandHorizontalAlign::Right)));
     assert_eq!(
         nearest_edge_for_point((200, 540), mon),
         Some((IslandDockEdge::LeftVertical, IslandHorizontalAlign::Center))
@@ -747,7 +744,8 @@ fn auto_hide_probe_rect_for_input_aligns_with_compact_projection_across_all_edge
         RectPx::new(12, 0, 84, 6)
     );
 
-    // 3. BottomEdge: flush at mon.bottom without bottom dock; sits at dock.top - probe_h with bottom dock.
+    // 3. BottomEdge: Bottom-Right stays flush at mon.bottom even with centered Bottom Dock;
+    //    only Center alignment lifts above dock.top.
     let mut bottom = base_input();
     bottom.island_edge = IslandDockEdge::BottomEdge;
     bottom.align = IslandHorizontalAlign::Right;
@@ -756,11 +754,15 @@ fn auto_hide_probe_rect_for_input_aligns_with_compact_projection_across_all_edge
 
     bottom.dock_edge = Some(IslandDockEdge::BottomEdge);
     bottom.dock_rect_px = Some(RectPx::new(560, 1004, 1360, 1076));
+    assert_eq!(compute_auto_hide_probe_rect_px_for_input(&bottom), bot_free);
+
+    bottom.align = IslandHorizontalAlign::Center;
     let bot_dock = compute_auto_hide_probe_rect_px_for_input(&bottom);
     assert_eq!(bot_dock.bottom, 1004);
     assert_eq!(bot_dock.top, 1004 - 6);
 
     // Non-matching dock edge does not displace bottom probe.
+    bottom.align = IslandHorizontalAlign::Right;
     bottom.dock_edge = Some(IslandDockEdge::LeftVertical);
     bottom.dock_rect_px = Some(RectPx::new(0, 200, 74, 880));
     assert_eq!(compute_auto_hide_probe_rect_px_for_input(&bottom), bot_free);

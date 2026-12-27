@@ -772,13 +772,22 @@ fn tinted_center_mist_matrix_aligns_with_dock_clear_tinted_and_frosted() {
     assert!(apply_white(m_df) < 0.40, "dark frosted mist should clearly darken bright backdrops");
     assert!(apply_white(m_dt) < apply_white(m_dc));
     assert!(apply_white(m_dc) < 0.46, "dark clear mist should noticeably darken bright backdrops");
-    assert!(apply_white(m_lt) < apply_white(m_lc));
-    assert!(apply_white(m_lt) < 0.38, "light tinted mist must darken bright backdrops for white card text");
-    assert!(apply_white(m_lf) < 0.42, "light frosted mist must darken bright backdrops for white card text");
-    assert!(apply_white(m_lc) < 0.48, "light clear mist must darken bright backdrops for white card text");
     assert!(apply_black(m_dt) < 0.06, "dark mist must keep dark wallpapers deeply dark");
-    assert!(apply_black(m_lt) < 0.08, "light mist must stay dark rather than casting light-gray haze");
-    assert!(apply_black(m_lc) < 0.08, "light clear mist must deepen dark wallpapers without milky gray lift");
+
+    // Light mode mist brightens dark wallpapers into a luminous cool-white veil for dark card text
+    // and remains distinctly brighter than Dark mode across Clear, Tinted, and Frosted.
+    assert!(apply_black(m_lf) > apply_black(m_lt));
+    assert!(apply_black(m_lt) > apply_black(m_lc));
+    assert!(apply_black(m_lf) > 0.65, "light frosted mist must lift dark backdrops for dark card text");
+    assert!(apply_black(m_lt) > 0.58, "light tinted mist must lift dark backdrops for dark card text");
+    assert!(apply_black(m_lc) > 0.48, "light clear mist must lift dark backdrops while staying airier than tinted");
+    assert!(apply_white(m_lt) > 0.90, "light tinted mist must stay bright over light wallpapers");
+    assert!(apply_white(m_lf) > 0.90, "light frosted mist must stay bright over light wallpapers");
+    assert!(apply_white(m_lc) > 0.92, "light clear mist must stay luminous over light wallpapers");
+    assert!(
+        apply_black(m_lt) > apply_white(m_dt),
+        "light mist over black must remain brighter than dark mist over white"
+    );
     assert!(dark_tinted.blur_sigma() > 24.0);
 }
 

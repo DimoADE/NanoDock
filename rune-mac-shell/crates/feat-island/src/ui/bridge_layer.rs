@@ -11,9 +11,10 @@ use shell_ui::colors::{IslandPalette, island_palette_for_style_tinted, tooltip_f
 
 use super::capsule::{
     apply_skin_bridge_palette_styled, is_liquid_bridge_covering_main,
-    island_notch_background_styled, island_surface_chrome_styled, render_compact_inner,
+    island_notch_background_styled_tinted, island_surface_chrome_styled, render_compact_inner,
     render_hidden_edge_strip, render_vertical_inner,
 };
+use super::pages::weather_nodelane;
 use super::copy::{island_copy, island_v2_page_title};
 use super::expanded::{page_meta, render_expanded_inner, render_page_body};
 use super::host_handlers::{
@@ -23,12 +24,12 @@ use super::im_wing::render_im_side_wing;
 use super::motion_effects::render_edge_sweep_light;
 use super::overlays::render_alert_banner_sized;
 use super::state::{
-    ISLAND_BRIDGE_RELEASE_GAP_DIP, ISLAND_DETACHED_RADIUS_DIP, ISLAND_PAGE_AI,
-    ISLAND_PAGE_AI_AGENTS, ISLAND_PAGE_AI_QUOTA, ISLAND_PAGE_CALENDAR, ISLAND_PAGE_CLIPBOARD,
-    ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES, ISLAND_PAGE_HEALTH, ISLAND_PAGE_MAIL,
-    ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES, ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE,
-    ISLAND_PAGE_PRIVACY, ISLAND_PAGE_SHELF, ISLAND_PAGE_SHELF_CLIP, ISLAND_PAGE_TODOS,
-    IslandPhase, IslandStyleMode, NanoIslandState,
+    ISLAND_BRIDGE_RELEASE_GAP_DIP, ISLAND_DETACHED_H_DIP, ISLAND_DETACHED_RADIUS_DIP,
+    ISLAND_DETACHED_W_DIP, ISLAND_PAGE_AI, ISLAND_PAGE_AI_AGENTS, ISLAND_PAGE_AI_QUOTA,
+    ISLAND_PAGE_CALENDAR, ISLAND_PAGE_CLIPBOARD, ISLAND_PAGE_DAILY, ISLAND_PAGE_DEVICES,
+    ISLAND_PAGE_HEALTH, ISLAND_PAGE_MAIL, ISLAND_PAGE_MEDIA, ISLAND_PAGE_MESSAGES,
+    ISLAND_PAGE_NETWORK, ISLAND_PAGE_PERFORMANCE, ISLAND_PAGE_PRIVACY, ISLAND_PAGE_SHELF,
+    ISLAND_PAGE_SHELF_CLIP, ISLAND_PAGE_TODOS, IslandPhase, IslandStyleMode, NanoIslandState,
 };
 
 /// Builds the [`LiquidBridgeSpec`] connecting the main capsule (`main_rect`) and a dragged
@@ -42,13 +43,42 @@ pub fn build_liquid_bridge_spec(
     detached_rect: [f32; 4],
     gap_dip: f32,
 ) -> LiquidBridgeSpec {
+    let is_notch = s.is_effective_edge_notch();
     let smooth_k = if s.config.enable_liquid_bridge {
-        smooth_k_for_gap_dip_with_max(gap_dip, ISLAND_BRIDGE_RELEASE_GAP_DIP, s.reduce_motion)
-            * 3.6
+        let base_k =
+            smooth_k_for_gap_dip_with_max(gap_dip, ISLAND_BRIDGE_RELEASE_GAP_DIP, s.reduce_motion)
+                * 1.55;
+        // Cap blend radius relative to the compact capsule thickness in EdgeNotch mode so the
+        // SDF smin never creates an asymmetric step/shelf alongside the top concave ears.
+        let cap_k = if is_notch {
+            main_rect[2].min(main_rect[3]).mul_add(0.92, 0.0).min(32.0)
+        } else {
+            36.0
+        };
+        // Gently taper smooth_k as the dragged card approaches the free edges of the fixed canvas
+        // so exiting the wide bridge corridor releases gracefully without a hard snap.
+        let (cw, ch) = (s.canvas_size_dip.0.max(1.0), s.canvas_size_dip.1.max(1.0));
+        let edge_fade = if s.bridge_drag.as_ref().is_some_and(|d| d.auto_anim.is_none()) {
+            let margin_x = detached_rect[0].min(cw - (detached_rect[0] + detached_rect[2]));
+            let margin_y = detached_rect[1].min(ch - (detached_rect[1] + detached_rect[3]));
+            let free_margin = if s.config.dock_mode.is_vertical() {
+                margin_y
+            } else {
+                margin_x
+            };
+            smoothstep(12.0, 60.0, free_margin)
+        } else {
+            1.0
+        };
+        // Slightly soften wide lateral skew between the narrow main pill and the 460px card.
+        let main_cx = main_rect[0] + main_rect[2] * 0.5;
+        let det_cx = detached_rect[0] + detached_rect[2] * 0.5;
+        let skew_ratio = ((det_cx - main_cx).abs() / main_rect[2].max(80.0)).clamp(0.0, 2.0);
+        let skew_scale = 1.0 - 0.25 * smoothstep(0.35, 1.4, skew_ratio);
+        base_k.min(cap_k) * edge_fade * skew_scale
     } else {
         0.0
     };
-    let is_notch = s.is_effective_edge_notch();
     let radius_a = s.capsule_corner_radius_dip(main_rect);
     let radius_b = ISLAND_DETACHED_RADIUS_DIP.min(detached_rect[2].min(detached_rect[3]) * 0.5);
 
@@ -177,21 +207,26 @@ pub fn nano_island_view(s: &NanoIslandState) -> El {
         root = root.child(bridge);
     }
 
-    if matches!(
-        s.phase,
-        IslandPhase::DraggingDetach | IslandPhase::BridgingMerge
-    ) && let Some(drag) = s.bridge_drag.as_ref()
-    {
-        root = root.child(render_dragged_pill_content(s, &palette, drag));
-    }
-
     let primary = if is_hidden_edge_strip_active(s) {
         render_hidden_edge_strip(s, &palette, rect)
     } else {
         s.sync_live_motion_handles_for(canvas_w, canvas_h);
         render_unified_primary_shell(s, &palette, rect)
     };
-    root = root.child(primary);
+
+    if matches!(
+        s.phase,
+        IslandPhase::DraggingDetach | IslandPhase::BridgingMerge
+    ) && let Some(drag) = s.bridge_drag.as_ref()
+    {
+        // Paint dragged card below primary shell when covering main so compact capsule status
+        // stays cleanly readable on top during detach/merge transitions.
+        root = root
+            .child(render_dragged_pill_content(s, &palette, drag))
+            .child(primary);
+    } else {
+        root = root.child(primary);
+    }
 
     if !is_liquid_bridge_covering_main(s)
         && !is_hidden_edge_strip_active(s)
@@ -240,7 +275,9 @@ pub fn nano_island_view(s: &NanoIslandState) -> El {
         );
     }
 
-    if s.phase == IslandPhase::BridgingMerge {
+    if s.phase == IslandPhase::BridgingMerge
+        && s.bridge_drag.as_ref().is_some_and(|d| d.auto_anim.is_none())
+    {
         let copy = island_copy(s.locale);
         let det = s
             .bridge_drag
@@ -280,23 +317,78 @@ fn render_dragged_full_card_preview(
     widget_id: &str,
     dr: [f32; 4],
     opacity: f32,
+    content_scale: f32,
 ) -> El {
-    let copy = island_copy(s.locale);
-    let (title, dot_color) = page_meta(s, widget_id, palette, copy);
     let radius = ISLAND_DETACHED_RADIUS_DIP.min(dr[2].min(dr[3]) * 0.5);
-    let inner_w = (dr[2] - 28.0).max(160.0);
-    let header = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
-        .child(
-            text(title)
-                .font(TextStyle::new(11.5, 650.0))
-                .color(palette.text_primary)
-                .truncate()
-                .motion(Spring::NONE),
-        );
+    let full_w = ISLAND_DETACHED_W_DIP;
+    let full_h = ISLAND_DETACHED_H_DIP;
+    let inner_ox = (dr[2] - full_w) * 0.5;
+    let inner_oy = (dr[3] - full_h) * 0.5;
+    let body_el = if let Some(nw) = weather_nodelane::active_nodelane_weather(s, widget_id) {
+        el().size(full_w, full_h)
+            .motion(Spring::NONE)
+            .child(weather_nodelane::render_nodelane_weather_backdrop(
+                &nw,
+                s.reduce_transparency,
+            ))
+            .child(
+                col()
+                    .w_full()
+                    .h_full()
+                    .px(16.0)
+                    .py(14.0)
+                    .motion(Spring::NONE)
+                    .child(weather_nodelane::render_nodelane_weather_body(s, &nw)),
+            )
+    } else {
+        let copy = island_copy(s.locale);
+        let (title, dot_color) = page_meta(s, widget_id, palette, copy);
+        let inner_w = (full_w - 28.0).max(160.0);
+        // Match `render_detached_header` 1:1 (including pin & merge action pills) so entering and
+        // exiting the Liquid Bridge has zero header button pop-in/pop-out.
+        let header_pill = |glyph: &'static rune::Icon, glyph_color: Color| {
+            el().size(22.0, 22.0)
+                .radius(11.0)
+                .fill(palette.pill_button_bg)
+                .center()
+                .child(icon(glyph, 11.5).color(glyph_color))
+        };
+        let header = row()
+            .w_full()
+            .gap(4.0)
+            .center_y()
+            .child(
+                row()
+                    .gap(5.0)
+                    .center_y()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
+                    .child(
+                        text(title)
+                            .font(TextStyle::new(11.5, 650.0))
+                            .color(palette.text_primary)
+                            .truncate()
+                            .motion(Spring::NONE),
+                    ),
+            )
+            .child(header_pill(&MacIcon::PIN, palette.text_secondary))
+            .child(header_pill(&MacIcon::MERGE_BACK, palette.text_primary));
+        col()
+            .size(full_w, full_h)
+            .px(14.0)
+            .py(12.0)
+            .gap(8.0)
+            .child(header)
+            .child(render_page_body(s, widget_id, palette, inner_w))
+    };
+    let scaled_body = el()
+        .absolute(inner_ox, inner_oy)
+        .size(full_w, full_h)
+        .scale(content_scale)
+        .motion(Spring::NONE)
+        .child(body_el);
     el().key("island-bridge-dragged-content")
         .absolute(dr[0], dr[1])
         .size(dr[2].max(1.0), dr[3].max(1.0))
@@ -304,16 +396,7 @@ fn render_dragged_full_card_preview(
         .opacity(opacity)
         .motion(Spring::NONE)
         .inert()
-        .child(
-            col()
-                .w_full()
-                .h_full()
-                .px(14.0)
-                .py(12.0)
-                .gap(8.0)
-                .child(header)
-                .child(render_page_body(s, widget_id, palette, inner_w)),
-        )
+        .child(scaled_body)
 }
 
 fn dragged_pill_icon_and_label(
@@ -358,13 +441,21 @@ fn render_dragged_pill_content(
     drag: &super::state::IslandBridgeDragState,
 ) -> El {
     let dr = drag.rendered_detached_rect_dip();
-    let opacity = if is_liquid_bridge_covering_main(s) {
+    let base_opacity = if is_liquid_bridge_covering_main(s) {
         1.0
     } else {
         s.bridge_opacity.value().clamp(0.0, 1.0)
     };
-    if dr[2] >= 260.0 && dr[3] >= 140.0 {
-        return render_dragged_full_card_preview(s, palette, &drag.widget_id, dr, opacity);
+    let (opacity, content_scale) = drag.content_opacity_and_scale(base_opacity, s.reduce_motion);
+    if drag.auto_anim.is_some() || (dr[2] >= 260.0 && dr[3] >= 140.0) {
+        return render_dragged_full_card_preview(
+            s,
+            palette,
+            &drag.widget_id,
+            dr,
+            opacity,
+            content_scale,
+        );
     }
     let (glyph, label) = dragged_pill_icon_and_label(s, &drag.widget_id);
     el().key("island-bridge-dragged-content")
@@ -579,6 +670,59 @@ fn render_morph_expanded_layer(s: &NanoIslandState, palette: &IslandPalette, m: 
     layer
 }
 
+/// Wraps `inner_clip` in `island-content-clip`. In `EdgeNotch` mode, the two corners touching the
+/// screen edge stay 0px flush so full-bleed pages like Weather Island never get convex-clipped
+/// away from the concave ears, while the two free interior corners keep crisp `corner_r` rounding.
+fn wrap_shell_content_clip(
+    s: &NanoIslandState,
+    w: f32,
+    h: f32,
+    corner_r: f32,
+    effective_notch: bool,
+    inner_clip: El,
+) -> El {
+    if effective_notch {
+        let (ox, oy, rw, rh, ix, iy) = match s.config.dock_mode {
+            super::state::IslandDockMode::TopMenubarFusion
+            | super::state::IslandDockMode::TopFloating => {
+                (0.0, -corner_r, w, h + corner_r, 0.0, corner_r)
+            }
+            super::state::IslandDockMode::BottomEdge => (0.0, 0.0, w, h + corner_r, 0.0, 0.0),
+            super::state::IslandDockMode::LeftVertical => {
+                (-corner_r, 0.0, w + corner_r, h, corner_r, 0.0)
+            }
+            super::state::IslandDockMode::RightVertical => (0.0, 0.0, w + corner_r, h, 0.0, 0.0),
+        };
+        el().key("island-content-clip")
+            .absolute(0.0, 0.0)
+            .size(w, h)
+            .live_rect(&s.live_motion.content_clip_rect)
+            .clip_rounded(0.0)
+            .motion(Spring::NONE)
+            .child(
+                el().key("island-notch-rounded-clip")
+                    .absolute(ox, oy)
+                    .size(rw.max(1.0), rh.max(1.0))
+                    .clip_rounded(corner_r)
+                    .motion(Spring::NONE)
+                    .child(
+                        el().absolute(ix, iy)
+                            .size(w, h)
+                            .motion(Spring::NONE)
+                            .child(inner_clip),
+                    ),
+            )
+    } else {
+        el().key("island-content-clip")
+            .absolute(0.0, 0.0)
+            .size(w, h)
+            .live_rect(&s.live_motion.content_clip_rect)
+            .clip_rounded(corner_r)
+            .motion(Spring::NONE)
+            .child(inner_clip)
+    }
+}
+
 /// Renders a single persistent primary shell (`island-primary-shell`) across
 /// `HiddenEdge <-> Compact <-> Expanded` transitions so outer surface chrome, backdrop material,
 /// and `EdgeNotch` concave ears never remount or flash while fixed-layout compact and expanded
@@ -654,16 +798,15 @@ fn render_unified_primary_shell(
             .on_drag_handler(island_main_drag());
     }
 
-    let mut content_clip = el()
-        .key("island-content-clip")
+    let mut inner_clip = el()
+        .key("island-content-inner")
         .absolute(0.0, 0.0)
         .size(w, h)
         .live_rect(&s.live_motion.content_clip_rect)
-        .clip_rounded(corner_r)
         .motion(Spring::NONE);
 
     if m.strip_blend_opacity > 0.01 {
-        content_clip = content_clip.child(
+        inner_clip = inner_clip.child(
             el().key("island-strip-morph-veil")
                 .absolute(0.0, 0.0)
                 .size(w, h)
@@ -676,19 +819,40 @@ fn render_unified_primary_shell(
         );
     }
     if m.show_compact {
-        content_clip = content_clip.child(render_morph_compact_layer(s, palette, m));
+        inner_clip = inner_clip.child(render_morph_compact_layer(s, palette, m));
     }
     if m.show_expanded {
-        content_clip = content_clip.child(render_morph_expanded_layer(s, palette, m));
+        inner_clip = inner_clip.child(render_morph_expanded_layer(s, palette, m));
     }
+
+    let content_clip = wrap_shell_content_clip(s, w, h, corner_r, effective_notch, inner_clip);
 
     if is_liquid_bridge_covering_main(s) {
         return base.child(content_clip);
     }
 
     if effective_notch {
+        let active_page = s.active_page_id();
+        let notch_fill_override = (m.show_expanded && m.expanded_opacity > 0.01)
+            .then(|| weather_nodelane::active_nodelane_weather(s, &active_page))
+            .flatten()
+            .map(|nw| {
+                let sky = weather_nodelane::weather_notch_edge_color(
+                    &nw,
+                    s.config.dock_mode,
+                    s.reduce_transparency,
+                );
+                let t = m.expanded_opacity.clamp(0.0, 1.0);
+                let base_c = palette.surface_bg;
+                Color {
+                    r: base_c.r + (sky.r - base_c.r) * t,
+                    g: base_c.g + (sky.g - base_c.g) * t,
+                    b: base_c.b + (sky.b - base_c.b) * t,
+                    a: base_c.a + (sky.a - base_c.a) * t,
+                }
+            });
         return base
-            .child(island_notch_background_styled(
+            .child(island_notch_background_styled_tinted(
                 (w, h),
                 corner_r,
                 s.config.dock_mode.notch_edge_code(),
@@ -698,6 +862,7 @@ fn render_unified_primary_shell(
                 s.glass_tinted,
                 s.blur_percent,
                 palette,
+                notch_fill_override,
             ))
             .child(content_clip);
     }

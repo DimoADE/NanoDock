@@ -244,6 +244,14 @@ fn normalize_clamps_ranges_dedups_orders_and_restores_empty_fallbacks() {
         ),
         (1, 2, 1, 4, 2)
     );
+    // Bottom-center (dock_mode=4, horizontal_align=0) normalizes to Bottom-Left (horizontal_align=1).
+    let mut bottom_center = NanoIslandPreferences {
+        dock_mode: 4,
+        horizontal_align: 0,
+        ..NanoIslandPreferences::default()
+    };
+    bottom_center.normalize();
+    assert_eq!((bottom_center.dock_mode, bottom_center.horizontal_align), (4, 1));
     assert_eq!(
         (prefs.scale_percent, prefs.monitor_policy, prefs.expand_trigger),
         (100, 1, 1)

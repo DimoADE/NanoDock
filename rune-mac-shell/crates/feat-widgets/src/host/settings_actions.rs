@@ -162,17 +162,21 @@ impl DesktopWidgetsController {
         None
     }
 
-    /// Opens the independent settings sheet for desktop card `card_id` on `monitor_id`.
+    /// Opens the unified standalone Widget Settings window (or falls back to popover in headless
+    /// tests) focused on desktop card `card_id`'s active widget.
     pub fn open_widget_settings_for_card_on_monitor(
         &self,
         card_id: u64,
         monitor_id: Option<isize>,
-        bridge: &dyn WidgetsHostBridge,
+        bridge: &Arc<dyn WidgetsHostBridge>,
     ) {
         let Some(ws) = self.build_settings_state_for_card(card_id, bridge.locale()) else {
             return;
         };
         let inst_id = ws.instance_id;
+        if self.open_unified_widget_settings_window(Some(inst_id), bridge) {
+            return;
+        }
         let anchor = self.centered_anchor_for_monitor(monitor_id, WIDGET_SETTINGS_WIDTH_DIP);
         bridge.show_popover_on_monitor(
             WidgetPopoverSource::WidgetSettings(inst_id),
@@ -183,12 +187,35 @@ impl DesktopWidgetsController {
         );
     }
 
-    /// Opens the independent settings sheet for Notification Center accessory `widget_id`.
+    /// Opens the unified standalone Widget Settings window focused on `instance_id`.
+    pub fn open_widget_settings_for_instance_on_monitor(
+        &self,
+        instance_id: u64,
+        monitor_id: Option<isize>,
+        bridge: &Arc<dyn WidgetsHostBridge>,
+    ) {
+        if self.open_unified_widget_settings_window(Some(instance_id), bridge) {
+            return;
+        }
+        let Some(ws) = self.build_settings_state_for_instance(instance_id, bridge.locale()) else {
+            return;
+        };
+        let anchor = self.centered_anchor_for_monitor(monitor_id, WIDGET_SETTINGS_WIDTH_DIP);
+        bridge.show_popover_on_monitor(
+            WidgetPopoverSource::WidgetSettings(instance_id),
+            anchor,
+            monitor_id,
+            PopoverContent::WidgetSettings(ws),
+            true,
+        );
+    }
+
+    /// Opens the unified standalone Widget Settings window for Notification Center accessory `widget_id`.
     pub fn open_accessory_settings_on_monitor(
         &self,
         widget_id: &str,
         monitor_id: Option<isize>,
-        bridge: &dyn WidgetsHostBridge,
+        bridge: &Arc<dyn WidgetsHostBridge>,
     ) {
         let Some(slot) = self
             .layout
@@ -198,18 +225,7 @@ impl DesktopWidgetsController {
         else {
             return;
         };
-        let Some(ws) = self.build_settings_state_for_instance(slot.instance_id, bridge.locale())
-        else {
-            return;
-        };
-        let anchor = self.centered_anchor_for_monitor(monitor_id, WIDGET_SETTINGS_WIDTH_DIP);
-        bridge.show_popover_on_monitor(
-            WidgetPopoverSource::WidgetSettings(slot.instance_id),
-            anchor,
-            monitor_id,
-            PopoverContent::WidgetSettings(ws),
-            true,
-        );
+        self.open_widget_settings_for_instance_on_monitor(slot.instance_id, monitor_id, bridge);
     }
 
     /// Applies one [`WidgetSettingsAction`] emitted by the open `WidgetSettings` sheet.
@@ -296,6 +312,23 @@ impl DesktopWidgetsController {
                 self.mutate_and_sync_setting(instance_id, bridge.as_ref(), |cfg| {
                     cfg.remove("photo_dir");
                 });
+            }
+            WidgetSettingsAction::CommitInlineEditor(commit) => {
+                self.apply_commit_inline_editor(
+                    commit.instance_id,
+                    &commit.kind,
+                    commit.target_index,
+                    &commit.primary,
+                    &commit.secondary,
+                    bridge.as_ref(),
+                );
+            }
+            WidgetSettingsAction::DeleteInlineItem {
+                instance_id,
+                kind,
+                index,
+            } => {
+                self.apply_delete_inline_item(instance_id, &kind, index, bridge.as_ref());
             }
             WidgetSettingsAction::ResetDefaults { instance_id } => {
                 self.mutate_and_sync_setting(instance_id, bridge.as_ref(), |cfg| cfg.clear());
@@ -433,6 +466,64 @@ impl DesktopWidgetsController {
         });
     }
 
+    pub(crate) fn apply_add_reminder_task_public(
+        &mut self,
+        instance_id: u64,
+        text: &str,
+        bridge: &dyn WidgetsHostBridge,
+    ) {
+        self.apply_add_reminder_task(instance_id, text, bridge);
+    }
+
+    pub(crate) fn apply_remove_reminder_task_public(
+        &mut self,
+        instance_id: u64,
+        index: usize,
+        bridge: &dyn WidgetsHostBridge,
+    ) {
+        self.apply_remove_reminder_task(instance_id, index, bridge);
+    }
+
+    pub(crate) fn apply_add_note_item_public(
+        &mut self,
+        instance_id: u64,
+        text: &str,
+        bridge: &dyn WidgetsHostBridge,
+    ) {
+        self.apply_add_note_item(instance_id, text, bridge);
+    }
+
+    pub(crate) fn apply_remove_note_item_public(
+        &mut self,
+        instance_id: u64,
+        index: usize,
+        bridge: &dyn WidgetsHostBridge,
+    ) {
+        self.apply_remove_note_item(instance_id, index, bridge);
+    }
+
+    pub(crate) fn mutate_and_sync_setting_public<F>(
+        &mut self,
+        instance_id: u64,
+        bridge: &dyn WidgetsHostBridge,
+        f: F,
+    ) where
+        F: FnMut(&mut BTreeMap<String, String>),
+    {
+        self.mutate_and_sync_setting(instance_id, bridge, f);
+    }
+
+    pub(crate) fn sync_open_widget_settings_views(
+        &self,
+        instance_id: Option<u64>,
+        bridge: &dyn WidgetsHostBridge,
+    ) {
+        if let Some(id) = instance_id {
+            self.sync_popover_settings_snapshot(id, bridge);
+        }
+        self.sync_unified_widget_settings_window(None, bridge);
+    }
+
     fn apply_add_note_item(
         &mut self,
         instance_id: u64,
@@ -442,7 +533,7 @@ impl DesktopWidgetsController {
         let loc = bridge.locale();
         self.mutate_and_sync_setting(instance_id, bridge, |cfg| {
             let mut list = read_notes_raw_list(cfg, loc);
-            if !text.trim().is_empty() && list.len() < 8 {
+            if !text.trim().is_empty() && list.len() < 12 {
                 list.insert(0, text.trim().to_string());
             }
             cfg.insert("notes_list".to_string(), list.join("\n"));
@@ -492,7 +583,7 @@ impl DesktopWidgetsController {
     {
         self.mutate_instance_settings(instance_id, f);
         self.persist_layout();
-        self.sync_popover_settings_snapshot(instance_id, bridge);
+        self.sync_open_widget_settings_views(Some(instance_id), bridge);
     }
 
     pub(crate) fn resize_card_in_place(&mut self, card_id: u64, sz: WidgetSize) {
@@ -572,7 +663,7 @@ impl DesktopWidgetsController {
             .map(|a| &a.settings)
     }
 
-    fn mutate_instance_settings<F>(
+    pub(crate) fn mutate_instance_settings<F>(
         &mut self,
         instance_id: u64,
         mut f: F,
@@ -602,11 +693,11 @@ impl DesktopWidgetsController {
         updated
     }
 
-    fn sync_shared_weather_key(&mut self, key: &str, value: &str) {
+    pub(crate) fn sync_shared_weather_key(&mut self, key: &str, value: &str) {
         self.apply_shared_weather_updates(0, &[(key.to_string(), value.to_string())]);
     }
 
-    fn apply_shared_weather_updates(&mut self, _origin_id: u64, pairs: &[(String, String)]) {
+    pub(crate) fn apply_shared_weather_updates(&mut self, _origin_id: u64, pairs: &[(String, String)]) {
         let mut pushed_ids = Vec::new();
         for card in &mut self.layout.cards {
             for item in &mut card.entries {

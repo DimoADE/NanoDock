@@ -443,6 +443,9 @@ fn build_popover_body(
         PopoverContent::WidgetSettings(ws) => {
             widget_settings_body(s, ws, dark, s.reduce_transparency)
         }
+        PopoverContent::WidgetInlineEditor(ed) => {
+            super::widget_inline_editor::widget_inline_editor_body(s, ed, dark, s.reduce_transparency)
+        }
     }
 }
 
@@ -471,6 +474,7 @@ pub fn popover_view(s: &PopoverState, cx: &mut Cx<PopoverState>) -> El {
             | PopoverContent::StackEditor(_)
             | PopoverContent::WidgetInspector(_)
             | PopoverContent::WidgetSettings(_)
+            | PopoverContent::WidgetInlineEditor(_)
     );
     let enter_spring = if s.hover_switch_instant {
         TRANSITION_MENU_HOVER_SWITCH

@@ -468,7 +468,6 @@ impl IslandModuleHub {
     }
 
     fn sync_preferences_inner(self: &Arc<Self>, prefs: &NanoIslandPreferences) {
-        self.apply_fine_grained_prefs(prefs);
         let want = ActiveFlags::from_prefs(prefs);
 
         reconcile_service(self.shelf.as_ref(), want.shelf);
@@ -477,6 +476,7 @@ impl IslandModuleHub {
         reconcile_service(self.ai.as_ref(), want.ai);
         reconcile_service(self.sense.as_ref(), want.sense_needed());
         self.audio_bridge.set_enabled(want.media);
+        self.apply_fine_grained_prefs(prefs);
 
         let (replay_bt, replay_notifs, replay_flashes) = {
             let mut st = self.lock_state();
@@ -494,6 +494,11 @@ impl IslandModuleHub {
                 st.cached_weather_text.clear();
                 st.last_pushed_arc = None;
                 st.last_snap_key = None;
+                self.ai.clear_pending_alerts();
+            } else if !st.flags.enabled || !st.flags.ai {
+                // Enabling NanoIsland / AI Agent monitoring must never replay historical
+                // completion alerts that were queued while the feature was off.
+                self.ai.clear_pending_alerts();
             }
             st.flags = want;
             st.pending_flags = None;

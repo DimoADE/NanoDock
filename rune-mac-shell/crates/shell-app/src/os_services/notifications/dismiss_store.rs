@@ -2,11 +2,13 @@
 //! preventing Clear-All, group dismiss, and single dismiss bounce-back across refreshes and restarts.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Mutex, OnceLock};
 
 use shell_win32::current_windows_filetime;
 
+use super::super::thread_pool::{StaticSingleFlightGuard, submit_mta};
 use super::types::SystemNotificationItem;
 
 /// Maximum number of individual dismissed IDs persisted in `notifications_dismissed.json`.
@@ -188,18 +190,8 @@ impl NotificationDismissStore {
         let Some(ref path) = self.path else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let encoded = self.encode_json();
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        if std::fs::write(&tmp, encoded.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, path).or_else(|_| {
-                let res = std::fs::copy(&tmp, path).map(|_| ());
-                let _ = std::fs::remove_file(&tmp);
-                res
-            });
-        }
+        write_encoded_atomic(path, &encoded);
     }
 
     pub fn is_dismissed(&self, id: u32, group_key: &str, creation_filetime: i64) -> bool {
@@ -220,13 +212,12 @@ impl NotificationDismissStore {
         false
     }
 
-    pub fn dismiss_one(&mut self, id: u32) {
+    fn dismiss_one_in_memory(&mut self, id: u32) {
         self.dismissed_ids.insert(id);
         self.trim_ids();
-        self.save();
     }
 
-    pub fn dismiss_group(&mut self, group_key: &str, ids: &[u32], max_filetime: i64) {
+    fn dismiss_group_in_memory(&mut self, group_key: &str, ids: &[u32], max_filetime: i64) {
         let watermark = current_windows_filetime().max(max_filetime);
         let entry = self
             .dismissed_groups_before
@@ -237,16 +228,29 @@ impl NotificationDismissStore {
             self.dismissed_ids.insert(id);
         }
         self.trim_ids();
-        self.save();
     }
 
-    pub fn clear_all(&mut self, current_ids: &[u32], max_filetime: i64) {
+    fn clear_all_in_memory(&mut self, current_ids: &[u32], max_filetime: i64) {
         let watermark = current_windows_filetime().max(max_filetime);
         self.cleared_before_filetime = self.cleared_before_filetime.max(watermark);
         for &id in current_ids {
             self.dismissed_ids.insert(id);
         }
         self.trim_ids();
+    }
+
+    pub fn dismiss_one(&mut self, id: u32) {
+        self.dismiss_one_in_memory(id);
+        self.save();
+    }
+
+    pub fn dismiss_group(&mut self, group_key: &str, ids: &[u32], max_filetime: i64) {
+        self.dismiss_group_in_memory(group_key, ids, max_filetime);
+        self.save();
+    }
+
+    pub fn clear_all(&mut self, current_ids: &[u32], max_filetime: i64) {
+        self.clear_all_in_memory(current_ids, max_filetime);
         self.save();
     }
 
@@ -260,10 +264,98 @@ impl NotificationDismissStore {
     }
 }
 
+fn write_encoded_atomic(path: &Path, encoded: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, encoded.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&tmp, path).or_else(|_| {
+            let res = std::fs::copy(&tmp, path).map(|_| ());
+            let _ = std::fs::remove_file(&tmp);
+            res
+        });
+    }
+}
+
 static DISMISS_STORE: OnceLock<Mutex<NotificationDismissStore>> = OnceLock::new();
+static DISMISS_PERSIST_DIRTY: AtomicBool = AtomicBool::new(false);
+static DISMISS_PERSIST_BUSY: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn dismiss_store() -> &'static Mutex<NotificationDismissStore> {
     DISMISS_STORE.get_or_init(|| Mutex::new(NotificationDismissStore::load_default()))
+}
+
+/// Schedules a serialized, coalesced background disk flush on MTA so UI dismiss/clear clicks
+/// never block on synchronous filesystem I/O or contend on `DISMISS_STORE` while writing.
+fn schedule_dismiss_store_persist() {
+    DISMISS_PERSIST_DIRTY.store(true, Ordering::SeqCst);
+    let Some(guard) = StaticSingleFlightGuard::try_acquire(&DISMISS_PERSIST_BUSY) else {
+        return;
+    };
+    submit_mta(move || {
+        let mut guard = Some(guard);
+        loop {
+            DISMISS_PERSIST_DIRTY.store(false, Ordering::SeqCst);
+            let snapshot = {
+                let store = dismiss_store().lock().unwrap_or_else(|e| e.into_inner());
+                store.path.clone().map(|p| (p, store.encode_json()))
+            };
+            if let Some((path, encoded)) = snapshot {
+                write_encoded_atomic(&path, &encoded);
+            }
+            if DISMISS_PERSIST_DIRTY.load(Ordering::SeqCst) {
+                continue;
+            }
+            // Release single-flight slot and re-check dirty with full fence so no concurrent
+            // mutation between the dirty check and busy release can miss a disk flush.
+            drop(guard.take());
+            fence(Ordering::SeqCst);
+            if DISMISS_PERSIST_DIRTY.load(Ordering::SeqCst)
+                && let Some(reacquired) = StaticSingleFlightGuard::try_acquire(&DISMISS_PERSIST_BUSY)
+            {
+                guard = Some(reacquired);
+                continue;
+            }
+            break;
+        }
+    });
+}
+
+/// Updates the in-memory dismiss store immediately (zero disk I/O on the caller thread) and
+/// schedules serialized background persistence.
+pub(super) fn dismiss_one_and_persist_async(id: u32) {
+    {
+        dismiss_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dismiss_one_in_memory(id);
+    }
+    schedule_dismiss_store_persist();
+}
+
+/// Updates the in-memory group dismiss watermark immediately (zero disk I/O on the caller thread)
+/// and schedules serialized background persistence.
+pub(super) fn dismiss_group_and_persist_async(group_key: &str, ids: &[u32], max_filetime: i64) {
+    {
+        dismiss_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dismiss_group_in_memory(group_key, ids, max_filetime);
+    }
+    schedule_dismiss_store_persist();
+}
+
+/// Updates the in-memory clear-all watermark immediately (zero disk I/O on the caller thread)
+/// and schedules serialized background persistence.
+pub(super) fn clear_all_and_persist_async(current_ids: &[u32], max_filetime: i64) {
+    {
+        dismiss_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_all_in_memory(current_ids, max_filetime);
+    }
+    schedule_dismiss_store_persist();
 }
 
 pub(super) fn filter_with_dismiss_store(

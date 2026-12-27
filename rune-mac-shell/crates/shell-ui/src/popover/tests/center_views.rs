@@ -787,7 +787,10 @@ fn notification_center_bento_accessory_widgets_do_not_overlap_and_are_interactiv
     rt.secondary_down(x, y);
     rt.secondary_up(x, y);
     rt.frame(1.0 / 60.0);
-    assert_eq!(menu_hits.lock().unwrap().as_slice(), &["widgets:nc_tap:weather_air"]);
-    assert_eq!(edit_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        menu_hits.lock().unwrap().as_slice(),
+        &["widgets:nc_tap:weather_air:202", "widgets:nc_settings:202"]
+    );
+    assert_eq!(edit_hits.load(Ordering::SeqCst), 1);
 }
 

@@ -11,6 +11,9 @@ use shell_compositor::{
 use shell_ui::{PopoverContent, WidgetDevInspectorState, WidgetInspectorTab};
 use shell_widget_ir::WidgetDevSnapshot;
 
+use crate::ui::{DesktopWidgetsState, audit_widget_elements, resolve_widget_palette};
+
+use super::controller::DesktopWidgetsController;
 use super::handle::WidgetsHostHandle;
 
 const WIDGET_DEV_HOTKEY_ID: i32 = 0x5744;
@@ -53,4 +56,61 @@ pub fn build_widget_inspector_content(
         wireframe_on,
         locale,
     })
+}
+
+impl DesktopWidgetsController {
+    /// Audits rendered widget elements strictly when Dev Mode is active.
+    pub fn audit_dev_mode_frame(&mut self, rt: &rune::Runtime<DesktopWidgetsState>) {
+        if !self.dev_mode {
+            return;
+        }
+        let state_snap = &rt.state;
+        let els = rt.elements();
+        let mut changed_issues = false;
+        for card in &mut self.cards {
+            if !state_snap.cards.iter().any(|sc| sc.card_id == card.card_id) {
+                continue;
+            }
+            let rect = state_snap.card_rect_surface_dip(card);
+            let mode = card
+                .mode_override
+                .unwrap_or_else(|| state_snap.appearance_policy.resolve(state_snap.desktop_focused));
+            let bg = card
+                .active_entry()
+                .and_then(|e| e.tree.as_ref())
+                .map(|t| &t.background)
+                .unwrap_or(&shell_widget_ir::WidgetBackground::SystemGlass);
+            let palette = resolve_widget_palette(
+                bg,
+                mode,
+                state_snap.dark,
+                state_snap.reduce_transparency,
+                false,
+                state_snap.aod_mode,
+            );
+            let entry_count = card.entries.len().max(1);
+            let active_idx = card.active_index % entry_count;
+            if let Some(entry) = card.entries.get_mut(active_idx)
+                && let Some(tree) = &entry.tree
+            {
+                let issues = audit_widget_elements(
+                    [rect.x, rect.y, rect.w, rect.h],
+                    card.size,
+                    palette.effective_bg_rgb,
+                    tree,
+                    &els,
+                );
+                if entry.ui_issues != issues {
+                    entry.ui_issues = issues.clone();
+                    if let Some(snap) = self.dev_snapshots.get_mut(&entry.instance_id) {
+                        snap.ui_issues = issues;
+                    }
+                    changed_issues = true;
+                }
+            }
+        }
+        if changed_issues {
+            self.sync_all_monitor_surfaces(false);
+        }
+    }
 }

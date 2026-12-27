@@ -98,8 +98,10 @@ Name: "archiveassoc"; Description: "{cm:TaskArchiveAssoc}"; GroupDescription: "{
 Name: "nanosearchsvc"; Description: "{cm:TaskNanoSearchSvc}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-; NanoAppManager is built into NanoDock.exe (on-demand UAC via `--appmgr-elevated`; no extra helper binary).
+; Resident desktop shell (`NanoDock.exe`) + colocated on-demand multi-tool process (`nanodock-tools.exe`)
+; packaged inside one single installer so closing tool windows reclaims 100% of tool RAM/VRAM cleanly.
 Source: "{#MyStageDir}\NanoDock.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyStageDir}\nanodock-tools.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyStageDir}\nanodock-bridge.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyStageDir}\nanosearch-svc.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist; Check: ShouldInstallNanoSearchSvc
 Source: "{#MyStageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -350,9 +352,19 @@ begin
     DelTree(LegacyDir, True, True, True);
 end;
 
+{ Closes any running on-demand nanodock-tools.exe window before replacing or uninstalling binaries. }
+procedure StopRunningNanoDockTools();
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM nanodock-tools.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(200);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): string;
 begin
   GracefullyStopRunningNanoDock();
+  StopRunningNanoDockTools();
   CleanupLegacyPerUserInstall();
   PrepareNanoSearchServiceForUpgrade();
   Result := '';
@@ -372,6 +384,7 @@ end;
 function InitializeUninstall(): Boolean;
 begin
   GracefullyStopRunningNanoDock();
+  StopRunningNanoDockTools();
   Result := True;
 end;
 

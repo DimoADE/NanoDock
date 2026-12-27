@@ -155,6 +155,11 @@ pub struct WidgetMediaSample {
 /// Boxed mutation closure applied to the dedicated Widget Gallery Rune window.
 pub type GalleryWindowEditFn = Box<dyn FnOnce(&mut Gallery, &mut Tx) + Send>;
 
+/// Boxed mutation closure applied to the dedicated unified Widget Settings Rune window.
+pub type WidgetSettingsWindowEditFn = Box<
+    dyn FnOnce(&mut shell_ui::widget_settings_window::WidgetSettingsWindowState, &mut Tx) + Send,
+>;
+
 /// Snapshot of a mounted desktop widget surface (`(monitor_id, wake_handle, app_handle)`).
 pub type WidgetSurfaceSnapshotEntry = (
     isize,
@@ -275,6 +280,14 @@ pub trait WidgetsHostBridge: Send + Sync {
     fn is_gallery_window_visible(&self) -> bool;
     fn update_gallery_window(&self, edit: GalleryWindowEditFn);
     fn present_gallery_window(&self);
+    fn has_widget_settings_window(&self) -> bool {
+        false
+    }
+    fn is_widget_settings_window_visible(&self) -> bool {
+        false
+    }
+    fn update_widget_settings_window(&self, _edit: WidgetSettingsWindowEditFn) {}
+    fn present_widget_settings_window(&self) {}
 
     // --- OS Telemetry & Media / Audio Actions ---
 

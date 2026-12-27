@@ -407,7 +407,6 @@ fn on_detached_first_frame_ready_clears_awaiting_handoff_cleanly() {
         canvas_rect_px: Some(RectPx::new(694, 0, 1226, 446)),
         animated_handoff: true,
         awaiting_detached_ready: true,
-        main_capsule_px: RectPx::new(840, 4, 1080, 38),
         canvas_expanded_for_bridge: true,
         pending_hide_detached: false,
     });
@@ -498,6 +497,7 @@ fn top_edge_exclusion_isolates_island_wake_zone_and_bridge_canvas_stays_frozen()
 
     let det_size = (ISLAND_DETACHED_W_DIP as i32, ISLAND_DETACHED_H_DIP as i32);
     let cx = (main_cap.left + main_cap.right) / 2;
+    let fixed_rect = ctrl.last_window_rect_px().expect("fixed main canvas");
     let first = ctrl.begin_or_update_detached_drag(
         "focus_pomodoro",
         (cx, main_cap.bottom + 32 + det_size.1 / 2),
@@ -505,11 +505,9 @@ fn top_edge_exclusion_isolates_island_wake_zone_and_bridge_canvas_stays_frozen()
         host.as_ref(),
     );
     assert!(first.bridging);
-    assert!(
-        first.canvas_rect_px.left >= 0
-            && first.canvas_rect_px.top >= 0
-            && first.canvas_rect_px.right <= 1920
-            && first.canvas_rect_px.bottom <= 1080
+    assert_eq!(
+        first.canvas_rect_px, fixed_rect,
+        "bridge entry must reuse fixed main canvas with zero HWND resize/teleport"
     );
 
     let second = ctrl.begin_or_update_detached_drag(
@@ -520,6 +518,16 @@ fn top_edge_exclusion_isolates_island_wake_zone_and_bridge_canvas_stays_frozen()
     );
     assert!(second.bridging);
     assert_eq!(second.canvas_rect_px, first.canvas_rect_px);
+
+    // Dragging far left outside fixed_canvas exits bridge cleanly instead of clipping or resizing.
+    let far_left = ctrl.begin_or_update_detached_drag(
+        "focus_pomodoro",
+        (fixed_rect.left - 40, main_cap.bottom + 24 + det_size.1 / 2),
+        det_size,
+        host.as_ref(),
+    );
+    assert!(!far_left.bridging);
+    assert_eq!(ctrl.last_window_rect_px(), Some(fixed_rect));
 
     ctrl.set_test_prefs(NanoIslandPreferences {
         enabled: true,

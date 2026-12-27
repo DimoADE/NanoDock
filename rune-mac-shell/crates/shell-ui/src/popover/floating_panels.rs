@@ -63,8 +63,8 @@ pub(super) fn control_height(cc: &ControlCenterState) -> f32 {
 }
 
 /// Control Center, Notification Center, and standalone MenuBar status sheets
-/// (`NetworkMenu`, `Battery`, `Ime`) share the feathered dark desktop mist veil behind their
-/// Liquid Glass cards.
+/// (`NetworkMenu`, `Battery`, `Ime`) share the feathered theme-aware desktop mist veil behind
+/// their Liquid Glass cards.
 pub fn has_center_mist(content: &PopoverContent) -> bool {
     matches!(
         content,
@@ -78,13 +78,13 @@ pub fn has_center_mist(content: &PopoverContent) -> bool {
 
 /// Resolves the effective foreground/surface polarity for popover content.
 ///
-/// Panels backed by the always-dark `CenterMist` veil (and the dark charcoal `center_backdrop`
-/// under Reduce Transparency) always render with dark-surface white foreground typography —
-/// even in Light theme — matching macOS Control Center / Notification Center legibility over any
-/// desktop wallpaper.
+/// Faithfully honors the active Light/Dark theme across all popovers (including `CenterMist`-backed
+/// Control Center, Notification Center, and companion status sheets) so Light mode renders bright
+/// glass/mist surfaces with dark foreground typography and Dark mode renders dark surfaces with
+/// light typography.
 #[inline]
-pub(super) fn effective_panel_dark(content: &PopoverContent, dark: bool) -> bool {
-    dark || has_center_mist(content)
+pub(super) fn effective_panel_dark(_content: &PopoverContent, dark: bool) -> bool {
+    dark
 }
 
 /// The desktop veil lives in a click-through composition surface behind the card window.
@@ -100,16 +100,18 @@ pub(super) fn panel_background(stage: rune::El, state: &super::PopoverState, rad
     ) {
         return stage;
     }
+    let dark = effective_panel_dark(&state.content, state.dark);
     stage.radius(radius).continuous_corners()
-        .fill(crate::colors::center_backdrop(state.reduce_transparency))
+        .fill(crate::colors::center_backdrop(dark, state.reduce_transparency))
 }
 
-/// Surface material for floating cards over the tinted `CenterMist` backdrop (Control Center,
+/// Surface material for floating cards over the theme-aware `CenterMist` backdrop (Control Center,
 /// Notification Center, and companion status sheets).
 ///
 /// In Liquid Glass mode, strips card-level glass tinting (`base_fills` and `physical.tint_alpha`)
-/// so cards remain completely crystal clear over `CenterMist` without a milky white layer, while
-/// gently lifting directional rim specular opacity so floating card contours stay crisp.
+/// so the shader's theme-aware `apply_mist_glass_tone` handles Light/Dark optical coating cleanly
+/// across both interior and curved bezel without double-tinting, while gently lifting directional
+/// rim specular opacity so floating card contours stay crisp.
 pub(super) fn mist_backed_card_material(
     style: crate::surface_material::GlobalSurfaceStyle,
     dark: bool,
@@ -129,8 +131,9 @@ pub(super) fn mist_backed_card_material(
     }
 }
 
-/// High-contrast `(primary, secondary, muted)` foreground text hierarchy for crystal-clear
-/// Liquid Glass cards over the dark `CenterMist` backdrop.
+/// High-contrast `(primary, secondary, muted)` foreground text hierarchy for Liquid Glass cards
+/// over the theme-aware `CenterMist` backdrop (crisp white ink in Dark mode; deep high-contrast
+/// charcoal ink in Light mode).
 #[inline]
 pub(super) fn mist_panel_ink(dark: bool) -> (rune::Color, rune::Color, rune::Color) {
     if dark {
@@ -140,11 +143,7 @@ pub(super) fn mist_panel_ink(dark: bool) -> (rune::Color, rune::Color, rune::Col
             rune::Color::WHITE.alpha(0.68),
         )
     } else {
-        (
-            crate::colors::fg_primary(false),
-            crate::colors::fg_secondary(false),
-            crate::colors::fg_muted(false),
-        )
+        crate::colors::mist_panel_light_ink()
     }
 }
 
@@ -316,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn mist_backed_panels_always_use_dark_white_foreground_even_in_light_theme() {
+    fn mist_backed_panels_follow_theme_polarity_for_light_and_dark() {
         for content in [
             PopoverContent::ControlCenter(Default::default()),
             PopoverContent::NotificationCenter(Default::default()),
@@ -325,10 +324,13 @@ mod tests {
             PopoverContent::Ime(Default::default()),
         ] {
             assert!(
-                effective_panel_dark(&content, false),
-                "mist-backed panel must use dark-surface white text in Light theme"
+                !effective_panel_dark(&content, false),
+                "mist-backed panel must use Light theme polarity when dark=false"
             );
-            assert!(effective_panel_dark(&content, true));
+            assert!(
+                effective_panel_dark(&content, true),
+                "mist-backed panel must use Dark theme polarity when dark=true"
+            );
         }
         for content in [
             PopoverContent::Menu {
@@ -344,5 +346,15 @@ mod tests {
             );
             assert!(effective_panel_dark(&content, true));
         }
+
+        let (light_pri, light_sec, light_muted) = mist_panel_ink(false);
+        let (dark_pri, dark_sec, dark_muted) = mist_panel_ink(true);
+        assert!(light_pri.r < 0.10 && light_sec.r < 0.10 && light_muted.r < 0.10);
+        assert!(dark_pri.r > 0.95 && dark_sec.r > 0.95 && dark_muted.r > 0.95);
+
+        let light_rt_bg = crate::colors::center_backdrop(false, true);
+        let dark_rt_bg = crate::colors::center_backdrop(true, true);
+        assert!(light_rt_bg.r > 0.80 && light_rt_bg.a >= 0.99);
+        assert!(dark_rt_bg.r < 0.05 && dark_rt_bg.a >= 0.99);
     }
 }

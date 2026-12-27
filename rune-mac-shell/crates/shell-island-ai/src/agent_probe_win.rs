@@ -20,6 +20,12 @@ use crate::agent_watcher::{AgentHintSignal, ObservedWindow, is_terminal_class};
 
 /// File modification age (seconds) considered active `Thinking`.
 pub const AGENT_THINKING_MTIME_SECS: i64 = 20;
+/// Minimum elapsed span (seconds) between the first and latest file modification inside a single
+/// activity burst before heuristic mtime polling promotes an agent to `Thinking`.
+///
+/// Eliminates false `Thinking -> Completed` alerts caused by one-shot metadata reads, SQLite WAL
+/// checkpoints, opening an already-finished conversation, or NanoDock startup seeding.
+pub const MIN_SUSTAINED_THINKING_SPAN_SECS: i64 = 3;
 const HOSTED_AGENT_ACTIVE_WINDOW_SECS: i64 = 10 * 60;
 const MAX_DIR_ENTRIES_PER_SCAN: usize = 256;
 
@@ -505,6 +511,136 @@ pub(crate) struct AgentActivityMtimes {
     pub windsurf: Option<i64>,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct AgentMtimeTrack {
+    baseline_seeded: bool,
+    last_mtime: Option<i64>,
+    burst_start_mtime: Option<i64>,
+    burst_updates: u32,
+}
+
+impl AgentMtimeTrack {
+    fn observe(&mut self, raw_mtime: Option<i64>, now_unix_secs: i64) -> Option<i64> {
+        let Some(mtime) = raw_mtime else {
+            self.burst_start_mtime = None;
+            self.burst_updates = 0;
+            return None;
+        };
+        // First observation seeds the baseline without claiming active `Thinking` so sessions
+        // that finished before NanoDock started never emit a phantom completion banner.
+        if !self.baseline_seeded {
+            self.baseline_seeded = true;
+            self.last_mtime = Some(mtime);
+            return None;
+        }
+
+        let age = now_unix_secs - mtime;
+        if !(-5..=AGENT_THINKING_MTIME_SECS).contains(&age) {
+            self.last_mtime = Some(mtime);
+            self.burst_start_mtime = None;
+            self.burst_updates = 0;
+            return None;
+        }
+
+        match self.last_mtime {
+            Some(prev) if mtime > prev => {
+                let continuous = self.burst_start_mtime.is_some()
+                    && (mtime - prev) <= AGENT_THINKING_MTIME_SECS;
+                if continuous {
+                    self.burst_updates = self.burst_updates.saturating_add(1);
+                } else {
+                    self.burst_start_mtime = Some(mtime);
+                    self.burst_updates = 1;
+                }
+                self.last_mtime = Some(mtime);
+            }
+            None => {
+                self.last_mtime = Some(mtime);
+                self.burst_start_mtime = Some(mtime);
+                self.burst_updates = 1;
+            }
+            _ => {}
+        }
+
+        let span = self
+            .burst_start_mtime
+            .map_or(0, |start| mtime.saturating_sub(start));
+        if self.burst_updates >= 2 && span >= MIN_SUSTAINED_THINKING_SPAN_SECS {
+            Some(mtime)
+        } else {
+            None
+        }
+    }
+}
+
+/// Stateful filter requiring baseline seeding + sustained multi-write activity before heuristic
+/// mtime observations promote a local coding agent to `Thinking`.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct MtimeActivityTracker {
+    antigravity: AgentMtimeTrack,
+    claude: AgentMtimeTrack,
+    codex: AgentMtimeTrack,
+    cursor: AgentMtimeTrack,
+    windsurf: AgentMtimeTrack,
+}
+
+impl MtimeActivityTracker {
+    pub(crate) fn filter_sustained(
+        &mut self,
+        raw: AgentActivityMtimes,
+        now_unix_secs: i64,
+    ) -> AgentActivityMtimes {
+        AgentActivityMtimes {
+            antigravity: self.antigravity.observe(raw.antigravity, now_unix_secs),
+            claude: self.claude.observe(raw.claude, now_unix_secs),
+            codex: self.codex.observe(raw.codex, now_unix_secs),
+            cursor: self.cursor.observe(raw.cursor, now_unix_secs),
+            windsurf: self.windsurf.observe(raw.windsurf, now_unix_secs),
+        }
+    }
+}
+
+/// Scans only live Antigravity turn execution files (`conversations/*.db-wal` and
+/// `brain/<id>/.system_generated/logs/transcript.jsonl`), intentionally skipping
+/// `conversation_summaries.db`, `.db` checkpoints, `.user_uploaded/`, and `scratch/` which are
+/// touched when opening or browsing already-finished conversations.
+fn latest_antigravity_turn_mtime_secs(root: &Path) -> Option<i64> {
+    let mut best: Option<i64> = None;
+    let mut bump = |ts: i64| {
+        if best.is_none_or(|prev| ts > prev) {
+            best = Some(ts);
+        }
+    };
+
+    if let Ok(entries) = fs::read_dir(root.join("conversations")) {
+        for entry in entries.flatten().take(MAX_DIR_ENTRIES_PER_SCAN) {
+            let path = entry.path();
+            let is_wal = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".db-wal"));
+            if is_wal && let Some(ts) = file_mtime_unix_secs(&path) {
+                bump(ts);
+            }
+        }
+    }
+
+    if let Ok(entries) = fs::read_dir(root.join("brain")) {
+        for entry in entries.flatten().take(MAX_DIR_ENTRIES_PER_SCAN) {
+            let log_path = entry
+                .path()
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            if let Some(ts) = file_mtime_unix_secs(&log_path) {
+                bump(ts);
+            }
+        }
+    }
+
+    best
+}
+
 /// Pure testable agent probe evaluating direct executables AND hosted `node.exe`/`pwsh.exe`/
 /// `powershell.exe`/`wt.exe` sessions against window titles and activity mtimes.
 pub(crate) fn probe_agents_from_snapshot(
@@ -621,17 +757,12 @@ pub(crate) fn probe_agents_from_snapshot(
     signals
 }
 
-/// Strictly read-only probe of running local AI CLI/IDE processes (`agy.exe`, `claude.exe`,
-/// `codex.exe`, `cursor.exe`, `windsurf.exe`, and sessions hosted in `node.exe`/`pwsh.exe`/
-/// `powershell.exe`/`wt.exe`) paired with local activity mtimes and best host window HWNDs.
-///
-/// Prunes filesystem `mtime` scans strictly to products whose direct process or host runtime
-/// (and IDE window for Cursor/Windsurf) is actually running right now, eliminating thousands of
-/// redundant `fs::metadata` syscalls every 2 seconds when idle.
-pub fn probe_local_agent_activity(
+/// Collects the raw running process snapshot and read-only local agent activity mtimes without
+/// holding any watcher mutex. Callers should pass `mtimes` through [`MtimeActivityTracker`] before
+/// invoking [`probe_agents_from_snapshot`] so startup & one-shot metadata touches never false-fire.
+pub(crate) fn collect_local_agent_probe_raw(
     windows: &[ObservedWindow],
-    now_unix_secs: i64,
-) -> Vec<AgentHintSignal> {
+) -> (ProcessSnapshot, AgentActivityMtimes) {
     let procs = snapshot_running_processes();
     let has_host_runtime = procs.has_any(HOST_RUNTIME_EXES);
     let agy_candidate = procs.has_any(&["agy.exe", "antigravity.exe"]) || has_host_runtime;
@@ -657,12 +788,7 @@ pub fn probe_local_agent_activity(
                 if !root.exists() {
                     return None;
                 }
-                latest_activity_mtime_secs(&[
-                    (root.join("conversations"), 1),
-                    (root.join("conversation_summaries.db"), 0),
-                    (root.join("conversation_summaries.db-wal"), 0),
-                    (root.join("brain"), 2),
-                ])
+                latest_antigravity_turn_mtime_secs(&root)
             })
         })
         .flatten();
@@ -686,9 +812,7 @@ pub fn probe_local_agent_activity(
                 }
                 latest_activity_mtime_secs(&[
                     (root.join("sessions"), 4),
-                    (root.join("state_5.sqlite"), 0),
                     (root.join("state_5.sqlite-wal"), 0),
-                    (root.join("thread_history_1.sqlite"), 0),
                     (root.join("thread_history_1.sqlite-wal"), 0),
                 ])
             })
@@ -723,9 +847,8 @@ pub fn probe_local_agent_activity(
         })
         .flatten();
 
-    probe_agents_from_snapshot(
-        &procs,
-        windows,
+    (
+        procs,
         AgentActivityMtimes {
             antigravity,
             claude,
@@ -733,6 +856,15 @@ pub fn probe_local_agent_activity(
             cursor,
             windsurf,
         },
-        now_unix_secs,
     )
+}
+
+/// Strictly read-only probe of running local AI CLI/IDE processes paired with local activity
+/// mtimes and best host window HWNDs (one-shot stateless helper).
+pub fn probe_local_agent_activity(
+    windows: &[ObservedWindow],
+    now_unix_secs: i64,
+) -> Vec<AgentHintSignal> {
+    let (procs, mtimes) = collect_local_agent_probe_raw(windows);
+    probe_agents_from_snapshot(&procs, windows, mtimes, now_unix_secs)
 }

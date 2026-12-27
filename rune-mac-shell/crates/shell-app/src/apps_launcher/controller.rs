@@ -26,13 +26,14 @@ use crate::state::{ShellRuntime, resolve_uwp_aumid};
 use crate::watchdog::{UiStage, enter_ui_stage};
 
 use super::catalog::{
-    APPS_LAUNCHER_WARM_GPU_ICONS, SessionIconHandles, build_apps_launcher_items_cached_only,
-    build_recent_launcher_items_cached_only, clear_closed_launcher_state, filter_apps_for_launcher,
+    APPS_LAUNCHER_WARM_GPU_ICONS, CachedOpenCatalog, SessionIconHandles,
+    build_apps_launcher_items_cached_only, build_recent_launcher_items_cached_only,
+    clear_closed_launcher_state, filter_apps_for_launcher, resolve_cached_or_build_open_catalog,
     resolve_pinned_launcher_item_ids, retain_warm_session_icons,
 };
 use super::hydration::{
-    LauncherIconMiss, hydrate_launcher_misses_on_sta, hydrate_uwp_launcher_misses_on_mta,
-    ordered_priority_app_ids, partition_launcher_misses, remap_misses_to_tile_order,
+    HydrationContext, LauncherIconMiss, dispatch_launcher_icon_hydration,
+    ordered_priority_app_ids, remap_misses_to_tile_order,
 };
 use super::classic;
 use super::window::begin_open_latency_trace;
@@ -88,6 +89,8 @@ pub struct AppsLauncherController {
     pub(super) session_icons: SessionIconHandles,
     pub(super) session_icon_epoch: u64,
     pub(super) warm_priority_ids: Vec<String>,
+    pub(super) last_open_started: Instant,
+    pub(super) open_catalog_cache: Option<CachedOpenCatalog>,
 }
 
 impl AppsLauncherController {
@@ -127,6 +130,10 @@ impl AppsLauncherController {
             session_icons: Arc::new(Mutex::new(HashMap::new())),
             session_icon_epoch: 0,
             warm_priority_ids: Vec::new(),
+            last_open_started: Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
+            open_catalog_cache: None,
         }
     }
 
@@ -249,22 +256,6 @@ impl AppsLauncherController {
         (p, style)
     }
 
-    fn collect_open_catalog(&self, runtime: &Arc<ShellRuntime>) -> (Vec<shell_win32::SpotlightEntry>, bool) {
-        runtime.ensure_uwp_discovery_started();
-        runtime
-            .spotlight_indexer
-            .as_ref()
-            .map(|idx| {
-                idx.ensure_scan_started();
-                let ready_before_snapshot = idx.is_ready();
-                let raw_snap = idx.list_launcher_apps_snapshot();
-                let waiting = !ready_before_snapshot || !runtime.uwp_discovery_complete();
-                let merged = runtime.merged_launcher_catalog(raw_snap);
-                (merged, waiting)
-            })
-            .unwrap_or_else(|| (runtime.merged_launcher_catalog(Vec::new()), self.fullscreen))
-    }
-
     fn prepare_open_launcher_data(
         &mut self,
         runtime: &Arc<ShellRuntime>,
@@ -272,43 +263,57 @@ impl AppsLauncherController {
         classic: Option<&classic::Config>,
         locale: UiLocale,
     ) -> OpenLauncherData {
-        let (mut catalog, waiting) = self.collect_open_catalog(runtime);
         runtime.check_installed_apps_freshness_async();
-        let (path, per_page, doc) = classic::load_layout_and_merge_catalog(runtime, &mut catalog);
-        self.catalog = catalog.clone();
-        self.last_ranked_entries = catalog.clone();
-        let expected_gen = self.query_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let pinned_ids = runtime.pinned_app_id_set();
+        let resolved = resolve_cached_or_build_open_catalog(
+            &mut self.open_catalog_cache,
+            runtime,
+            self.fullscreen,
+            locale,
+            &pinned_ids,
+            &self.session_icons,
+        );
+        self.catalog = resolved.catalog;
+        self.last_ranked_entries.clear();
+        let expected_gen = self.query_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let (recents, recent_items, mut misses) = if self.fullscreen {
             (Vec::new(), Vec::new(), Vec::new())
         } else {
             super::catalog::collect_start_recents(
-                start_pinned, &catalog, &pinned_ids, runtime, &self.session_icons,
+                start_pinned, &self.catalog, &pinned_ids, runtime, &self.session_icons,
             )
         };
         let recent_miss_ids: HashSet<String> = misses.iter().map(|m| m.app_id.clone()).collect();
-        let (all_items, grid_misses) =
-            build_apps_launcher_items_cached_only(&catalog, &pinned_ids, runtime, &self.session_icons);
-        misses.extend(grid_misses.into_iter().filter(|m| !recent_miss_ids.contains(&m.app_id)));
-        let (tiles, edit, final_layout) = classic::prepare_tiles_and_handler(
-            path, per_page, doc, &catalog, &all_items, locale, !waiting,
+        misses.extend(
+            resolved
+                .grid_misses
+                .into_iter()
+                .filter(|m| !recent_miss_ids.contains(&m.app_id)),
         );
-        remap_misses_to_tile_order(&mut misses, &tiles);
-        let priority_ids = ordered_priority_app_ids(&tiles, &recents);
+        remap_misses_to_tile_order(&mut misses, &resolved.tiles);
+        let priority_ids = ordered_priority_app_ids(&resolved.tiles, &recents);
         self.warm_priority_ids = priority_ids.clone();
         let (classic_state, floating_layout) = match classic {
-            Some(c) => (Some(ClassicState::new(c.columns, c.rows, tiles, Some(edit))), None),
-            None => (None, Some((tiles, edit))),
+            Some(c) => (
+                Some(ClassicState::new(
+                    c.columns,
+                    c.rows,
+                    resolved.tiles,
+                    Some(resolved.edit),
+                )),
+                None,
+            ),
+            None => (None, Some((resolved.tiles, resolved.edit))),
         };
         OpenLauncherData {
-            waiting,
+            waiting: resolved.waiting,
             expected_gen,
-            all_items,
+            all_items: resolved.all_items,
             recent_items,
             misses,
             priority_ids,
-            sort_mode: classic::map_store_sort(final_layout.sort_mode()),
-            scroll_mode: final_layout.scroll_mode(),
+            sort_mode: resolved.sort_mode,
+            scroll_mode: resolved.scroll_mode,
             classic_state,
             floating_layout,
         }
@@ -328,6 +333,7 @@ impl AppsLauncherController {
             return;
         }
         let open_started = Instant::now();
+        self.last_open_started = open_started;
         let was_closing_same_surface = self.closing_anim && self.fullscreen == want_fullscreen;
         self.closing_anim = false;
         if let Ok(mut pop) = popovers.lock() {
@@ -653,11 +659,7 @@ impl AppsLauncherController {
     /// tile pin badges live WITHOUT closing the Apps Launcher window.
     pub fn toggle_pin_app(&self, app_id: &str, should_pin: bool, runtime: &Arc<ShellRuntime>) {
         let catalog_snapshot = if self.catalog.is_empty() {
-            runtime
-                .spotlight_indexer
-                .as_ref()
-                .map(|idx| runtime.merged_launcher_catalog(idx.list_launcher_apps_snapshot()))
-                .unwrap_or_else(|| runtime.merged_launcher_catalog(Vec::new()))
+            runtime.merged_launcher_catalog(Vec::new())
         } else {
             self.catalog.clone()
         };
@@ -721,6 +723,7 @@ impl AppsLauncherController {
         let self_weak = self.self_weak.clone();
         let rt = Arc::clone(runtime);
         let session = Arc::clone(&self.session_icons);
+        let open_started = self.last_open_started;
 
         let _ = thread::Builder::new()
             .name("shell-apps-launcher-catalog-wait".into())
@@ -742,7 +745,7 @@ impl AppsLauncherController {
                     return;
                 }
                 let complete = indexer.is_ready() && rt.uwp_discovery_complete();
-                let mut catalog = rt.merged_launcher_catalog(indexer.list_launcher_apps_snapshot());
+                let mut catalog = rt.merged_launcher_catalog(Vec::new());
                 let (layout_path, per_page, layout_doc) =
                     classic::load_layout_and_merge_catalog(&rt, &mut catalog);
                 if catalog.is_empty() {
@@ -755,7 +758,8 @@ impl AppsLauncherController {
                         return;
                     }
                     ctrl.catalog = catalog.clone();
-                    ctrl.last_ranked_entries = catalog.clone();
+                    ctrl.last_ranked_entries.clear();
+                    ctrl.open_catalog_cache = None;
                 }
                 let pinned_ids = rt.pinned_app_id_set();
                 let recents = rt.apps_recent_records();
@@ -812,33 +816,18 @@ impl AppsLauncherController {
                     state.set_all_apps(all_ui_items);
                     state.set_recent_apps(recent_ui_items);
                 });
-                let (uwp_misses, sta_misses) = partition_launcher_misses(misses);
-                if !uwp_misses.is_empty() {
-                    let g_mta = Arc::clone(&gen_ref);
-                    let o_mta = Arc::clone(&open_ref);
-                    let v_mta = Arc::clone(&vis_ref);
-                    let rt_mta = Arc::clone(&rt);
-                    let s_mta = Arc::clone(&session);
-                    crate::os_services::thread_pool::submit_mta(move || {
-                        hydrate_uwp_launcher_misses_on_mta(
-                            uwp_misses,
-                            expected_gen,
-                            &g_mta,
-                            &o_mta,
-                            &v_mta,
-                            &rt_mta,
-                            &s_mta,
-                        );
-                    });
-                }
-                hydrate_launcher_misses_on_sta(
-                    sta_misses,
-                    expected_gen,
-                    &gen_ref,
-                    &open_ref,
-                    &vis_ref,
-                    &rt,
-                    &session,
+                dispatch_launcher_icon_hydration(
+                    misses,
+                    HydrationContext {
+                        expected_gen,
+                        gen_ref,
+                        open_ref,
+                        vis_ref,
+                        rt,
+                        session,
+                        open_started,
+                    },
+                    false,
                 );
             });
     }
@@ -849,50 +838,19 @@ impl AppsLauncherController {
         expected_gen: u64,
         runtime: &Arc<ShellRuntime>,
     ) {
-        if misses.is_empty() {
-            return;
-        }
-        let (uwp_misses, sta_misses) = partition_launcher_misses(misses);
-
-        if !uwp_misses.is_empty() {
-            let gen_ref = Arc::clone(&self.query_gen);
-            let open_ref = Arc::clone(&self.is_open_flag);
-            let vis_ref = Arc::clone(&self.visible_start_idx);
-            let rt = Arc::clone(runtime);
-            let session = Arc::clone(&self.session_icons);
-            crate::os_services::thread_pool::submit_mta(move || {
-                hydrate_uwp_launcher_misses_on_mta(
-                    uwp_misses,
-                    expected_gen,
-                    &gen_ref,
-                    &open_ref,
-                    &vis_ref,
-                    &rt,
-                    &session,
-                );
-            });
-        }
-
-        if !sta_misses.is_empty() {
-            let gen_ref = Arc::clone(&self.query_gen);
-            let open_ref = Arc::clone(&self.is_open_flag);
-            let vis_ref = Arc::clone(&self.visible_start_idx);
-            let rt = Arc::clone(runtime);
-            let session = Arc::clone(&self.session_icons);
-            let _ = thread::Builder::new()
-                .name("shell-apps-launcher-icons".into())
-                .spawn(move || {
-                    hydrate_launcher_misses_on_sta(
-                        sta_misses,
-                        expected_gen,
-                        &gen_ref,
-                        &open_ref,
-                        &vis_ref,
-                        &rt,
-                        &session,
-                    );
-                });
-        }
+        dispatch_launcher_icon_hydration(
+            misses,
+            HydrationContext {
+                expected_gen,
+                gen_ref: Arc::clone(&self.query_gen),
+                open_ref: Arc::clone(&self.is_open_flag),
+                vis_ref: Arc::clone(&self.visible_start_idx),
+                rt: Arc::clone(runtime),
+                session: Arc::clone(&self.session_icons),
+                open_started: self.last_open_started,
+            },
+            true,
+        );
     }
 
     pub(super) fn clear_closed_catalog(&mut self) {
@@ -901,7 +859,7 @@ impl AppsLauncherController {
         self.last_ranked_entries.clear();
         self.last_ranked_entries.shrink_to_fit();
         super::start_search::clear_start_search_targets(&mut self.start_search_targets);
-        retain_warm_session_icons(
+        let _ = retain_warm_session_icons(
             &self.session_icons,
             &self.warm_priority_ids,
             APPS_LAUNCHER_WARM_GPU_ICONS,

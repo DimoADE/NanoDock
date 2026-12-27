@@ -3,7 +3,7 @@ use std::time::Duration;
 use rune::Tx;
 
 use super::ClassicState;
-use super::state::ScrollAxisState;
+use super::state::{PageAxisState, ScrollAxisState};
 
 /// Maximum visible rows inside an expanded fullscreen Launchpad folder before vertical scrolling.
 pub(super) const FOLDER_MAX_VISIBLE_ROWS: usize = 4;
@@ -11,6 +11,10 @@ pub(super) const FOLDER_MAX_VISIBLE_ROWS: usize = 4;
 const SCROLL_RUBBER_LIMIT_DIP: f32 = 110.0;
 const SCROLL_EDGE_AUTOSCROLL_ZONE_DIP: f32 = 56.0;
 const SCROLL_EDGE_AUTOSCROLL_MAX_SPEED: f32 = 540.0;
+const SWIPE_PAGE_THRESHOLD_DIP: f32 = 60.0;
+const SWIPE_FLICK_MIN_DIST_DIP: f32 = 18.0;
+const SWIPE_FLICK_MIN_VEL_DIP_S: f32 = 380.0;
+const SWIPE_RUBBER_LIMIT_DIP: f32 = 140.0;
 
 /// Smooth macOS/iOS rubber-band damping curve for overscroll & boundary page swipes.
 #[inline]
@@ -366,5 +370,89 @@ pub(super) fn finish_scroll_drag_release(
     } else if !reduce_motion && (-vel_y).abs() > 45.0 {
         axis.velocity = (-vel_y).clamp(-2800.0, 2800.0);
         tx.wake_after(Duration::ZERO);
+    }
+}
+
+/// Applies 1:1 paged-mode background drag with boundary rubber-band damping straight onto
+/// `PageAxisState::live_offset` so dragging never rebuilds or re-lays out the tile tree.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn update_paged_drag_swipe(
+    axis: &mut PageAxisState,
+    page: usize,
+    last_page: usize,
+    size: (f32, f32),
+    start_page_offset: f32,
+    drag_dx: f32,
+    drag_dy: f32,
+    vertical_pages: bool,
+) {
+    let stride = if vertical_pages { size.1 } else { size.0 };
+    axis.ensure_stride(stride, vertical_pages, page);
+    let raw = if vertical_pages { drag_dy } else { drag_dx };
+    let min_pos = -(last_page as f32) * stride;
+    let desired = start_page_offset + raw;
+    let damped = if desired > 0.0 {
+        rubber_band(desired, SWIPE_RUBBER_LIMIT_DIP)
+    } else if desired < min_pos {
+        min_pos + rubber_band(desired - min_pos, SWIPE_RUBBER_LIMIT_DIP)
+    } else {
+        desired
+    };
+    axis.snap(damped);
+}
+
+/// Resolves the target page index on paged-mode background drag release from displacement & flick velocity.
+#[inline]
+pub(super) fn resolve_paged_swipe_target(
+    cur_page: usize,
+    pos: f32,
+    stride: f32,
+    axis_vel: f32,
+) -> usize {
+    let swipe = pos - (-(cur_page as f32) * stride);
+    let flick_next = swipe < -SWIPE_FLICK_MIN_DIST_DIP && axis_vel < -SWIPE_FLICK_MIN_VEL_DIP_S;
+    let flick_prev = swipe > SWIPE_FLICK_MIN_DIST_DIP && axis_vel > SWIPE_FLICK_MIN_VEL_DIP_S;
+    if swipe < -SWIPE_PAGE_THRESHOLD_DIP || flick_next {
+        cur_page.saturating_add(1)
+    } else if swipe > SWIPE_PAGE_THRESHOLD_DIP || flick_prev {
+        cur_page.saturating_sub(1)
+    } else {
+        cur_page
+    }
+}
+
+/// Retargets `PageAxisState` smoothly from `prev_page` to `next_page` using one container spring.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_page_axis_transition(
+    axis: &mut PageAxisState,
+    prev_page: usize,
+    next_page: usize,
+    stride: f32,
+    vertical_pages: bool,
+    initial_vel: f32,
+    reduce_motion: bool,
+    tx: &mut Tx,
+) {
+    if stride <= 0.5 {
+        return;
+    }
+    axis.ensure_stride(stride, vertical_pages, prev_page);
+    let target_pos = -(next_page as f32) * stride;
+    if next_page.abs_diff(prev_page) > 1 {
+        let dir = if next_page > prev_page { 1.0 } else { -1.0 };
+        axis.pos = target_pos + dir * stride;
+    }
+    if reduce_motion {
+        axis.snap(target_pos);
+    } else {
+        axis.spring.pos = axis.pos;
+        if initial_vel.abs() > 1.0 {
+            axis.spring.vel = initial_vel;
+        }
+        axis.spring.retarget(target_pos);
+        axis.sync_live();
+        if !axis.spring.settled {
+            tx.wake_after(Duration::ZERO);
+        }
     }
 }

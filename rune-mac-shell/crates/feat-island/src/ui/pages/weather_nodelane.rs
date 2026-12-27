@@ -283,6 +283,28 @@ pub(crate) fn render_nodelane_weather_backdrop(
     render_weather_sky_backdrop(data.scene, data.is_day, reduce_transparency, &pal)
 }
 
+/// Returns the atmospheric sky edge color matching the anchored EdgeNotch cat-ear edge so the
+/// concave ears blend seamlessly into the NodeLane weather backdrop with zero seam.
+pub(crate) fn weather_notch_edge_color(
+    data: &NodeLaneWeatherData,
+    dock_mode: crate::ui::state::IslandDockMode,
+    reduce_transparency: bool,
+) -> rune::Color {
+    let pal = weather_island_palette(data.scene, data.is_day, reduce_transparency);
+    match dock_mode {
+        crate::ui::state::IslandDockMode::BottomEdge => pal.sky_bottom,
+        crate::ui::state::IslandDockMode::LeftVertical
+        | crate::ui::state::IslandDockMode::RightVertical => rune::Color {
+            r: (pal.sky_top.r + pal.sky_bottom.r) * 0.5,
+            g: (pal.sky_top.g + pal.sky_bottom.g) * 0.5,
+            b: (pal.sky_top.b + pal.sky_bottom.b) * 0.5,
+            a: (pal.sky_top.a + pal.sky_bottom.a) * 0.5,
+        },
+        crate::ui::state::IslandDockMode::TopMenubarFusion
+        | crate::ui::state::IslandDockMode::TopFloating => pal.sky_top,
+    }
+}
+
 fn dispatch_action(s: &NanoIslandState, token: Option<CallbackToken>) -> TxHandler {
     let cb = s.callbacks.on_widget_action.clone();
     TxHandler::any(move |_| {
@@ -693,10 +715,14 @@ pub(crate) fn render_nodelane_weather_body(
         .h_full()
         .grow(1.0)
         .motion(Spring::NONE)
-        .child(el().grow(0.90).min_h(8.0))
+        .child(el().grow(0.90).min_h(4.0))
         .child(render_header(data, &pal))
-        .child(el().grow(1.00).min_h(10.0))
+        .child(el().grow(1.00).min_h(8.0))
         .child(clickable_body)
-        .child(el().grow(0.70).min_h(8.0))
+        .child(el().grow(0.70).min_h(6.0))
         .child(footer)
 }
+
+#[cfg(test)]
+#[path = "weather_nodelane_tests.rs"]
+mod weather_bridge_and_notch_tests;

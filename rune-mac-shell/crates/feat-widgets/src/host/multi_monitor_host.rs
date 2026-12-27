@@ -399,6 +399,7 @@ impl DesktopWidgetsController {
                         let prev_rect = surf.last_rect_px();
                         let _ = surf.apply_pending_on_ui_thread(target, zorder_dirty);
                         if surf.last_rect_px() != prev_rect {
+                            macos_optical::set_hwnd_lens_subrect_px(surf.hwnd(), None);
                             app_sync.wake();
                         }
                     }

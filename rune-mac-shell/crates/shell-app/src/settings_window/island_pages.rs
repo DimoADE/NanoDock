@@ -79,7 +79,13 @@ fn island_appearance_page(
     let dock_idx = match isl.dock_mode {
         2 => 1,
         3 => 2,
-        4 => 3,
+        4 => {
+            if isl.horizontal_align == 2 {
+                4
+            } else {
+                3
+            }
+        }
         _ => 0,
     };
     let mut rows: Vec<(Label, Control)> = vec![
@@ -114,12 +120,13 @@ fn island_appearance_page(
                     IslandDockMenubarFusion,
                     IslandDockLeftVertical,
                     IslandDockRightVertical,
-                    IslandDockBottomEdge,
+                    IslandDockBottomLeft,
+                    IslandDockBottomRight,
                 ],
             ),
         ),
     ];
-    if !matches!(isl.dock_mode, 2 | 3) {
+    if matches!(isl.dock_mode, 0 | 1) {
         rows.push((
             IslandHorizontalAlign,
             choice(
@@ -217,14 +224,19 @@ pub(crate) fn apply_island_set_value(
         IslandShapeStyle => isl.shape_style = v.min(1),
         IslandStyleMode => isl.style_mode = v.min(2),
         IslandColorScheme => isl.color_scheme = v.min(2),
-        IslandDockMode => {
-            isl.dock_mode = match v {
-                1 => 2,
-                2 => 3,
-                3 => 4,
-                _ => 0,
-            };
-        }
+        IslandDockMode => match v {
+            1 => isl.dock_mode = 2,
+            2 => isl.dock_mode = 3,
+            3 => {
+                isl.dock_mode = 4;
+                isl.horizontal_align = 1;
+            }
+            4 => {
+                isl.dock_mode = 4;
+                isl.horizontal_align = 2;
+            }
+            _ => isl.dock_mode = 0,
+        },
         IslandHorizontalAlign => isl.horizontal_align = v.min(2),
         IslandMonitorPolicy => isl.monitor_policy = v.min(1),
         IslandExpandTrigger => isl.expand_trigger = v.min(1),
@@ -361,11 +373,43 @@ mod tests {
         assert!(!def.wheel_switch_enabled, "wheel_switch_enabled must default to false");
         assert!(def.hide_in_fullscreen, "hide_in_fullscreen must default to true");
 
-        // 4 dock mode UI choices: 0=Top(0), 1=Left(2), 2=Right(3), 3=Bottom(4).
+        // 5 dock mode UI choices: 0=Top(0), 1=Left(2), 2=Right(3), 3=BottomLeft(4,1), 4=BottomRight(4,2).
         let mut isl = NanoIslandPreferences::default();
-        for (ui_idx, expected_pref) in [(0, 0), (1, 2), (2, 3), (3, 4)] {
+        for (ui_idx, expected_pref, expected_align) in [
+            (0, 0, None),
+            (1, 2, None),
+            (2, 3, None),
+            (3, 4, Some(1)),
+            (4, 4, Some(2)),
+        ] {
             assert!(apply_island_set_value(&mut isl, IslandDockMode, ui_idx));
             assert_eq!(isl.dock_mode, expected_pref);
+            if let Some(a) = expected_align {
+                assert_eq!(isl.horizontal_align, a);
+            }
+        }
+        // Horizontal alignment row appears only for Top docking, not Left/Right/BottomLeft/BottomRight.
+        let top_isl = NanoIslandPreferences {
+            dock_mode: 0,
+            ..NanoIslandPreferences::default()
+        };
+        assert!(
+            island_appearance_page(&top_isl, shell_ui::UiLocale::ZhCn)
+                .iter()
+                .any(|(l, _)| *l == IslandHorizontalAlign)
+        );
+        for (mode, align) in [(2, 0), (3, 0), (4, 1), (4, 2)] {
+            let side = NanoIslandPreferences {
+                dock_mode: mode,
+                horizontal_align: align,
+                ..NanoIslandPreferences::default()
+            };
+            assert!(
+                !island_appearance_page(&side, shell_ui::UiLocale::ZhCn)
+                    .iter()
+                    .any(|(l, _)| *l == IslandHorizontalAlign),
+                "mode={mode} align={align} should not expose separate horizontal alignment row"
+            );
         }
         // Only 3 material styles: 0=LiquidGlass, 1=Classic, 2=Frosted (no CreamWarm / FloatingCloud).
         for (ui_idx, expected_pref) in [(0, 0), (1, 1), (2, 2), (3, 2)] {

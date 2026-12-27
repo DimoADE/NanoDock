@@ -1,20 +1,85 @@
 //! Multi-tier straight-alpha `48×48` RGBA icon extraction and cache (`appLogoOverride` ->
 //! WinRT `AppDisplayInfo::GetLogo` -> `shell:AppsFolder\<AUMID>` / `.exe`).
+//!
+//! # COM Apartment Discipline
+//! - Pure cache lookups, direct image-file decoding (`load_image_icon_from_path_no_shell_fallback`),
+//!   and WinRT `AppDisplayInfo::GetLogo` execute on the caller's MTA thread.
+//! - All STA-only Shell COM extraction (`extract_icon_from_path` -> `IShellItemImageFactory` /
+//!   `IShellLinkW` / `SHGetFileInfoW`) is strictly routed onto a dedicated STA worker thread
+//!   (`notif-icon-sta`) with bounded timeout so MTA pool threads never trigger `RPC_E_CHANGED_MODE`
+//!   or stall `NOTIFICATIONS_BUSY` on cross-apartment marshaling.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::sync::{Mutex, OnceLock, mpsc};
+use std::time::{Duration, UNIX_EPOCH};
 
+use crossbeam_channel::{Sender, bounded};
 use shell_win32::{extract_icon_from_path, load_image_icon_from_path_no_shell_fallback};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 
 use super::super::app_discovery::extract_app_display_logo_straight_rgba_on_mta;
+use super::super::raii_handles::is_process_shutting_down;
 use super::types::NOTIFICATION_ICON_PX;
 
 type NotificationIconPixels = (u32, u32, Vec<u8>);
 type NotificationIconCacheMap = HashMap<String, NotificationIconPixels>;
 
+const STA_ICON_QUEUE_CAPACITY: usize = 64;
+const STA_ICON_EXTRACT_TIMEOUT: Duration = Duration::from_secs(2);
+
 static ICON_CACHE: OnceLock<Mutex<NotificationIconCacheMap>> = OnceLock::new();
+static STA_ICON_WORKER: OnceLock<Option<Sender<StaIconRequest>>> = OnceLock::new();
+
+struct StaComGuard {
+    should_uninit: bool,
+}
+
+impl StaComGuard {
+    fn enter() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self {
+            should_uninit: hr.is_ok(),
+        }
+    }
+}
+
+impl Drop for StaComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit && !is_process_shutting_down() {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+struct StaIconRequest {
+    logo_shell_path: Option<PathBuf>,
+    secondary_shell_path: Option<PathBuf>,
+    app_id: String,
+    parent_id: Option<String>,
+    is_win_sec: bool,
+    reply: mpsc::SyncSender<Option<NotificationIconPixels>>,
+}
+
+fn sta_icon_worker_tx() -> Option<&'static Sender<StaIconRequest>> {
+    STA_ICON_WORKER
+        .get_or_init(|| {
+            let (tx, rx) = bounded::<StaIconRequest>(STA_ICON_QUEUE_CAPACITY);
+            let spawned = std::thread::Builder::new()
+                .name("notif-icon-sta".to_string())
+                .spawn(move || {
+                    let _sta = StaComGuard::enter();
+                    while let Ok(req) = rx.recv() {
+                        let resolved = resolve_shell_icon_on_sta(&req);
+                        let _ = req.reply.try_send(resolved);
+                    }
+                });
+            spawned.ok().map(|_| tx)
+        })
+        .as_ref()
+}
 
 fn icon_cache() -> &'static Mutex<NotificationIconCacheMap> {
     ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -49,33 +114,39 @@ fn file_fingerprint(path: &str) -> Option<(u64, u128)> {
     Some((meta.len(), mtime_ms))
 }
 
-fn load_image_file_straight_rgba(path: &str) -> Option<NotificationIconPixels> {
+fn load_direct_image_file_straight_rgba(path: &str) -> Option<NotificationIconPixels> {
     let p = Path::new(path);
     if !p.is_file() {
         return None;
     }
-    if let Ok(icon) = load_image_icon_from_path_no_shell_fallback(p, NOTIFICATION_ICON_PX) {
-        let straight = icon.to_straight_rgba();
-        return Some((icon.width, icon.height, straight));
+    let icon = load_image_icon_from_path_no_shell_fallback(p, NOTIFICATION_ICON_PX).ok()?;
+    let straight = icon.to_straight_rgba();
+    Some((icon.width, icon.height, straight))
+}
+
+/// Only allow Shell icon extraction for explicit executable/shortcut/ICO files; NEVER fall back
+/// to Shell `SIIGBF_ICONONLY` on extensionless/temporary/image avatar files (which returns the
+/// blank white document placeholder icon).
+fn shell_extractable_file_path(path: &str) -> Option<PathBuf> {
+    let p = Path::new(path);
+    if !p.is_file() {
+        return None;
     }
-    // Only allow Shell icon extraction for explicit executable/shortcut/ICO files; NEVER fall back
-    // to Shell `SIIGBF_ICONONLY` on extensionless/temporary/image avatar files (which returns the
-    // blank white document placeholder icon).
     let ext = p
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    if matches!(ext.as_str(), "exe" | "dll" | "lnk" | "ico")
-        && let Ok(icon) = extract_icon_from_path(p, NOTIFICATION_ICON_PX)
-    {
-        let straight = icon.to_straight_rgba();
-        return Some((icon.width, icon.height, straight));
-    }
-    None
+    matches!(ext.as_str(), "exe" | "dll" | "lnk" | "ico").then(|| p.to_path_buf())
 }
 
-fn extract_shell_aumid_icon_straight_rgba(aumid: &str) -> Option<NotificationIconPixels> {
+fn extract_shell_path_icon_on_sta(path: &Path) -> Option<NotificationIconPixels> {
+    let icon = extract_icon_from_path(path, NOTIFICATION_ICON_PX).ok()?;
+    let straight = icon.to_straight_rgba();
+    Some((icon.width, icon.height, straight))
+}
+
+fn extract_shell_aumid_icon_on_sta(aumid: &str) -> Option<NotificationIconPixels> {
     let clean = aumid.trim();
     if clean.is_empty() {
         return None;
@@ -83,18 +154,13 @@ fn extract_shell_aumid_icon_straight_rgba(aumid: &str) -> Option<NotificationIco
     // 1. Direct filesystem `.exe` path (if primary_id is a path)
     if (clean.contains('\\') || clean.contains('/'))
         && Path::new(clean).is_file()
-        && let Ok(icon) = extract_icon_from_path(Path::new(clean), NOTIFICATION_ICON_PX)
+        && let Some(hit) = extract_shell_path_icon_on_sta(Path::new(clean))
     {
-        let straight = icon.to_straight_rgba();
-        return Some((icon.width, icon.height, straight));
+        return Some(hit);
     }
     // 2. Shell `shell:AppsFolder\<AUMID>` extraction (works for UWP, MSIX, and Electron/Win32 AUMIDs)
     let virtual_path = PathBuf::from(format!(r"shell:AppsFolder\{clean}"));
-    if let Ok(icon) = extract_icon_from_path(&virtual_path, NOTIFICATION_ICON_PX) {
-        let straight = icon.to_straight_rgba();
-        return Some((icon.width, icon.height, straight));
-    }
-    None
+    extract_shell_path_icon_on_sta(&virtual_path)
 }
 
 fn is_windows_security_identifier(id: &str) -> bool {
@@ -115,16 +181,15 @@ fn is_windows_security_identifier(id: &str) -> bool {
 /// UWP/MSIX package on Windows 11, legacy `Microsoft.Windows.SecHealthUI`, or
 /// `%SystemRoot%\System32\SecurityHealthSystray.exe`) so Windows Security notifications render
 /// their authentic icon instead of a single-letter `"S"` fallback badge.
-fn extract_windows_security_icon_straight_rgba() -> Option<NotificationIconPixels> {
+fn extract_windows_security_icon_on_sta() -> Option<NotificationIconPixels> {
     const AUMID_CANDIDATES: &[&str] = &[
         "Microsoft.SecHealthUI_8wekyb3d8bbwe!SecHealthUI",
         "Microsoft.Windows.SecHealthUI_cw5n1h2txyewy!SecHealthUI",
     ];
     for aumid in AUMID_CANDIDATES {
         let virtual_path = PathBuf::from(format!(r"shell:AppsFolder\{aumid}"));
-        if let Ok(icon) = extract_icon_from_path(&virtual_path, NOTIFICATION_ICON_PX) {
-            let straight = icon.to_straight_rgba();
-            return Some((icon.width, icon.height, straight));
+        if let Some(hit) = extract_shell_path_icon_on_sta(&virtual_path) {
+            return Some(hit);
         }
     }
     let sys_root = std::env::var_os("SystemRoot")
@@ -133,22 +198,85 @@ fn extract_windows_security_icon_straight_rgba() -> Option<NotificationIconPixel
     for exe in ["SecurityHealthSystray.exe", "SecurityHealthUI.exe"] {
         let path = sys_root.join("System32").join(exe);
         if path.is_file()
-            && let Ok(icon) = extract_icon_from_path(&path, NOTIFICATION_ICON_PX)
+            && let Some(hit) = extract_shell_path_icon_on_sta(&path)
         {
-            let straight = icon.to_straight_rgba();
-            return Some((icon.width, icon.height, straight));
+            return Some(hit);
         }
     }
     None
 }
 
-pub(super) fn resolve_notification_icon_on_mta(
+fn resolve_shell_icon_on_sta(req: &StaIconRequest) -> Option<NotificationIconPixels> {
+    req.logo_shell_path
+        .as_deref()
+        .and_then(extract_shell_path_icon_on_sta)
+        .or_else(|| {
+            req.secondary_shell_path
+                .as_deref()
+                .and_then(extract_shell_path_icon_on_sta)
+        })
+        .or_else(|| extract_shell_aumid_icon_on_sta(&req.app_id))
+        .or_else(|| {
+            req.parent_id
+                .as_deref()
+                .and_then(extract_shell_aumid_icon_on_sta)
+        })
+        .or_else(|| req.is_win_sec.then(extract_windows_security_icon_on_sta).flatten())
+}
+
+fn dispatch_shell_icon_to_sta(
+    logo_override_path: Option<&str>,
+    secondary_icon_path: Option<&str>,
+    app_id: &str,
+    parent_id: Option<&str>,
+    is_win_sec: bool,
+    timeout: Duration,
+) -> Option<NotificationIconPixels> {
+    if timeout.is_zero() || is_process_shutting_down() {
+        return None;
+    }
+    let logo_shell_path = logo_override_path.and_then(shell_extractable_file_path);
+    let secondary_shell_path = secondary_icon_path
+        .filter(|sec| Some(*sec) != logo_override_path)
+        .and_then(shell_extractable_file_path);
+    let clean_app_id = app_id.trim();
+    let clean_parent_id = parent_id.map(str::trim).filter(|s| !s.is_empty());
+    if logo_shell_path.is_none()
+        && secondary_shell_path.is_none()
+        && clean_app_id.is_empty()
+        && clean_parent_id.is_none()
+        && !is_win_sec
+    {
+        return None;
+    }
+
+    let tx = sta_icon_worker_tx()?;
+    let (reply_tx, reply_rx) = mpsc::sync_channel::<Option<NotificationIconPixels>>(1);
+    let req = StaIconRequest {
+        logo_shell_path,
+        secondary_shell_path,
+        app_id: clean_app_id.to_string(),
+        parent_id: clean_parent_id.map(str::to_string),
+        is_win_sec,
+        reply: reply_tx,
+    };
+    if tx.try_send(req).is_err() {
+        return None;
+    }
+    reply_rx
+        .recv_timeout(timeout.min(STA_ICON_EXTRACT_TIMEOUT))
+        .ok()
+        .flatten()
+}
+
+pub(super) fn resolve_notification_icon_on_mta_with_sta_budget(
     icon_key: &str,
     logo_override_path: Option<&str>,
     secondary_icon_path: Option<&str>,
     winrt_display_info: Option<&windows::ApplicationModel::AppDisplayInfo>,
     app_id: &str,
     parent_id: Option<&str>,
+    sta_budget: Duration,
 ) -> Option<NotificationIconPixels> {
     let effective_cache_key = match logo_override_path.and_then(file_fingerprint) {
         Some((len, mtime_ms)) => format!("{icon_key}#{len}:{mtime_ms}"),
@@ -162,26 +290,55 @@ pub(super) fn resolve_notification_icon_on_mta(
         || parent_id.is_some_and(is_windows_security_identifier)
         || is_windows_security_identifier(icon_key);
 
+    // 1. MTA-safe fast paths: direct image decoding & WinRT AppDisplayInfo::GetLogo.
     let resolved = logo_override_path
-        .and_then(load_image_file_straight_rgba)
+        .and_then(load_direct_image_file_straight_rgba)
         .or_else(|| {
             secondary_icon_path
                 .filter(|sec| Some(*sec) != logo_override_path)
-                .and_then(load_image_file_straight_rgba)
+                .and_then(load_direct_image_file_straight_rgba)
         })
         .or_else(|| {
             winrt_display_info
                 .and_then(|d| extract_app_display_logo_straight_rgba_on_mta(d, NOTIFICATION_ICON_PX))
         })
-        .or_else(|| extract_shell_aumid_icon_straight_rgba(app_id))
-        .or_else(|| parent_id.and_then(extract_shell_aumid_icon_straight_rgba))
-        .or_else(|| is_win_sec.then(extract_windows_security_icon_straight_rgba).flatten());
+        // 2. STA-only Shell COM fallback (`extract_icon_from_path` / `shell:AppsFolder\<AUMID>`),
+        //    strictly routed off MTA pool threads onto `notif-icon-sta` with bounded timeout.
+        .or_else(|| {
+            dispatch_shell_icon_to_sta(
+                logo_override_path,
+                secondary_icon_path,
+                app_id,
+                parent_id,
+                is_win_sec,
+                sta_budget,
+            )
+        });
 
     // Cache positive hits only so transiently unreadable/empty avatar files can resolve on retry.
     if let Some(ref hit) = resolved {
         cache_store_icon(effective_cache_key, hit.clone());
     }
     resolved
+}
+
+pub(super) fn resolve_notification_icon_on_mta(
+    icon_key: &str,
+    logo_override_path: Option<&str>,
+    secondary_icon_path: Option<&str>,
+    winrt_display_info: Option<&windows::ApplicationModel::AppDisplayInfo>,
+    app_id: &str,
+    parent_id: Option<&str>,
+) -> Option<NotificationIconPixels> {
+    resolve_notification_icon_on_mta_with_sta_budget(
+        icon_key,
+        logo_override_path,
+        secondary_icon_path,
+        winrt_display_info,
+        app_id,
+        parent_id,
+        STA_ICON_EXTRACT_TIMEOUT,
+    )
 }
 
 #[cfg(test)]

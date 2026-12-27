@@ -38,6 +38,22 @@ pub fn namespace_key(source_dir: Option<&Path>, widget_id: &str) -> String {
     }
 }
 
+/// Derives a per-instance KV namespace key so multiple desktop/Notification Center/Island
+/// instances of the same widget maintain independent runtime state (`instance_id == 0` falls back
+/// to the legacy shared `namespace_key`).
+pub fn instance_namespace_key(
+    source_dir: Option<&Path>,
+    widget_id: &str,
+    instance_id: u64,
+) -> String {
+    let base = namespace_key(source_dir, widget_id);
+    if instance_id == 0 {
+        base
+    } else {
+        format!("{base}#{instance_id}")
+    }
+}
+
 /// Encodes a KV storage key into a reversible, collision-free, case-insensitive-safe filename stem
 /// (`kv-<encoded>`). Bytes outside `[a-z0-9-]` (including uppercase ASCII, `_`, `/`, `:`, and
 /// non-ASCII UTF-8) are percent-style hex-escaped as `_xx`.

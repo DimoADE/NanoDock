@@ -45,6 +45,7 @@ pub(super) fn load_cached_layout(path: &Path) -> Layout {
 }
 
 pub(super) fn store_cached_layout(path: &Path, layout: Layout) {
+    crate::state::bump_launchpad_layout_cache_epoch();
     let epoch = crate::state::launchpad_layout_cache_epoch();
     *layout_cache().lock().unwrap_or_else(|e| e.into_inner()) =
         Some((epoch, path.to_path_buf(), layout));
@@ -107,23 +108,26 @@ pub(crate) fn spawn_deferred_prewarm(
         });
 }
 
+/// Number of highest-priority disk-cached (`RNICON01`) icons pre-warmed into RAM on background
+/// startup (covers Page 1 + Page 2 = 70 tiles plus common folder 3x3 preview members).
+const APPS_LAUNCHER_PREWARM_DISK_ICONS: usize = 80;
+
 fn prewarm_first_page_icons_from_disk(runtime: &ShellRuntime) {
-    let raw_snap = runtime
-        .spotlight_indexer
-        .as_ref()
-        .map(|idx| idx.list_launcher_apps_snapshot())
-        .unwrap_or_default();
-    let mut catalog = runtime.merged_launcher_catalog(raw_snap);
+    let mut catalog = runtime.merged_launcher_catalog(Vec::new());
     let (_, _, layout_doc) = load_layout_and_merge_catalog(runtime, &mut catalog);
     if catalog.is_empty() {
         return;
     }
     let by_id: HashMap<&str, &SpotlightEntry> =
         catalog.iter().map(|e| (e.id.as_str(), e)).collect();
-    let mut seen: HashSet<&str> = HashSet::with_capacity(64);
-    let mut ordered: Vec<&SpotlightEntry> = Vec::with_capacity(64);
-    // Prioritize Page 1 layout entries (including folder preview members), then fall back to catalog order.
-    for item in layout_doc.items().iter().take(48) {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(APPS_LAUNCHER_PREWARM_DISK_ICONS);
+    let mut ordered: Vec<&SpotlightEntry> = Vec::with_capacity(APPS_LAUNCHER_PREWARM_DISK_ICONS);
+    // Prioritize Page 1 + Page 2 layout entries (including each folder's first 9 preview members),
+    // then fill remaining budget from catalog order.
+    for item in layout_doc.items() {
+        if ordered.len() >= APPS_LAUNCHER_PREWARM_DISK_ICONS {
+            break;
+        }
         match item {
             Item::App(id) => {
                 if seen.insert(id.as_str())
@@ -134,6 +138,9 @@ fn prewarm_first_page_icons_from_disk(runtime: &ShellRuntime) {
             }
             Item::Folder { apps, .. } => {
                 for id in apps.iter().take(9) {
+                    if ordered.len() >= APPS_LAUNCHER_PREWARM_DISK_ICONS {
+                        break;
+                    }
                     if seen.insert(id.as_str())
                         && let Some(&entry) = by_id.get(id.as_str())
                     {
@@ -143,9 +150,9 @@ fn prewarm_first_page_icons_from_disk(runtime: &ShellRuntime) {
             }
         }
     }
-    if ordered.len() < 48 {
+    if ordered.len() < APPS_LAUNCHER_PREWARM_DISK_ICONS {
         for entry in &catalog {
-            if ordered.len() >= 48 {
+            if ordered.len() >= APPS_LAUNCHER_PREWARM_DISK_ICONS {
                 break;
             }
             if seen.insert(entry.id.as_str()) {
@@ -153,17 +160,23 @@ fn prewarm_first_page_icons_from_disk(runtime: &ShellRuntime) {
             }
         }
     }
+    let mut priority_ids: Vec<String> = Vec::with_capacity(ordered.len());
     for entry in ordered {
         let aumid = crate::state::resolve_uwp_aumid(
             entry.aumid.as_deref(),
             entry.launch_path.as_deref(),
         );
-        let _ = runtime.icon_store.try_warm_launcher_icon_from_disk(
+        if runtime.icon_store.try_warm_launcher_icon_from_disk(
             &entry.id,
             entry.icon_path.as_deref(),
             entry.launch_path.as_deref(),
             aumid.as_deref(),
-        );
+        ) {
+            priority_ids.push(entry.id.clone());
+        }
+    }
+    if !priority_ids.is_empty() {
+        runtime.icon_store.prioritize_launcher_icon_lru(&priority_ids);
     }
 }
 
@@ -575,15 +588,11 @@ fn refresh_open_apps_launcher(ctrl: &mut AppsLauncherController, ui: &Arc<ShellR
         0.0
     };
     let locale = ui.locale();
-    let mut catalog = ui.merged_launcher_catalog(
-        ui.spotlight_indexer
-            .as_ref()
-            .map(|idx| idx.list_launcher_apps_snapshot())
-            .unwrap_or_default(),
-    );
+    ctrl.open_catalog_cache = None;
+    let mut catalog = ui.merged_launcher_catalog(Vec::new());
     let (layout_path, per_page, layout) = load_layout_and_merge_catalog(ui, &mut catalog);
     ctrl.catalog = catalog.clone();
-    ctrl.last_ranked_entries = catalog.clone();
+    ctrl.last_ranked_entries.clear();
     let pinned_ids = ui.pinned_app_id_set();
     let (recents, recent_ui_items, mut misses) = if ctrl.fullscreen {
         (Vec::new(), Vec::new(), Vec::new())
@@ -619,6 +628,7 @@ fn refresh_open_apps_launcher(ctrl: &mut AppsLauncherController, ui: &Arc<ShellR
     );
     super::hydration::remap_misses_to_tile_order(&mut misses, &built_tiles);
     let priority_ids = super::hydration::ordered_priority_app_ids(&built_tiles, &recents);
+    ctrl.warm_priority_ids = priority_ids.clone();
     ui.icon_store.prioritize_launcher_icon_lru(&priority_ids);
     let expected_gen = ctrl
         .query_gen

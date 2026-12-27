@@ -241,7 +241,8 @@ impl HealthEngine {
     }
 
     fn check_water_alert(&mut self, now_unix_secs: i64, alerts: &mut Vec<IslandAlertBanner>) {
-        if !self.config.water_enabled || self.water_alert_pending {
+        self.water_alert_pending = false;
+        if !self.config.water_enabled {
             return;
         }
         if self.config.water_daily_goal_ml > 0
@@ -252,15 +253,15 @@ impl HealthEngine {
         let interval_secs = i64::from(self.config.water_interval_mins.max(1)) * 60;
         let anchor = self.water_anchor_unix.unwrap_or(now_unix_secs);
         if now_unix_secs.saturating_sub(anchor) >= interval_secs {
-            self.water_alert_pending = true;
+            self.water_anchor_unix = Some(now_unix_secs);
             let cup = self.config.water_cup_ml.max(50);
             alerts.push(IslandAlertBanner {
                 id: format!("health-water-{now_unix_secs}"),
                 kind: IslandAlertKind::HealthReminder,
                 title: "饮水提醒".to_owned(),
                 body: format!(
-                    "今日已饮 {} / {} ml，补充一杯 {} ml 吧",
-                    self.water_drank_ml, self.config.water_daily_goal_ml, cup
+                    "今日 {}/{} ml · 补充一杯吧",
+                    self.water_drank_ml, self.config.water_daily_goal_ml
                 ),
                 action_label: Some(format!("喝水 +{cup}ml")),
                 action_payload: Some(format!("health:water:{cup}")),
@@ -270,19 +271,20 @@ impl HealthEngine {
     }
 
     fn check_sedentary_alert(&mut self, now_unix_secs: i64, alerts: &mut Vec<IslandAlertBanner>) {
-        if !self.config.sedentary_enabled || self.sedentary_alert_pending {
+        self.sedentary_alert_pending = false;
+        if !self.config.sedentary_enabled {
             return;
         }
         let interval_mins = self.config.sedentary_interval_mins.max(1);
         let interval_secs = i64::from(interval_mins) * 60;
         let anchor = self.sedentary_anchor_unix.unwrap_or(now_unix_secs);
         if now_unix_secs.saturating_sub(anchor) >= interval_secs {
-            self.sedentary_alert_pending = true;
+            self.sedentary_anchor_unix = Some(now_unix_secs);
             alerts.push(IslandAlertBanner {
                 id: format!("health-sedentary-{now_unix_secs}"),
                 kind: IslandAlertKind::HealthReminder,
                 title: "久坐提醒".to_owned(),
-                body: format!("已持续专注 {interval_mins} 分钟，起身走动伸展 2 分钟吧"),
+                body: format!("已专注 {interval_mins} 分钟 · 起身活动一下"),
                 action_label: Some("已活动".to_owned()),
                 action_payload: Some("health:ack:sedentary".to_owned()),
                 ttl_secs: 25,
@@ -291,19 +293,20 @@ impl HealthEngine {
     }
 
     fn check_eye_care_alert(&mut self, now_unix_secs: i64, alerts: &mut Vec<IslandAlertBanner>) {
-        if !self.config.eye_care_enabled || self.eye_care_alert_pending {
+        self.eye_care_alert_pending = false;
+        if !self.config.eye_care_enabled {
             return;
         }
         let interval_mins = self.config.eye_care_interval_mins.max(1);
         let interval_secs = i64::from(interval_mins) * 60;
         let anchor = self.eye_care_anchor_unix.unwrap_or(now_unix_secs);
         if now_unix_secs.saturating_sub(anchor) >= interval_secs {
-            self.eye_care_alert_pending = true;
+            self.eye_care_anchor_unix = Some(now_unix_secs);
             alerts.push(IslandAlertBanner {
                 id: format!("health-eyecare-{now_unix_secs}"),
                 kind: IslandAlertKind::HealthReminder,
                 title: "护眼 20-20-20".to_owned(),
-                body: format!("用眼已满 {interval_mins} 分钟，远眺 6 米外景物 20 秒放松睫状肌"),
+                body: format!("用眼已满 {interval_mins} 分钟 · 远眺 20 秒"),
                 action_label: Some("已远眺".to_owned()),
                 action_payload: Some("health:ack:eye_care".to_owned()),
                 ttl_secs: 25,
@@ -415,5 +418,46 @@ fn remaining_mins(enabled: bool, anchor: Option<i64>, interval_mins: u32, now_un
         0
     } else {
         (rem as u64).div_ceil(60) as u32
+    }
+}
+
+#[cfg(test)]
+mod health_repeat_tests {
+    use super::*;
+
+    #[test]
+    fn health_reminders_repeat_on_schedule_without_ack_and_work_all_day_when_unbounded() {
+        let mut engine = HealthEngine::new(HealthReminderConfig {
+            water_enabled: true,
+            water_daily_goal_ml: 2000,
+            water_cup_ml: 250,
+            water_interval_mins: 60,
+            active_start_hour: 0,
+            active_end_hour: 0,
+            sedentary_enabled: true,
+            sedentary_interval_mins: 45,
+            eye_care_enabled: true,
+            eye_care_interval_mins: 20,
+        });
+        let tz = 8 * 3600;
+        // 22:38 CST (late night, outside legacy 9..22 window)
+        let t0 = 1_766_414_280;
+        assert!(engine.tick(t0, tz, &[]).is_empty());
+
+        let a1 = engine.tick(t0 + 20 * 60, tz, &[]);
+        assert_eq!(a1.len(), 1);
+        assert_eq!(a1[0].kind, IslandAlertKind::HealthReminder);
+        assert!(a1[0].id.starts_with("health-eyecare-"));
+
+        // Even without manual ack, countdown restarts cleanly at 20m and fires again at +40m.
+        assert_eq!(engine.state(t0 + 20 * 60).next_eye_care_mins, 20);
+        let a2 = engine.tick(t0 + 40 * 60, tz, &[]);
+        assert_eq!(a2.len(), 1);
+        assert!(a2[0].id.starts_with("health-eyecare-"));
+
+        // Legacy persisted `*_alert_pending: true` never blocks subsequent reminders.
+        engine.sedentary_alert_pending = true;
+        let a3 = engine.tick(t0 + 45 * 60, tz, &[]);
+        assert!(a3.iter().any(|a| a.id.starts_with("health-sedentary-")));
     }
 }

@@ -218,6 +218,7 @@ fn handle_detached_drag_phase(
     {
         match phase {
             IslandDragPhase::Down => {
+                let _ = ctrl.unshrink_compact_canvas(host_drag_phase.as_ref());
                 if let Some(pos) = cursor_px {
                     ctrl.detached_pool.begin_drag_grab(widget_id, pos);
                 }
@@ -349,40 +350,6 @@ pub(crate) fn build_detached_callbacks(
         on_media_play_pause: Some(on_media_play_pause),
         on_media_next: Some(on_media_next),
     }
-}
-
-/// Ensures a computed static bridge canvas envelope covers both `main_capsule_px` and the full
-/// `460×268` `detached_rect_px` with `pad_px` margin, clamped cleanly inside `mon_bounds`.
-#[inline]
-pub(crate) fn clamp_bridge_envelope_with_pad_px(
-    raw_env: RectPx,
-    main_capsule_px: RectPx,
-    detached_rect_px: RectPx,
-    mon_bounds: RectPx,
-    pad_px: i32,
-) -> RectPx {
-    RectPx::new(
-        raw_env
-            .left
-            .min(detached_rect_px.left.saturating_sub(pad_px))
-            .min(main_capsule_px.left.saturating_sub(pad_px))
-            .max(mon_bounds.left),
-        raw_env
-            .top
-            .min(detached_rect_px.top.saturating_sub(pad_px))
-            .min(main_capsule_px.top.saturating_sub(pad_px))
-            .max(mon_bounds.top),
-        raw_env
-            .right
-            .max(detached_rect_px.right.saturating_add(pad_px))
-            .max(main_capsule_px.right.saturating_add(pad_px))
-            .min(mon_bounds.right),
-        raw_env
-            .bottom
-            .max(detached_rect_px.bottom.saturating_add(pad_px))
-            .max(main_capsule_px.bottom.saturating_add(pad_px))
-            .min(mon_bounds.bottom),
-    )
 }
 
 #[inline]

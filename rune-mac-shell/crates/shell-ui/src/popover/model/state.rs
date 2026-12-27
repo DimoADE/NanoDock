@@ -109,6 +109,7 @@ impl PopoverState {
             PopoverContent::StackEditor(ed) => ed.locale,
             PopoverContent::WidgetInspector(insp) => insp.locale,
             PopoverContent::WidgetSettings(ws) => ws.locale,
+            PopoverContent::WidgetInlineEditor(ed) => ed.locale,
             PopoverContent::VolumeHud { locale, .. }
             | PopoverContent::DownloadsStack { locale, .. }
             | PopoverContent::WindowFan { locale, .. }
@@ -529,6 +530,15 @@ impl PopoverState {
                     rt.edit_alt.set_single_line(true);
                 }
             }
+            PopoverContent::WidgetInlineEditor(ed) => {
+                self.locale = ed.locale;
+                if let Some(rt) = self.widget_settings_runtime_mut() {
+                    rt.edit = TextEdit::new(&ed.initial_primary);
+                    rt.edit.set_single_line(true);
+                    rt.edit_alt = TextEdit::new(&ed.initial_secondary);
+                    rt.edit_alt.set_single_line(true);
+                }
+            }
             PopoverContent::VolumeHud { locale, .. }
             | PopoverContent::DownloadsStack { locale, .. }
             | PopoverContent::WindowFan { locale, .. }
@@ -576,7 +586,8 @@ impl PopoverState {
                 | PopoverContent::WidgetGallery(_)
                 | PopoverContent::StackEditor(_)
                 | PopoverContent::WidgetInspector(_)
-                | PopoverContent::WidgetSettings(_) => PANEL_POP_INITIAL_SCALE,
+                | PopoverContent::WidgetSettings(_)
+                | PopoverContent::WidgetInlineEditor(_) => PANEL_POP_INITIAL_SCALE,
                 PopoverContent::Menu { .. }
                 | PopoverContent::Tooltip(_)
                 | PopoverContent::TrayOverflow { .. }
@@ -814,6 +825,7 @@ impl PopoverState {
             PopoverContent::StackEditor(ed) => ed.locale = locale,
             PopoverContent::WidgetInspector(insp) => insp.locale = locale,
             PopoverContent::WidgetSettings(ws) => ws.locale = locale,
+            PopoverContent::WidgetInlineEditor(ed) => ed.locale = locale,
             PopoverContent::VolumeHud { locale: loc, .. }
             | PopoverContent::DownloadsStack { locale: loc, .. }
             | PopoverContent::WindowFan { locale: loc, .. }

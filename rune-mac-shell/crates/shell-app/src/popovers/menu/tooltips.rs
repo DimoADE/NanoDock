@@ -52,7 +52,7 @@ pub fn show_tray_tooltip_bubble_on_monitor(
     runtime: &Arc<ShellRuntime>,
     popovers: &Arc<Mutex<PopoverController>>,
 ) {
-    if let Ok(mut ctrl) = popovers.lock() {
+    if let Ok(mut ctrl) = popovers.try_lock() {
         ctrl.show_tray_tooltip_on_monitor(
             tray_id.to_string(),
             tooltip.to_string(),
@@ -65,24 +65,25 @@ pub fn show_tray_tooltip_bubble_on_monitor(
 }
 
 /// Dismisses any visible tray tooltip bubble without disturbing open menus or Control Center.
+///
+/// Uses non-blocking `try_lock` and lock-free Win32 teardown so reentrant Win32 WndProc calls
+/// (`WM_MOUSELEAVE`) can never self-deadlock on `Mutex<PopoverController>`.
 pub fn hide_tray_tooltip_bubble(
     runtime: &ShellRuntime,
     popovers: &Arc<Mutex<PopoverController>>,
 ) {
-    if let Ok(mut ctrl) = popovers.lock() {
-        ctrl.close_tooltip_only(runtime);
-    }
+    let _ = PopoverController::try_close_tooltip_only_arc(popovers, runtime);
 }
 
 /// Immediately hard-hides any visible tray tooltip bubble in `0 ms` (`hide_overlay_window` +
 /// `PopoverState::hard_hide`) without disturbing open menus, Control Center, or Spotlight.
+///
+/// Uses non-blocking `try_lock` and lock-free Win32 teardown so WndProc callers never deadlock.
 pub fn hard_hide_tray_tooltip_bubble(
     runtime: &ShellRuntime,
     popovers: &Arc<Mutex<PopoverController>>,
 ) {
-    if let Ok(mut ctrl) = popovers.lock() {
-        ctrl.close_tooltip_hard(runtime);
-    }
+    let _ = PopoverController::try_close_tooltip_hard_arc(popovers, runtime);
 }
 
 /// Shows the MenuBar external network icon's frosted hover focus-tooltip bubble directly below
@@ -97,7 +98,7 @@ pub fn show_menubar_network_hover_tooltip_on_monitor(
     if runtime.is_menubar_popover_open() {
         return;
     }
-    if let Ok(mut ctrl) = popovers.lock() {
+    if let Ok(mut ctrl) = popovers.try_lock() {
         ctrl.show_tray_tooltip_on_monitor(
             MENUBAR_NETWORK_TOOLTIP_ID.to_string(),
             tooltip.to_string(),
@@ -115,7 +116,5 @@ pub fn hide_menubar_network_hover_tooltip(
     runtime: &ShellRuntime,
     popovers: &Arc<Mutex<PopoverController>>,
 ) {
-    if let Ok(mut ctrl) = popovers.lock() {
-        ctrl.close_network_tooltip_hard(runtime);
-    }
+    let _ = PopoverController::try_close_network_tooltip_hard_arc(popovers, runtime);
 }

@@ -10,9 +10,8 @@
 mod enabled {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex, Weak};
-    use std::time::Duration;
 
-    use feat_widgets::host::bridge::GalleryWindowEditFn;
+    use feat_widgets::host::bridge::{GalleryWindowEditFn, WidgetSettingsWindowEditFn};
     use feat_widgets::{
         DesktopWidgetsInitLayout, UiStageGuard, WIDGETS_FEATURE_ID, WeakWidgetsHostHandle,
         WidgetBackdropCaptureHandle, WidgetBtDeviceSample, WidgetMediaSample,
@@ -39,7 +38,7 @@ mod enabled {
         start_widget_dev_hotkey,
     };
     use nano_config::NanoIslandPreferences;
-    use nano_i18n::{AppUserError, UiLocale};
+    use nano_i18n::UiLocale;
     use nano_shell_api::{AppCommand, FeatureRegistry, SettingsContributor, ShellFeature};
     use rune::{AnyWindowSpec, App, AppHandle, NativeSurface, WindowHandle};
     use shell_compositor::{DesktopWidgetsSurfaceWakeHandle, PopoverAnchor};
@@ -179,7 +178,13 @@ mod enabled {
         fn surface_style(&self) -> GlobalSurfaceStyle {
             let cfg = self.runtime.settings_arc();
             let tinted = cfg.glass_style == shell_win32::dock_store::GlassStyle::Tinted;
-            GlobalSurfaceStyle::from_flags(cfg.preferences.frosted, tinted, cfg.preferences.blur)
+            GlobalSurfaceStyle::from_flags(
+                cfg.preferences.frosted,
+                tinted,
+                cfg.preferences.effective_dock_blur(),
+            )
+            .with_low_cost_igpu(crate::state::detected_low_cost_igpu().unwrap_or(false))
+            .with_host_backdrop_unavailable(!shell_compositor::is_host_backdrop_supported())
         }
 
         fn allow_screenshots(&self) -> bool {
@@ -559,6 +564,29 @@ mod enabled {
             }
         }
 
+        fn has_widget_settings_window(&self) -> bool {
+            crate::settings_window::widget_settings_host::has_widget_settings_window(&self.runtime)
+        }
+
+        fn is_widget_settings_window_visible(&self) -> bool {
+            crate::settings_window::widget_settings_host::is_widget_settings_window_visible(
+                &self.runtime,
+            )
+        }
+
+        fn update_widget_settings_window(&self, edit: WidgetSettingsWindowEditFn) {
+            crate::settings_window::widget_settings_host::update_widget_settings_window(
+                &self.runtime,
+                edit,
+            );
+        }
+
+        fn present_widget_settings_window(&self) {
+            crate::settings_window::widget_settings_host::present_widget_settings_window(
+                &self.runtime,
+            );
+        }
+
         fn sample_network_kbps(&self) -> (u32, u32) {
             crate::os_services::throughput::sample_physical_network_kbps()
         }
@@ -670,99 +698,10 @@ mod enabled {
         }
 
         fn dispatch_island_account_action(&self, action: GalleryIslandAction) -> Option<String> {
-            let rt = Arc::clone(&self.runtime);
-            let run = move || {
-                let locale = rt.locale();
-                let feedback = match action {
-                    GalleryIslandAction::UpsertMailAccount { config, password } => {
-                        match rt.island_upsert_mail_account(config, password) {
-                            Ok(()) => Some(AppUserError::IslandMailAccountSaved.localize(locale)),
-                            Err(e) => Some(e),
-                        }
-                    }
-                    GalleryIslandAction::DeleteMailAccount(id) => {
-                        rt.island_delete_mail_account(&id);
-                        Some(AppUserError::IslandMailAccountRemoved.localize(locale))
-                    }
-                    GalleryIslandAction::SyncMailNow => {
-                        rt.island_sync_mail_now();
-                        Some(AppUserError::IslandMailSyncTriggered.localize(locale))
-                    }
-                    GalleryIslandAction::UpsertCalendarAccount {
-                        account_id,
-                        label,
-                        provider,
-                        endpoint_url,
-                        username,
-                        password,
-                    } => match rt.island_upsert_calendar_account(
-                        account_id,
-                        label,
-                        provider,
-                        endpoint_url,
-                        username,
-                        password,
-                    ) {
-                        Ok(()) => Some(AppUserError::IslandCalendarAccountSaved.localize(locale)),
-                        Err(e) => Some(e),
-                    },
-                    GalleryIslandAction::DeleteCalendarAccount(id) => {
-                        rt.island_delete_calendar_account(&id);
-                        Some(AppUserError::IslandCalendarAccountRemoved.localize(locale))
-                    }
-                    GalleryIslandAction::SyncCalendarNow => {
-                        rt.island_sync_calendar_now();
-                        Some(AppUserError::IslandCalendarSyncTriggered.localize(locale))
-                    }
-                    GalleryIslandAction::UpsertAiAccount {
-                        account_id,
-                        label,
-                        provider,
-                        endpoint_url,
-                        api_key,
-                        pin_on_resident_bar,
-                    } => match rt.island_upsert_ai_account(
-                        account_id,
-                        label,
-                        provider,
-                        endpoint_url,
-                        api_key,
-                        pin_on_resident_bar,
-                    ) {
-                        Ok(()) => Some(AppUserError::IslandAiAccountSaved.localize(locale)),
-                        Err(e) => Some(e),
-                    },
-                    GalleryIslandAction::DeleteAiAccount(id) => {
-                        rt.island_delete_ai_account(&id);
-                        Some(AppUserError::IslandAiAccountRemoved.localize(locale))
-                    }
-                    GalleryIslandAction::SyncAiNow => {
-                        rt.island_sync_ai_now();
-                        Some(AppUserError::IslandAiSyncTriggered.localize(locale))
-                    }
-                    _ => None,
-                };
-                let mail_accounts = rt.island_mail_account_summaries();
-                let calendar_accounts = rt.island_calendar_account_summaries();
-                let ai_accounts = rt.island_ai_account_summaries();
-                if let Some(handle) = std::sync::OnceLock::get(&rt.windows.widget_gallery) {
-                    handle.update(move |s, tx| {
-                        s.island_studio.mail_accounts = mail_accounts;
-                        s.island_studio.calendar_accounts = calendar_accounts;
-                        s.island_studio.ai_accounts = ai_accounts;
-                        s.island_studio.account_feedback = feedback;
-                        tx.wake_after(Duration::ZERO);
-                    });
-                }
-            };
-            if self.runtime.is_headless {
-                run();
-            } else {
-                let _ = std::thread::Builder::new()
-                    .name("gallery-island-acct".into())
-                    .spawn(run);
-            }
-            None
+            crate::settings_window::gallery::dispatch_gallery_island_account_action(
+                &self.runtime,
+                action,
+            )
         }
 
         fn emit_command(&self, cmd: AppCommand) {
@@ -847,6 +786,22 @@ mod enabled {
             bridge,
         );
         register_widgets_handle(&host_handle);
+        let initial_style = runtime
+            .stores
+            .settings_store
+            .lock()
+            .map(|s| {
+                let cfg = s.settings();
+                shell_ui::GlobalSurfaceStyle::from_flags(
+                    cfg.preferences.frosted,
+                    cfg.glass_style == shell_win32::dock_store::GlassStyle::Tinted,
+                    cfg.preferences.effective_dock_blur(),
+                )
+                .with_low_cost_igpu(crate::state::detected_low_cost_igpu().unwrap_or(false))
+                .with_host_backdrop_unavailable(!shell_compositor::is_host_backdrop_supported())
+            })
+            .unwrap_or_default();
+        host_handle.set_surface_style(initial_style);
         let style_weak = host_handle.downgrade();
         crate::app::core_hooks::set_surface_style_sync(Arc::new(move |style| {
             if let Some(h) = style_weak.upgrade() {

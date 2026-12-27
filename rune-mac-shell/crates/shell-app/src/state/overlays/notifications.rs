@@ -1,15 +1,16 @@
 //! Notification Center group state, WPN ingestion, dismissal, icon fallback warming,
 //! and click activation dispatch.
 
-use std::collections::HashSet;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use shell_ui::RgbaImage;
+use shell_ui::{RgbaImage, is_virtual_apps_launcher_id};
 use shell_win32::{
-    TrayClickKind, current_windows_filetime, focus_specific_hwnd, forward_tray_click,
-    open_settings_uri, restore_or_reopen_hwnd,
+    DockAppEntry, SpotlightEntry, TrayClickKind, current_windows_filetime, focus_specific_hwnd,
+    forward_tray_click, open_settings_uri, restore_or_reopen_hwnd,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
@@ -19,6 +20,222 @@ use super::notification_match::{
     match_dock_entry_for_notification, plan_notification_activation,
 };
 use crate::state::runtime::ShellRuntime;
+
+type FallbackMemoKey = (String, Option<String>, String, String);
+
+struct DockFallbackIndex {
+    entries: Vec<DockAppEntry>,
+    by_app_id: HashMap<String, usize>,
+}
+
+impl DockFallbackIndex {
+    fn new(entries: Vec<DockAppEntry>) -> Self {
+        let mut by_app_id = HashMap::with_capacity(entries.len());
+        for (idx, entry) in entries.iter().enumerate() {
+            if is_virtual_apps_launcher_id(&entry.app_id) {
+                continue;
+            }
+            let key = entry.app_id.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            by_app_id
+                .entry(key)
+                .and_modify(|existing: &mut usize| {
+                    if entries[*existing].hwnds.is_empty() && !entry.hwnds.is_empty() {
+                        *existing = idx;
+                    }
+                })
+                .or_insert(idx);
+        }
+        Self { entries, by_app_id }
+    }
+
+    fn match_entry(
+        &self,
+        item: &crate::os_services::SystemNotificationItem,
+    ) -> Option<&DockAppEntry> {
+        let app_id_low = item.app_id.trim().to_ascii_lowercase();
+        if !app_id_low.is_empty()
+            && let Some(&idx) = self.by_app_id.get(&app_id_low)
+        {
+            return Some(&self.entries[idx]);
+        }
+        if let Some(ref parent) = item.parent_id {
+            let parent_low = parent.trim().to_ascii_lowercase();
+            if !parent_low.is_empty()
+                && let Some(&idx) = self.by_app_id.get(&parent_low)
+            {
+                return Some(&self.entries[idx]);
+            }
+        }
+        match_dock_entry_for_notification(item, &self.entries)
+    }
+}
+
+struct CatalogFallbackIndex {
+    entries: Vec<SpotlightEntry>,
+    by_id_or_aumid: HashMap<String, usize>,
+}
+
+impl CatalogFallbackIndex {
+    fn new(entries: Vec<SpotlightEntry>) -> Self {
+        let mut by_id_or_aumid = HashMap::with_capacity(entries.len().saturating_mul(2));
+        for (idx, entry) in entries.iter().enumerate() {
+            let id_low = entry.id.trim().to_ascii_lowercase();
+            if !id_low.is_empty() {
+                by_id_or_aumid.entry(id_low).or_insert(idx);
+            }
+            if let Some(ref aumid) = entry.aumid {
+                let aumid_low = aumid.trim().to_ascii_lowercase();
+                if !aumid_low.is_empty() {
+                    by_id_or_aumid.entry(aumid_low).or_insert(idx);
+                }
+            }
+        }
+        Self {
+            entries,
+            by_id_or_aumid,
+        }
+    }
+
+    fn match_entry(
+        &self,
+        item: &crate::os_services::SystemNotificationItem,
+    ) -> Option<&SpotlightEntry> {
+        let app_id_low = item.app_id.trim().to_ascii_lowercase();
+        if !app_id_low.is_empty()
+            && let Some(&idx) = self.by_id_or_aumid.get(&app_id_low)
+        {
+            return Some(&self.entries[idx]);
+        }
+        if let Some(ref parent) = item.parent_id {
+            let parent_low = parent.trim().to_ascii_lowercase();
+            if !parent_low.is_empty()
+                && let Some(&idx) = self.by_id_or_aumid.get(&parent_low)
+            {
+                return Some(&self.entries[idx]);
+            }
+        }
+        match_catalog_entry_for_notification(item, &self.entries)
+    }
+}
+
+/// Reusable per-batch notification icon fallback context that snapshots `dock_entries` and the
+/// launcher app catalog at most once (lazily on first fallback miss) and memoizes lookups across
+/// notifications sharing the same source app, avoiding O(N * M) lock/clone storms on the UI thread.
+pub(crate) struct NotificationIconFallbackContext<'a> {
+    runtime: &'a ShellRuntime,
+    dock_index: OnceCell<DockFallbackIndex>,
+    catalog_index: OnceCell<Option<CatalogFallbackIndex>>,
+    resolved_memo: RefCell<HashMap<FallbackMemoKey, Option<RgbaImage>>>,
+}
+
+impl<'a> NotificationIconFallbackContext<'a> {
+    fn new(runtime: &'a ShellRuntime) -> Self {
+        Self {
+            runtime,
+            dock_index: OnceCell::new(),
+            catalog_index: OnceCell::new(),
+            resolved_memo: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn with_catalog(runtime: &'a ShellRuntime, catalog: Vec<SpotlightEntry>) -> Self {
+        let catalog_index = OnceCell::new();
+        let _ = catalog_index.set(Some(CatalogFallbackIndex::new(catalog)));
+        Self {
+            runtime,
+            dock_index: OnceCell::new(),
+            catalog_index,
+            resolved_memo: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn dock_index(&self) -> &DockFallbackIndex {
+        self.dock_index.get_or_init(|| {
+            let entries = self
+                .runtime
+                .dock_entries
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            DockFallbackIndex::new(entries)
+        })
+    }
+
+    fn catalog_index(&self) -> Option<&CatalogFallbackIndex> {
+        self.catalog_index
+            .get_or_init(|| {
+                self.runtime
+                    .spotlight_indexer
+                    .as_ref()
+                    .map(|idx| CatalogFallbackIndex::new(idx.list_launcher_apps_snapshot()))
+            })
+            .as_ref()
+    }
+
+    fn match_catalog_entry(
+        &self,
+        item: &crate::os_services::SystemNotificationItem,
+    ) -> Option<&SpotlightEntry> {
+        self.catalog_index()?.match_entry(item)
+    }
+
+    pub(crate) fn resolve_fallback_icon(
+        &self,
+        item: &crate::os_services::SystemNotificationItem,
+    ) -> Option<RgbaImage> {
+        let memo_key: FallbackMemoKey = (
+            item.app_id.trim().to_ascii_lowercase(),
+            item.parent_id
+                .as_deref()
+                .map(|p| p.trim().to_ascii_lowercase()),
+            item.app_name.trim().to_ascii_lowercase(),
+            item.attribution.trim().to_ascii_lowercase(),
+        );
+        if let Some(cached) = self.resolved_memo.borrow().get(&memo_key) {
+            return cached.clone();
+        }
+
+        let resolved = self.resolve_fallback_icon_uncached(item);
+        self.resolved_memo
+            .borrow_mut()
+            .insert(memo_key, resolved.clone());
+        resolved
+    }
+
+    fn resolve_fallback_icon_uncached(
+        &self,
+        item: &crate::os_services::SystemNotificationItem,
+    ) -> Option<RgbaImage> {
+        if !item.app_id.is_empty()
+            && let Some(img) = self.runtime.icon_store.dock_fallback_rgba(&item.app_id)
+        {
+            return Some(img);
+        }
+        if let Some(ref parent) = item.parent_id
+            && !parent.is_empty()
+            && let Some(img) = self.runtime.icon_store.dock_fallback_rgba(parent)
+        {
+            return Some(img);
+        }
+
+        if let Some(matched) = self.dock_index().match_entry(item)
+            && let Some(img) = self.runtime.icon_store.dock_fallback_rgba(&matched.app_id)
+        {
+            return Some(img);
+        }
+
+        if let Some(entry) = self.match_catalog_entry(item)
+            && let Some((w, h, px)) = self.runtime.icon_store.get_cached_launcher_icon(&entry.id)
+            && let Some(img) = RgbaImage::new(w, h, px)
+        {
+            return Some(img);
+        }
+        None
+    }
+}
 
 impl ShellRuntime {
     /// Returns a snapshot of currently collapsed Notification Center application group keys.
@@ -67,45 +284,22 @@ impl ShellRuntime {
         }
     }
 
+    /// Builds a reusable per-batch notification icon fallback context so callers processing many
+    /// notifications snapshot `dock_entries` and the launcher app catalog at most once.
+    pub(crate) fn notification_icon_fallback_context(
+        &self,
+    ) -> NotificationIconFallbackContext<'_> {
+        NotificationIconFallbackContext::new(self)
+    }
+
     /// Zero-I/O memory fallback resolving an app icon for `item` from already-cached Dock icons
     /// (`dock_fallback_rgba`) or Apps Launcher shortcut icons (`launcher_icons`).
     pub fn resolve_notification_fallback_icon(
         &self,
         item: &crate::os_services::SystemNotificationItem,
     ) -> Option<RgbaImage> {
-        if !item.app_id.is_empty()
-            && let Some(img) = self.icon_store.dock_fallback_rgba(&item.app_id)
-        {
-            return Some(img);
-        }
-        if let Some(ref parent) = item.parent_id
-            && !parent.is_empty()
-            && let Some(img) = self.icon_store.dock_fallback_rgba(parent)
-        {
-            return Some(img);
-        }
-
-        let dock_entries = self
-            .dock_entries
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(matched) = match_dock_entry_for_notification(item, &dock_entries)
-            && let Some(img) = self.icon_store.dock_fallback_rgba(&matched.app_id)
-        {
-            return Some(img);
-        }
-
-        if let Some(ref idx) = self.spotlight_indexer {
-            let catalog = idx.list_launcher_apps_snapshot();
-            if let Some(entry) = match_catalog_entry_for_notification(item, &catalog)
-                && let Some((w, h, px)) = self.icon_store.get_cached_launcher_icon(&entry.id)
-                && let Some(img) = RgbaImage::new(w, h, px)
-            {
-                return Some(img);
-            }
-        }
-        None
+        self.notification_icon_fallback_context()
+            .resolve_fallback_icon_uncached(item)
     }
 
     /// Single-flight background icon warm-up for notifications whose source app exists in the
@@ -146,13 +340,14 @@ impl ShellRuntime {
             return;
         }
 
+        let fallback_ctx = NotificationIconFallbackContext::with_catalog(self, catalog);
         let mut seen_ids = HashSet::new();
         let mut jobs: Vec<(String, Option<PathBuf>, Option<PathBuf>)> = Vec::new();
         for item in &items {
-            if item.icon_rgba.is_some() || self.resolve_notification_fallback_icon(item).is_some() {
+            if item.icon_rgba.is_some() || fallback_ctx.resolve_fallback_icon(item).is_some() {
                 continue;
             }
-            if let Some(entry) = match_catalog_entry_for_notification(item, &catalog)
+            if let Some(entry) = fallback_ctx.match_catalog_entry(item)
                 && seen_ids.insert(entry.id.clone())
             {
                 jobs.push((

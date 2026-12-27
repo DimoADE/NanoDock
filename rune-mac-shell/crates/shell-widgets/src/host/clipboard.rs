@@ -1,10 +1,12 @@
 use rune_script::runtime::{Object, VmError, VmResult};
 use rune_script::{ContextError, Module};
 
+use crate::host::actions::HostAction;
 use crate::host::context::{HostExecSlot, current_exec_ctx, obj_insert};
 use crate::manifest::is_clipboard_preview_permitted;
 
 const MAX_CLIPBOARD_PREVIEW_CHARS: usize = 120;
+const MAX_CLIPBOARD_WRITE_CHARS: usize = 4096;
 
 /// Redacts credentials, tokens, keys, and long numeric sequences before clamping to 120 chars.
 pub fn sanitize_clipboard_summary(raw: &str) -> String {
@@ -64,8 +66,9 @@ pub fn install_clipboard_module(
     exec_slot: HostExecSlot,
 ) -> Result<(), ContextError> {
     let mut m = Module::with_crate_item("host", ["clipboard"])?;
+    let s_sum = exec_slot.clone();
     m.function("summary", move || -> VmResult<Object> {
-        let Some(host) = current_exec_ctx(&exec_slot) else {
+        let Some(host) = current_exec_ctx(&s_sum) else {
             return VmResult::Ok(Object::new());
         };
         if let Err(err) = host.require_permission("clipboard.summary") {
@@ -84,6 +87,22 @@ pub fn install_clipboard_module(
         obj_insert(&mut obj, "redacted_by_net_policy", !preview_ok);
         obj_insert(&mut obj, "seq", host.telemetry.clipboard_seq as i64);
         VmResult::Ok(obj)
+    })
+    .build()?;
+
+    m.function("set_text", move |text: &str| -> VmResult<bool> {
+        let Some(host) = current_exec_ctx(&exec_slot) else {
+            return VmResult::Ok(false);
+        };
+        if let Err(err) = host.require_permission("clipboard.summary") {
+            return VmResult::Err(VmError::panic(err));
+        }
+        let cleaned: String = text.trim().chars().take(MAX_CLIPBOARD_WRITE_CHARS).collect();
+        if cleaned.is_empty() {
+            return VmResult::Ok(false);
+        }
+        host.queue_action(HostAction::CopyClipboardText(cleaned));
+        VmResult::Ok(true)
     })
     .build()?;
     ctx.install(m)

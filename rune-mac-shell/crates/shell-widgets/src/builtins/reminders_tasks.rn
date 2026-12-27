@@ -2,7 +2,7 @@ pub fn manifest() {
     #{
         id: "reminders_tasks",
         name: "待办事项",
-        description: "自定义待办清单、即时勾选完成与进度自动保存",
+        description: "桌面直接增删改查待办清单、即时勾选完成与进度自动保存",
         category: "productivity",
         icon: "list.bullet",
         accent_rgb: [0, 122, 255],
@@ -13,27 +13,69 @@ pub fn manifest() {
     }
 }
 
-fn load_done_mask() {
-    match ::host::storage::get_str("done_mask") {
-        Some(v) => {
-            let started = false;
-            let acc = 0;
-            for ch in v.chars() {
-                if ch >= '0' && ch <= '9' {
-                    started = true;
-                    let d = match ch {
-                        '0' => 0, '1' => 1, '2' => 2, '3' => 3, '4' => 4,
-                        '5' => 5, '6' => 6, '7' => 7, '8' => 8, _ => 9,
-                    };
-                    acc = acc * 10 + d;
-                } else if started {
-                    break;
-                }
-            }
-            if started { acc } else { 0 }
+fn kv_key(ctx, suffix) {
+    `rt_${ctx.instance_id}_${suffix}`
+}
+
+fn parse_uint(v, fallback) {
+    let started = false;
+    let acc = 0;
+    for ch in v.chars() {
+        if ch >= '0' && ch <= '9' {
+            started = true;
+            let d = match ch {
+                '0' => 0, '1' => 1, '2' => 2, '3' => 3, '4' => 4,
+                '5' => 5, '6' => 6, '7' => 7, '8' => 8, _ => 9,
+            };
+            acc = acc * 10 + d;
+        } else if started {
+            break;
         }
-        None => 0,
     }
+    if started { acc } else { fallback }
+}
+
+fn parse_task_line(raw) {
+    let clean = raw.trim();
+    if clean.starts_with("[x] ") || clean.starts_with("[X] ") {
+        let out = "";
+        let idx = 0;
+        for ch in clean.chars() {
+            if idx >= 4 {
+                out = `${out}${ch}`;
+            }
+            idx += 1;
+        }
+        return #{ text: out.trim(), done: true };
+    }
+    if clean.starts_with("[ ] ") {
+        let out = "";
+        let idx = 0;
+        for ch in clean.chars() {
+            if idx >= 4 {
+                out = `${out}${ch}`;
+            }
+            idx += 1;
+        }
+        return #{ text: out.trim(), done: false };
+    }
+    #{ text: `${clean}`, done: false }
+}
+
+fn serialize_tasks(tasks) {
+    let out = "";
+    let i = 0;
+    while i < tasks.len() {
+        let t = tasks[i];
+        let line = if t.done { `[x] ${t.text}` } else { `${t.text}` };
+        if out.len() == 0 {
+            out = line;
+        } else {
+            out = `${out}\n${line}`;
+        }
+        i += 1;
+    }
+    out
 }
 
 fn load_tasks() {
@@ -43,67 +85,180 @@ fn load_tasks() {
         for line in raw.split("\n") {
             let clean = line.trim();
             if clean.len() > 0 {
-                list.push(`${clean}`);
+                let item = parse_task_line(clean);
+                if item.text.len() > 0 {
+                    list.push(item);
+                }
             }
-            if list.len() >= 6 {
+            if list.len() >= 12 {
                 break;
             }
         }
     }
     if list.len() == 0 {
         return [
-            ::host::i18n::tr("整理今日工作清单", "整理今日工作清單", "Daily tasks"),
-            ::host::i18n::tr("回复重要团队消息", "回覆重要團隊訊息", "Reply to team"),
-            ::host::i18n::tr("下午项目同步会", "下午專案同步會", "Project sync"),
+            #{ text: ::host::i18n::tr("整理今日工作清单", "整理今日工作清單", "Daily tasks"), done: false },
+            #{ text: ::host::i18n::tr("回复重要团队消息", "回覆重要團隊訊息", "Reply to team"), done: false },
+            #{ text: ::host::i18n::tr("下午项目同步会", "下午專案同步會", "Project sync"), done: false },
         ];
     }
     list
 }
 
-fn bit_for_index(idx) {
-    if idx == 0 { 1 }
-    else if idx == 1 { 2 }
-    else if idx == 2 { 4 }
-    else if idx == 3 { 8 }
-    else if idx == 4 { 16 }
-    else { 32 }
+fn ascii_lower(raw) {
+    let out = "";
+    for ch in raw.chars() {
+        let c = match ch {
+            'A' => 'a', 'B' => 'b', 'C' => 'c', 'D' => 'd', 'E' => 'e',
+            'F' => 'f', 'G' => 'g', 'H' => 'h', 'I' => 'i', 'J' => 'j',
+            'K' => 'k', 'L' => 'l', 'M' => 'm', 'N' => 'n', 'O' => 'o',
+            'P' => 'p', 'Q' => 'q', 'R' => 'r', 'S' => 's', 'T' => 't',
+            'U' => 'u', 'V' => 'v', 'W' => 'w', 'X' => 'x', 'Y' => 'y',
+            'Z' => 'z',
+            other => other,
+        };
+        out = `${out}${c}`;
+    }
+    out
 }
 
-pub fn on_action(_ctx, slot_id) {
-    let mask = load_done_mask();
-    let bit = if slot_id == "task_0" { 1 }
-    else if slot_id == "task_1" { 2 }
-    else if slot_id == "task_2" { 4 }
-    else if slot_id == "task_3" { 8 }
-    else if slot_id == "task_4" { 16 }
-    else if slot_id == "task_5" { 32 }
-    else { 0 };
-    if bit > 0 {
-        let next = mask ^ bit;
-        ::host::storage::set_str("done_mask", `${next}`);
+fn parse_action_index(slot_id, prefix) {
+    if !slot_id.starts_with(prefix) {
+        return -1;
+    }
+    let rest = "";
+    let skip = prefix.len();
+    let idx = 0;
+    for ch in slot_id.chars() {
+        if idx >= skip {
+            rest = `${rest}${ch}`;
+        }
+        idx += 1;
+    }
+    parse_uint(rest, 999)
+}
+
+pub fn on_action(ctx, slot_id) {
+    let tasks = load_tasks();
+    if slot_id == "add_task" {
+        ::host::actions::open_inline_editor("add_task", -1);
+        return;
+    }
+    if slot_id == "search_task" {
+        ::host::actions::open_inline_editor("search_task", -1);
+        return;
+    }
+    if slot_id == "clear_search" {
+        ::host::config::set("search_query", "");
+        ::host::storage::set_str(kv_key(ctx, "page"), "0");
+        return;
+    }
+    if slot_id == "clear_done" {
+        let kept = [];
+        let i = 0;
+        while i < tasks.len() {
+            if !tasks[i].done {
+                kept.push(tasks[i]);
+            }
+            i += 1;
+        }
+        ::host::config::set("tasks_list", serialize_tasks(kept));
+        ::host::storage::set_str(kv_key(ctx, "page"), "0");
+        return;
+    }
+    if slot_id == "next_page" {
+        let cur = match ::host::storage::get_str(kv_key(ctx, "page")) {
+            Some(v) => parse_uint(v, 0),
+            None => 0,
+        };
+        ::host::storage::set_str(kv_key(ctx, "page"), `${cur + 1}`);
+        return;
+    }
+    if slot_id == "prev_page" {
+        let cur = match ::host::storage::get_str(kv_key(ctx, "page")) {
+            Some(v) => parse_uint(v, 0),
+            None => 0,
+        };
+        let prev = if cur > 0 { cur - 1 } else { 0 };
+        ::host::storage::set_str(kv_key(ctx, "page"), `${prev}`);
+        return;
+    }
+
+    let tog_idx = parse_action_index(slot_id, "task_");
+    if tog_idx >= 0 && tog_idx < tasks.len() {
+        tasks[tog_idx].done = !tasks[tog_idx].done;
+        ::host::config::set("tasks_list", serialize_tasks(tasks));
+        return;
+    }
+
+    let edit_idx = parse_action_index(slot_id, "edit_");
+    if edit_idx >= 0 && edit_idx < tasks.len() {
+        ::host::actions::open_inline_editor("edit_task", edit_idx);
+        return;
+    }
+
+    let del_idx = parse_action_index(slot_id, "del_");
+    if del_idx >= 0 && del_idx < tasks.len() {
+        let kept = [];
+        let i = 0;
+        while i < tasks.len() {
+            if i != del_idx {
+                kept.push(tasks[i]);
+            }
+            i += 1;
+        }
+        ::host::config::set("tasks_list", serialize_tasks(kept));
     }
 }
 
+fn task_action_row(key, orig_idx, item, show_edit) {
+    let cols = [
+        ui::toggle(`t${key}`, `${item.text}`, item.done, `task_${orig_idx}`),
+    ];
+    if show_edit {
+        cols.push(ui::button(`e${key}`, "", `edit_${orig_idx}`, "secondary", #{ symbol: "slider.horizontal.3", min_w: 22.0, min_h: 22.0 }));
+    }
+    cols.push(ui::button(`d${key}`, "", `del_${orig_idx}`, "critical", #{ symbol: "trash", min_w: 22.0, min_h: 22.0 }));
+    ui::row(`r${key}`, 4.0, 0.0, "center", cols)
+}
+
 pub fn render(ctx) {
-    let mask = load_done_mask();
     let tasks = load_tasks();
     let count = tasks.len();
+    let hide_completed = ::host::config::get_bool("hide_completed", false);
+    let show_progress = ::host::config::get_bool("show_progress", true);
+    let custom_title = ::host::config::get("list_title", "");
+    let query = ::host::config::get("search_query", "").trim();
+    let query_l = ascii_lower(query);
+
     let remaining = 0;
     let first_pending = "";
+    let visible = [];
     let i = 0;
     while i < count {
-        let done = (mask & bit_for_index(i)) != 0;
-        if !done {
+        let item = tasks[i];
+        if !item.done {
             remaining += 1;
             if first_pending.len() == 0 {
-                first_pending = `${tasks[i]}`;
+                first_pending = `${item.text}`;
             }
+        }
+        let pass_done = !hide_completed || !item.done;
+        let pass_q = query_l.len() == 0 || ascii_lower(item.text).contains(query_l);
+        if pass_done && pass_q {
+            visible.push(#{ idx: i, item: item });
         }
         i += 1;
     }
 
+    let done_count = count - remaining;
+    let done_01 = if count > 0 { (done_count as f64) / (count as f64) } else { 1.0 };
     let rel_desktop = if remaining > 0 { 0.86 } else { 0.66 };
     let rel_acc = if remaining > 0 { 0.78 } else { 0.62 };
+
+    let title_sm = if custom_title.len() > 0 { custom_title } else { ::host::i18n::tr("待办", "待辦", "Tasks") };
+    let title_med = if custom_title.len() > 0 { custom_title } else { ::host::i18n::tr("今日待办", "今日待辦", "Reminders") };
+    let title_lg = if custom_title.len() > 0 { custom_title } else { ::host::i18n::tr("今日待办清单", "今日待辦清單", "Reminders") };
 
     if ctx.size == "acc_rect" {
         let hint = if first_pending.len() > 0 {
@@ -119,7 +274,7 @@ pub fn render(ctx) {
                 ui::spacer("sp_t", 0.0),
                 ui::row("h", 5.0, 0.0, "center", [
                     ui::icon("i", "list.bullet", 13.0, "accent"),
-                    ui::text("t", ::host::i18n::tr("待办", "待辦", "Tasks"), "caption", 12.0, #{ role: "primary", bold: true }),
+                    ui::text("t", title_sm, "caption", 12.0, #{ role: "primary", bold: true }),
                     ui::spacer("sp", 4.0),
                     ui::text("cnt", `${remaining}`, "caption", 12.0, #{ role: "accent", bold: true, tabular: true }),
                 ]),
@@ -129,24 +284,46 @@ pub fn render(ctx) {
         );
     }
 
+    let page_size = if ctx.size == "large" { 6 } else { 3 };
+    let total_vis = visible.len();
+    let total_pages = if total_vis == 0 { 1 } else { (total_vis + page_size - 1) / page_size };
+    let raw_page = match ::host::storage::get_str(kv_key(ctx, "page")) {
+        Some(v) => parse_uint(v, 0),
+        None => 0,
+    };
+    let page = raw_page % total_pages;
+    let start = page * page_size;
+    let end = if start + page_size < total_vis { start + page_size } else { total_vis };
+
     if ctx.size == "small" {
         let items = [
-            ui::row("hdr", 6.0, 0.0, "center", [
-                ui::icon("i", "list.bullet", 15.0, "accent"),
-                ui::text("ttl", ::host::i18n::tr("待办", "待辦", "Tasks"), "headline", 13.5, #{ role: "primary", bold: true }),
-                ui::spacer("sp", 4.0),
-                ui::text("cnt", `${remaining}`, "title", 18.0, #{ role: "accent", bold: true, tabular: true }),
+            ui::row("hdr", 4.0, 0.0, "center", [
+                ui::icon("i", "list.bullet", 14.0, "accent"),
+                ui::text("ttl", title_sm, "headline", 13.0, #{ role: "primary", bold: true, max_lines: 1 }),
+                ui::spacer("sp", 2.0),
+                ui::text("cnt", `${remaining}`, "headline", 14.0, #{ role: "accent", bold: true, tabular: true }),
+                ui::button("add", "", "add_task", "accent", #{ symbol: "plus", min_w: 24.0, min_h: 24.0 }),
             ]),
             ui::divider("div"),
         ];
-        let limit = if count < 3 { count } else { 3 };
-        let k = 0;
-        while k < limit {
-            let done = (mask & bit_for_index(k)) != 0;
-            items.push(ui::toggle(`t${k}`, `${tasks[k]}`, done, `task_${k}`));
-            k += 1;
+        if total_vis == 0 {
+            items.push(ui::text("empty", ::host::i18n::tr("暂无待办，点 + 新增", "暫無待辦，點 + 新增", "No tasks · Tap +"), "caption", 11.5, "secondary"));
+        } else {
+            let k = start;
+            while k < end {
+                let v = visible[k];
+                items.push(ui::toggle(`t${k}`, `${v.item.text}`, v.item.done, `task_${v.idx}`));
+                k += 1;
+            }
         }
         items.push(ui::spacer("sp_b", 0.0));
+        if total_pages > 1 {
+            items.push(ui::row("pg", 4.0, 0.0, "center", [
+                ui::text("pgi", `${page + 1}/${total_pages}`, "micro", 11.0, #{ role: "tertiary", tabular: true }),
+                ui::spacer("pgs", 2.0),
+                ui::button("pnext", "", "next_page", "secondary", #{ symbol: "forward.fill", min_w: 22.0, min_h: 22.0 }),
+            ]));
+        }
         return ui::tree(
             ui::glass_bg(),
             120,
@@ -155,74 +332,90 @@ pub fn render(ctx) {
         );
     }
 
-    let done_count = count - remaining;
-    let done_01 = if count > 0 { (done_count as f64) / (count as f64) } else { 1.0 };
-    let rem_badge_lg = if ctx.locale == "en-US" {
-        `${remaining}/${count} left`
+    let rem_badge = if ctx.locale == "en-US" {
+        `${remaining}/${count}`
     } else {
-        `${::host::i18n::tr("剩余", "剩餘", "Left")} ${remaining}/${count}`
-    };
-    let rem_badge_med = if ctx.locale == "en-US" {
-        `${remaining} left`
-    } else {
-        `${::host::i18n::tr("剩余", "剩餘", "Left")} ${remaining}`
+        `${::host::i18n::tr("剩", "剩", "")}${remaining}/${count}`
     };
 
     if ctx.size == "large" {
-        let items = [
-            ui::row("hdr", 6.0, 0.0, "center", [
-                ui::icon("i", "list.bullet", 16.0, "accent"),
-                ui::text("ttl", ::host::i18n::tr("今日待办清单", "今日待辦清單", "Reminders"), "headline", 14.5, #{ role: "primary", bold: true }),
-                ui::spacer("sp", 8.0),
-                ui::badge("rem", rem_badge_lg, None, "accent"),
-            ]),
-            ui::gauge("done_g", done_01, 5.0, "accent"),
+        let hdr_row = [
+            ui::icon("i", "list.bullet", 16.0, "accent"),
+            ui::text("ttl", title_lg, "headline", 14.5, #{ role: "primary", bold: true, max_lines: 1 }),
+            ui::badge("rem", rem_badge, None, "accent"),
+            ui::spacer("sp", 4.0),
+            ui::button("srch", "", "search_task", if query.len() > 0 { "accent" } else { "secondary" }, #{ symbol: "magnifyingglass", min_w: 26.0, min_h: 26.0 }),
+            ui::button("add", ::host::i18n::tr("新增", "新增", "Add"), "add_task", "accent", #{ symbol: "plus", min_h: 26.0 }),
         ];
-        let k = 0;
-        while k < count && k < 6 {
-            let done = (mask & bit_for_index(k)) != 0;
-            items.push(ui::toggle(`t${k}`, `${tasks[k]}`, done, `task_${k}`));
-            k += 1;
+        let items = [ui::row("hdr", 5.0, 0.0, "center", hdr_row)];
+        if show_progress {
+            items.push(ui::gauge("done_g", done_01, 5.0, "accent"));
         }
-        let foot_txt = if ctx.locale == "en-US" {
-            `${done_count}/${count} done · Right-click to edit`
+        if query.len() > 0 {
+            items.push(ui::row("qbar", 6.0, 0.0, "center", [
+                ui::text("qt", `${::host::i18n::tr("筛选", "篩選", "Filter")}: ${query}`, "micro", 11.0, "accent"),
+                ui::spacer("qsp", 4.0),
+                ui::button("qclr", ::host::i18n::tr("清除", "清除", "Clear"), "clear_search", "secondary", #{ min_h: 22.0 }),
+            ]));
+        }
+        if total_vis == 0 {
+            items.push(ui::text("empty", ::host::i18n::tr("没有匹配的待办事项", "沒有符合的待辦事項", "No matching tasks"), "caption", 12.0, "secondary"));
         } else {
-            ::host::i18n::tr(
-                `已完成 ${done_count}/${count} 项 · 右键管理待办内容`,
-                `已完成 ${done_count}/${count} 項 · 右鍵管理待辦內容`,
-                "",
-            )
-        };
+            let k = start;
+            while k < end {
+                let v = visible[k];
+                items.push(task_action_row(`lg_${k}`, v.idx, v.item, true));
+                k += 1;
+            }
+        }
         items.push(ui::spacer("sp_lg", 0.0));
-        items.push(ui::section("foot_sec", 8.0, 9.0, "platter",
-            ui::row("foot_r", 6.0, 0.0, "center", [
-                ui::icon("fi", "checkmark.circle.fill", 13.5, "accent"),
-                ui::text("ft", foot_txt, "caption", 11.5, #{ role: "secondary", tabular: true }),
-            ])
-        ));
+        let foot_btns = [
+            ui::icon("fi", "checkmark.circle.fill", 13.0, "accent"),
+            ui::text("ft", `${done_count}/${count}`, "caption", 11.5, #{ role: "secondary", tabular: true }),
+            ui::spacer("fsp", 4.0),
+        ];
+        if total_pages > 1 {
+            foot_btns.push(ui::button("pp", "", "prev_page", "secondary", #{ symbol: "backward.fill", min_w: 24.0, min_h: 24.0 }));
+            foot_btns.push(ui::text("pi", `${page + 1}/${total_pages}`, "micro", 11.0, #{ role: "tertiary", tabular: true }));
+            foot_btns.push(ui::button("pn", "", "next_page", "secondary", #{ symbol: "forward.fill", min_w: 24.0, min_h: 24.0 }));
+        }
+        if done_count > 0 {
+            foot_btns.push(ui::button("clrd", ::host::i18n::tr("清已完成", "清已完成", "Clear Done"), "clear_done", "secondary", #{ min_h: 24.0 }));
+        }
+        items.push(ui::section("foot_sec", 8.0, 7.0, "platter", ui::row("foot_r", 5.0, 0.0, "center", foot_btns)));
         return ui::tree(
             ui::glass_bg(),
             120,
             rel_desktop,
-            ui::col("lg", 8.0, 14.0, "stretch", items),
+            ui::col("lg", 7.0, 14.0, "stretch", items),
         );
     }
 
+    let med_hdr = [
+        ui::icon("i", "list.bullet", 15.0, "accent"),
+        ui::text("ttl", title_med, "headline", 13.5, #{ role: "primary", bold: true, max_lines: 1 }),
+        ui::badge("rem", rem_badge, None, "accent"),
+        ui::spacer("sp", 4.0),
+        ui::button("srch", "", "search_task", if query.len() > 0 { "accent" } else { "secondary" }, #{ symbol: "magnifyingglass", min_w: 24.0, min_h: 24.0 }),
+        ui::button("add", "", "add_task", "accent", #{ symbol: "plus", min_w: 24.0, min_h: 24.0 }),
+    ];
+    if total_pages > 1 {
+        med_hdr.push(ui::button("pn", "", "next_page", "secondary", #{ symbol: "forward.fill", min_w: 24.0, min_h: 24.0 }));
+    }
+
     let med_items = [
-        ui::row("hdr", 6.0, 0.0, "center", [
-            ui::icon("i", "list.bullet", 16.0, "accent"),
-            ui::text("ttl", ::host::i18n::tr("今日待办", "今日待辦", "Reminders"), "headline", 14.0, #{ role: "primary", bold: true }),
-            ui::spacer("sp", 8.0),
-            ui::badge("rem", rem_badge_med, None, "accent"),
-        ]),
+        ui::row("hdr", 5.0, 0.0, "center", med_hdr),
         ui::divider("div"),
     ];
-    let mk = 0;
-    let mlimit = if count < 3 { count } else { 3 };
-    while mk < mlimit {
-        let done = (mask & bit_for_index(mk)) != 0;
-        med_items.push(ui::toggle(`t${mk}`, `${tasks[mk]}`, done, `task_${mk}`));
-        mk += 1;
+    if total_vis == 0 {
+        med_items.push(ui::text("empty", ::host::i18n::tr("暂无待办，点 + 立即新增", "暫無待辦，點 + 立即新增", "No tasks · Tap + to add"), "caption", 11.5, "secondary"));
+    } else {
+        let mk = start;
+        while mk < end {
+            let v = visible[mk];
+            med_items.push(task_action_row(`m_${mk}`, v.idx, v.item, true));
+            mk += 1;
+        }
     }
     med_items.push(ui::spacer("sp_m", 0.0));
 

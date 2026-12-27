@@ -5,8 +5,10 @@ use crossbeam_channel::{Receiver, Sender, bounded, select_biased, unbounded};
 use rune::NativeSurface;
 use shell_win32::{BackdropWinEventKind, register_backdrop_win_event_listener};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    GetWindowDisplayAffinity, GetWindowThreadProcessId, IsWindow, SetWindowDisplayAffinity,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
 };
 
 use super::Target;
@@ -17,6 +19,7 @@ use super::display_affinity::{
 };
 use super::source::Source;
 use super::stream::{StreamExit, stream};
+use crate::os_services::raii_handles::is_process_shutting_down;
 use crate::os_services::thread_pool::MtaComGuard;
 
 const FAILED_SOURCE_RETRY_COOLDOWN: Duration = Duration::from_millis(500);
@@ -26,6 +29,10 @@ const IDLE_WINEVENT_MIN_GAP: Duration = Duration::from_millis(16);
 pub(crate) struct BackdropCapture {
     target: Option<Target>,
     control: Option<Sender<Option<Target>>>,
+    /// Display-affinity guard owned strictly on the window-owning UI thread so
+    /// `SetWindowDisplayAffinity` is never invoked cross-thread from `glass-background` while the
+    /// UI thread is hiding or destroying the HWND.
+    exclusion: Option<Exclusion>,
     /// Surface + wake retained until the first active target is synced, so hidden overlays
     /// (`popover`, `apps_launcher`, empty desktop widgets) spawn zero `glass-background` threads
     /// and zero D3D11/WGC resources while idle.
@@ -45,6 +52,7 @@ impl BackdropCapture {
         Some(Self {
             target: None,
             control: None,
+            exclusion: None,
             pending: Some(PendingSpawn {
                 surface,
                 wake: Arc::new(wake),
@@ -85,6 +93,9 @@ impl BackdropCapture {
         {
             let _ = control.send(None);
         }
+        // Release `WDA_EXCLUDEFROMCAPTURE` synchronously on the UI thread before the caller hides
+        // or destroys the HWND, eliminating cross-thread `SetWindowDisplayAffinity` races.
+        drop(self.exclusion.take());
     }
 
     #[cfg(test)]
@@ -143,12 +154,38 @@ impl BackdropCapture {
             pos.1.saturating_add(size.1),
         ]);
         let active = visible && size.0 > 0 && size.1 > 0;
-        let effective_allow_screenshots = if wallpaper_only || allow_screenshots || !active || hwnd == 0 {
-            wallpaper_only || allow_screenshots
+        let mut effective_allow_screenshots =
+            if wallpaper_only || allow_screenshots || !active || hwnd == 0 {
+                wallpaper_only || allow_screenshots
+            } else {
+                // Use a direct Win32 check on initial affinity acquisition (or HWND change) so a
+                // newly attached virtual/remote display adapter never receives
+                // `WDA_EXCLUDEFROMCAPTURE`, while steady-state hover updates use the cached check.
+                let on_virtual = if self.exclusion.as_ref().map(|e| e.0) == Some(hwnd) {
+                    monitor_uses_virtual_display_adapter_cached(pos, size)
+                } else {
+                    monitor_uses_virtual_display_adapter_for_rect(pos, size)
+                };
+                resolve_effective_allow_screenshots(allow_screenshots, on_virtual)
+            };
+
+        if active && !wallpaper_only && !effective_allow_screenshots && hwnd != 0 {
+            if self.exclusion.as_ref().map(|e| e.0) != Some(hwnd) {
+                drop(self.exclusion.take());
+                match Exclusion::apply(hwnd) {
+                    Ok(guard) => self.exclusion = Some(guard),
+                    Err(err) => {
+                        eprintln!(
+                            "[Glass] WDA_EXCLUDEFROMCAPTURE unavailable ({err}); degrading to per-window backdrop capture to prevent self-reflection"
+                        );
+                        effective_allow_screenshots = true;
+                    }
+                }
+            }
         } else {
-            let on_virtual = monitor_uses_virtual_display_adapter_cached(pos, size);
-            resolve_effective_allow_screenshots(allow_screenshots, on_virtual)
-        };
+            drop(self.exclusion.take());
+        }
+
         let target = (hwnd != 0).then_some(Target {
             active,
             allow_screenshots: effective_allow_screenshots,
@@ -173,6 +210,12 @@ impl BackdropCapture {
                 }
             }
         }
+    }
+}
+
+impl Drop for BackdropCapture {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -212,12 +255,33 @@ fn resolve_effective_target(active: Target) -> Target {
     }
 }
 
+fn is_live_window(hwnd: HWND) -> bool {
+    !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)) }.as_bool()
+}
+
+fn is_window_owned_by_current_thread(hwnd: HWND) -> bool {
+    if !is_live_window(hwnd) {
+        return false;
+    }
+    let mut pid = 0u32;
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    tid != 0 && pid == std::process::id() && tid == unsafe { GetCurrentThreadId() }
+}
+
+fn is_window_excluded_from_capture(hwnd: HWND) -> bool {
+    if !is_live_window(hwnd) {
+        return false;
+    }
+    let mut applied = 0u32;
+    unsafe { GetWindowDisplayAffinity(hwnd, &mut applied) }.is_ok()
+        && applied == WDA_EXCLUDEFROMCAPTURE.0
+}
+
 fn run_worker_loop(
     surface: NativeSurface,
     updates: Receiver<Option<Target>>,
     win_events: Receiver<BackdropWinEventKind>,
 ) {
-    let mut exclusion: Option<Exclusion> = None;
     let mut failed_source: Option<(Target, Source, Instant)> = None;
     let mut next = updates.recv().ok();
     while let Some(mut target) = next {
@@ -225,39 +289,36 @@ fn run_worker_loop(
             target = latest;
         }
         let Some(active) = target.filter(|t| t.active) else {
-            drop(exclusion.take());
             failed_source = None;
             surface.clear();
             next = updates.recv().ok();
             continue;
         };
+        let hwnd = HWND(active.hwnd as *mut _);
+        if !is_live_window(hwnd) {
+            failed_source = None;
+            surface.clear();
+            next = updates.recv().ok();
+            continue;
+        }
         let probe_at = Instant::now();
         // Drain stale WinEvents before resolving Z-order so any change arriving during
         // `Source::resolve` or `Source::open` wakes the stream immediately.
         for _ in win_events.try_iter() {}
         let mut effective_active = resolve_effective_target(active);
         let mut candidate = Source::resolve(effective_active);
-        if effective_active.allow_screenshots || candidate != Some(Source::Monitor) {
-            // Release any prior `WDA_EXCLUDEFROMCAPTURE` immediately before idle/fallback retries
-            // (e.g. when migrating onto a virtual display adapter whose desktop yields to DWM
-            // `HostBackdropController`), so the window can never stay hidden.
-            drop(exclusion.take());
-        }
-        if candidate == Some(Source::Monitor) {
-            let hwnd = HWND(effective_active.hwnd as *mut _);
-            if exclusion.as_ref().map(|e| e.0) != Some(hwnd) {
-                drop(exclusion.take());
-                match Exclusion::apply(hwnd) {
-                    Ok(guard) => exclusion = Some(guard),
-                    Err(err) => {
-                        eprintln!(
-                            "[Glass] WDA_EXCLUDEFROMCAPTURE unavailable ({err}); degrading to per-window backdrop capture to prevent self-reflection"
-                        );
-                        effective_active.allow_screenshots = true;
-                        candidate = Source::resolve(effective_active);
-                    }
-                }
+        if candidate == Some(Source::Monitor) && !is_window_excluded_from_capture(hwnd) {
+            // Never call `SetWindowDisplayAffinity` cross-thread from `glass-background`. If the
+            // UI thread has already released affinity (e.g. during close/destroy) or could not apply
+            // it, degrade safely to per-window backdrop capture to prevent self-reflection.
+            if !is_live_window(hwnd) {
+                failed_source = None;
+                surface.clear();
+                next = updates.recv().ok();
+                continue;
             }
+            effective_active.allow_screenshots = true;
+            candidate = Source::resolve(effective_active);
         }
         if candidate.is_none() {
             failed_source = None;
@@ -291,11 +352,6 @@ fn run_worker_loop(
             Err(err) => {
                 eprintln!("[Glass] using system backdrop: {err}");
                 surface.clear();
-                if source == Source::Monitor {
-                    // Release display affinity during cooldown so screenshots are never stuck
-                    // excluded while display capture recovers transiently.
-                    drop(exclusion.take());
-                }
                 failed_source = Some((effective_active, source, Instant::now()));
                 next = Some(Some(active));
             }
@@ -304,10 +360,16 @@ fn run_worker_loop(
     surface.clear();
 }
 
-struct Exclusion(HWND);
+struct Exclusion(isize);
 
 impl Exclusion {
-    fn apply(hwnd: HWND) -> windows_core::Result<Self> {
+    fn apply(raw_hwnd: isize) -> windows_core::Result<Self> {
+        let hwnd = HWND(raw_hwnd as *mut _);
+        if is_process_shutting_down() || !is_window_owned_by_current_thread(hwnd) {
+            return Err(windows_core::Error::from(
+                windows::Win32::Foundation::E_ACCESSDENIED,
+            ));
+        }
         let mut previous = 0;
         unsafe {
             if GetWindowDisplayAffinity(hwnd, &mut previous).is_ok() && previous != WDA_NONE.0 {
@@ -320,20 +382,29 @@ impl Exclusion {
             if GetWindowDisplayAffinity(hwnd, &mut applied).is_err()
                 || applied != WDA_EXCLUDEFROMCAPTURE.0
             {
-                let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+                if is_window_owned_by_current_thread(hwnd) {
+                    let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+                }
                 return Err(windows_core::Error::from(
                     windows::Win32::Foundation::E_FAIL,
                 ));
             }
         }
-        Ok(Self(hwnd))
+        Ok(Self(raw_hwnd))
     }
 }
 
 impl Drop for Exclusion {
     fn drop(&mut self) {
+        if is_process_shutting_down() {
+            return;
+        }
+        let hwnd = HWND(self.0 as *mut _);
+        if !is_window_owned_by_current_thread(hwnd) {
+            return;
+        }
         unsafe {
-            let _ = SetWindowDisplayAffinity(self.0, WDA_NONE);
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
         }
     }
 }

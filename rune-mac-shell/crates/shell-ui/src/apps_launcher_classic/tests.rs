@@ -737,3 +737,229 @@ fn classic_drag_animates_sibling_make_way_and_merges_without_flicker() {
         }]
     ));
 }
+
+#[test]
+fn classic_search_bar_and_folder_tiles_avoid_in_window_backdrop_splits() {
+    use crate::surface_material::GlobalSurfaceStyle;
+
+    for dark in [true, false] {
+        for tinted in [true, false] {
+            let mut s = fixture();
+            s.dark = dark;
+            s.set_reduce_transparency(false);
+            s.set_surface_style(GlobalSurfaceStyle::from_flags(false, tinted, 25));
+            let c = s.classic.as_mut().unwrap();
+            for (i, slot) in c.tiles.iter_mut().enumerate().take(4) {
+                *slot = Tile::Folder {
+                    name: format!("Folder {i}"),
+                    members: vec![(i * 2).to_string(), (i * 2 + 1).to_string()],
+                };
+            }
+            s.snap_open_settled();
+
+            let mut rt = Runtime::new(s, launcher_view, (1280.0, 800.0), Env::new(dark, 1.0));
+            rt.frame(0.0);
+            let desktop_backdrops = rt.effect_slots().filter(|slot| slot.backdrop).count();
+            assert_eq!(
+                desktop_backdrops, 0,
+                "fullscreen Launchpad SearchBar + 4 FolderTiles must request 0 in-window backdrop copies (dark={dark}, tinted={tinted})"
+            );
+
+            // Expanding one folder mounts only the single FolderPanel backdrop blur.
+            rt.update(|st, _| {
+                if let Some(classic) = &mut st.classic {
+                    classic.open_folder(0);
+                }
+            });
+            rt.frame(0.02);
+            let folder_backdrops = rt.effect_slots().filter(|slot| slot.backdrop).count();
+            assert_eq!(
+                folder_backdrops, 1,
+                "expanded FolderPanel must retain its single in-window Liquid Glass backdrop slot (dark={dark}, tinted={tinted})"
+            );
+        }
+    }
+}
+
+#[test]
+fn classic_open_animation_allocates_zero_fullscreen_isolated_layers() {
+    let mut s = fixture();
+    s.set_reduce_motion(false);
+    let icon_handle = macos_optical::MipmapIconHandle::from_straight_rgba(4, 4, &[255u8; 64]);
+    for app in &mut s.all_apps {
+        app.set_gpu_icon(icon_handle.clone());
+    }
+    s.classic.as_mut().unwrap().tiles[0] = Tile::Folder {
+        name: "Tools".into(),
+        members: vec!["0".into(), "1".into()],
+    };
+    s.enter_opacity.snap(0.5);
+    s.enter_scale.snap(0.96);
+
+    let mut rt = Runtime::new(s, launcher_view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let fullscreen_layers: Vec<[f32; 4]> = rt
+        .instances
+        .iter()
+        .filter(|q| {
+            q.params[1] == rune::render::KIND_LAYER && q.rect[2] > 640.0 && q.rect[3] > 400.0
+        })
+        .map(|q| q.rect)
+        .collect();
+    assert!(
+        fullscreen_layers.is_empty(),
+        "opening/closing fullscreen Launchpad must not allocate any fullscreen isolated layer, got {fullscreen_layers:?}"
+    );
+    assert_eq!(
+        rt.effect_slots().filter(|slot| slot.backdrop).count(),
+        0,
+        "opening animation must trigger 0 backdrop splits"
+    );
+}
+
+#[test]
+fn classic_paged_swipe_and_flip_use_container_live_offset_without_rebuilds() {
+    let mut s = AppsLauncherState::default();
+    s.set_all_apps(
+        (0..80)
+            .map(|i| {
+                AppsLauncherItem::new(
+                    i.to_string(),
+                    format!("App {i}"),
+                    AppsLauncherCategory::Utilities,
+                )
+            })
+            .collect(),
+    );
+    let tiles = s
+        .all_apps
+        .iter()
+        .map(|app| Tile::App(app.id.clone()))
+        .collect();
+    s.classic = Some(ClassicState::new(7, 5, tiles, None));
+    s.scroll_mode = false;
+    s.set_reduce_motion(false);
+    s.snap_open_settled();
+
+    let mut rt = Runtime::new(s, launcher_view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("classic-page-track").is_some());
+    assert_eq!(
+        rt.state.classic.as_ref().unwrap().page_axis.live_offset.get(),
+        [0.0, 0.0]
+    );
+
+    // 1. Background horizontal swipe (in the top-left blank margin beside the centered search bar)
+    // tracks 1:1 on `page_axis.live_offset` and flips to page 1.
+    rt.pointer_down(260.0, 24.0);
+    rt.pointer_move(140.0, 24.0);
+    rt.frame(0.016);
+    let dragged_off = rt.state.classic.as_ref().unwrap().page_axis.live_offset.get();
+    assert!(
+        (dragged_off[0] - (-120.0)).abs() < 0.5,
+        "paged drag must update container live_offset 1:1, got {dragged_off:?}"
+    );
+    rt.pointer_up(140.0, 24.0);
+    rt.frame(0.016);
+    assert_eq!(rt.state.classic.as_ref().unwrap().page, 1);
+    assert!(!rt.state.classic.as_ref().unwrap().page_axis.spring.settled);
+
+    // Stepping the single container spring through `launcher_poll` settles to `-1280.0` with 0 rebuilds.
+    let mut tx = rune::Tx::default();
+    let mut flip_rebuilds = 0usize;
+    let mut t = 0.0;
+    for _ in 0..160 {
+        t += 1.0 / 60.0;
+        if launcher_poll(&mut rt.state, t, &mut tx) {
+            flip_rebuilds += 1;
+        }
+        if rt.state.classic.as_ref().unwrap().last_poll_at.is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        flip_rebuilds, 0,
+        "paged flip container spring must animate via Live offset with 0 tree rebuilds"
+    );
+    let c = rt.state.classic.as_ref().unwrap();
+    assert!(c.page_axis.spring.settled);
+    assert!((c.page_axis.live_offset.get()[0] - (-1280.0)).abs() < 0.2);
+
+    // 2. Flip back to page 0 and verify boundary rubber-band rebound uses 0 rebuilds.
+    rt.update(|st, tx| {
+        let changed = gestures::page_animated(st, 0, (1280.0, 800.0), 0.0, tx);
+        assert!(changed);
+    });
+    for _ in 0..160 {
+        t += 1.0 / 60.0;
+        launcher_poll(&mut rt.state, t, &mut tx);
+        if rt.state.classic.as_ref().unwrap().last_poll_at.is_none() {
+            break;
+        }
+    }
+    assert_eq!(rt.state.classic.as_ref().unwrap().page, 0);
+    rt.pointer_down(200.0, 24.0);
+    rt.pointer_move(340.0, 24.0);
+    rt.frame(0.016);
+    let rubber = rt.state.classic.as_ref().unwrap().page_axis.live_offset.get()[0];
+    assert!(
+        rubber > 0.0 && rubber < 140.0,
+        "page 0 rightward overscroll must apply rubber-band damping, got {rubber}"
+    );
+    rt.pointer_up(340.0, 24.0);
+    rt.frame(0.016);
+    assert_eq!(rt.state.classic.as_ref().unwrap().page, 0);
+    let mut rebound_rebuilds = 0usize;
+    for _ in 0..160 {
+        t += 1.0 / 60.0;
+        if launcher_poll(&mut rt.state, t, &mut tx) {
+            rebound_rebuilds += 1;
+        }
+        if rt.state.classic.as_ref().unwrap().last_poll_at.is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        rebound_rebuilds, 0,
+        "boundary rubber-band rebound must animate via Live offset with 0 rebuilds"
+    );
+    assert!(rt.state.classic.as_ref().unwrap().page_axis.spring.settled);
+    assert!(rt.state.classic.as_ref().unwrap().page_axis.live_offset.get()[0].abs() < 0.1);
+}
+
+#[test]
+fn update_app_icon_handles_batch_uses_index_and_updates_all_lists() {
+    use crate::{StartSearchItem, StartSearchResultKind};
+
+    let mut s = fixture();
+    let filtered = vec![s.all_apps[2].clone(), s.all_apps[5].clone()];
+    let recent = vec![s.all_apps[5].clone(), s.all_apps[7].clone()];
+    s.set_filtered_apps(filtered);
+    s.set_recent_apps(recent);
+    s.start_search_results = vec![
+        StartSearchItem::new("7", "App 7", "", StartSearchResultKind::App),
+        StartSearchItem::new("999", "Ghost", "", StartSearchResultKind::App),
+    ];
+
+    let h2 = macos_optical::MipmapIconHandle::from_straight_rgba(4, 4, &[200u8; 64]);
+    let h5 = macos_optical::MipmapIconHandle::from_straight_rgba(4, 4, &[150u8; 64]);
+    let h7 = macos_optical::MipmapIconHandle::from_straight_rgba(4, 4, &[100u8; 64]);
+    let h_miss = macos_optical::MipmapIconHandle::from_straight_rgba(4, 4, &[50u8; 64]);
+
+    let applied = s.update_app_icon_handles_batch(vec![
+        ("2".into(), h2),
+        ("5".into(), h5),
+        ("7".into(), h7),
+        ("nonexistent".into(), h_miss),
+    ]);
+    assert_eq!(applied, 3);
+    assert!(s.all_apps[2].gpu_icon.generation() > 0 && s.all_apps[2].has_icon);
+    assert!(s.all_apps[5].gpu_icon.generation() > 0 && s.all_apps[5].has_icon);
+    assert!(s.all_apps[7].gpu_icon.generation() > 0 && s.all_apps[7].has_icon);
+    assert_eq!(s.all_apps[0].gpu_icon.generation(), 0);
+    let filt = s.filtered_apps.as_ref().unwrap();
+    assert!(filt[0].gpu_icon.generation() > 0 && filt[1].gpu_icon.generation() > 0);
+    assert!(s.recent_apps[0].gpu_icon.generation() > 0 && s.recent_apps[1].gpu_icon.generation() > 0);
+    assert!(s.start_search_results[0].gpu_icon.generation() > 0);
+    assert_eq!(s.start_search_results[1].gpu_icon.generation(), 0);
+}

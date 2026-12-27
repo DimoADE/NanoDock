@@ -3,19 +3,23 @@
     Unified NanoDock Windows x64 build & installer packaging pipeline.
 
 .DESCRIPTION
-    Builds tray_tap.dll and shell-app (branded as NanoDock.exe with embedded icon,
-    version info, and embedded tray_tap.dll), compiles the Inno Setup Windows installer
+    Builds tray_tap.dll, nanosearch-svc.exe, nanodock-bridge.exe, nanodock-tools.exe,
+    and nanodock-app (branded as NanoDock.exe with embedded icon, version info, and
+    embedded tray_tap.dll), compiles the single Inno Setup Windows installer
     (NanoDock-<version>-x64-Setup.exe), packages the portable zip, and generates
-    SHA256SUMS.txt + RELEASE_NOTES.md in dist/.
+    SHA256SUMS.txt + RELEASE_NOTES.md + latest.json in dist/.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File packaging\windows\build-release.ps1
-    powershell -ExecutionPolicy Bypass -File packaging\windows\build-release.ps1 -Version v0.1.6
-    powershell -ExecutionPolicy Bypass -File packaging\windows\build-release.ps1 -SkipBuild -BinDir rune-mac-shell\target\release-verify\x86_64-pc-windows-msvc\release
+    powershell -ExecutionPolicy Bypass -File packaging\windows\build-release.ps1 -Version v0.3.1
+    powershell -ExecutionPolicy Bypass -File packaging\windows\build-release.ps1 -Profile shell-only
+    powershell -ExecutionPolicy Bypass -File packaging\windows\build-release.ps1 -SkipBuild -BinDir rune-mac-shell\target\release-verify\release
 #>
 [CmdletBinding()]
 param(
     [string]$Version = "",
+    [ValidateSet("full", "shell-only")]
+    [string]$Profile = "full",
     [string]$TargetDir = "target\release-verify",
     [string]$TargetTriple = "",
     [string]$BinDir = "",
@@ -54,7 +58,7 @@ function Resolve-CargoPrefix {
 function Get-LockedShellExePaths {
     $paths = @()
     try {
-        $procs = Get-CimInstance Win32_Process -Filter "Name='shell-app.exe' OR Name='NanoDock.exe'" -ErrorAction SilentlyContinue
+        $procs = Get-CimInstance Win32_Process -Filter "Name='shell-app.exe' OR Name='nanodock-app.exe' OR Name='nanodock-tools.exe' OR Name='NanoDock.exe'" -ErrorAction SilentlyContinue
         foreach ($p in $procs) {
             if (-not [string]::IsNullOrWhiteSpace($p.ExecutablePath)) {
                 $paths += $p.ExecutablePath.ToLowerInvariant()
@@ -86,8 +90,9 @@ function Resolve-BuildTargetSlot {
     }
 
     $locked = Get-LockedShellExePaths
-    $defaultExe = (Join-Path $absTargetDir "release\shell-app.exe").ToLowerInvariant()
-    if (-not ($locked -contains $defaultExe)) {
+    $defaultAppExe = (Join-Path $absTargetDir "release\nanodock-app.exe").ToLowerInvariant()
+    $defaultToolsExe = (Join-Path $absTargetDir "release\nanodock-tools.exe").ToLowerInvariant()
+    if ((-not ($locked -contains $defaultAppExe)) -and (-not ($locked -contains $defaultToolsExe))) {
         return @{
             TargetDir = $BaseTargetDir
             Triple    = ""
@@ -95,8 +100,9 @@ function Resolve-BuildTargetSlot {
         }
     }
 
-    $tripleExe = (Join-Path $absTargetDir "x86_64-pc-windows-msvc\release\shell-app.exe").ToLowerInvariant()
-    if (-not ($locked -contains $tripleExe)) {
+    $tripleAppExe = (Join-Path $absTargetDir "x86_64-pc-windows-msvc\release\nanodock-app.exe").ToLowerInvariant()
+    $tripleToolsExe = (Join-Path $absTargetDir "x86_64-pc-windows-msvc\release\nanodock-tools.exe").ToLowerInvariant()
+    if ((-not ($locked -contains $tripleAppExe)) -and (-not ($locked -contains $tripleToolsExe))) {
         Write-Host "[NanoDock] Default release slot is locked by a running instance; switching to x86_64-pc-windows-msvc slot." -ForegroundColor Yellow
         return @{
             TargetDir = $BaseTargetDir
@@ -150,6 +156,7 @@ $numericVersion = if ($rawVersion -match '(\d+\.\d+\.\d+)') { $Matches[1] } else
 Write-Host "=== NanoDock Release Packaging ===" -ForegroundColor Cyan
 Write-Host "Product        : NanoDock"
 Write-Host "Version Label  : $safeLabel (numeric: $numericVersion)"
+Write-Host "Shell Profile  : $Profile (with out-of-process nanodock-tools.exe)"
 
 if (-not $SkipBuild) {
     $prepareScript = Join-Path $RepoRoot "scripts\prepare-rune-submodule.ps1"
@@ -173,7 +180,7 @@ if (-not $SkipBuild) {
             $commonArgs += @("--target", $slot.Triple)
         }
 
-        Write-Host "[1/6] Building tray-tap-dll..." -ForegroundColor Cyan
+        Write-Host "[1/7] Building tray-tap-dll..." -ForegroundColor Cyan
         & cargo @commonArgs -p tray-tap-dll
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build tray-tap-dll failed with exit code $LASTEXITCODE"
@@ -182,22 +189,28 @@ if (-not $SkipBuild) {
         $dllPath = (Resolve-Path (Join-Path $resolvedBinDir "tray_tap.dll")).Path
         $env:RUNE_EMBED_TRAY_TAP_DLL_PATH = $dllPath
 
-        Write-Host "[2/6] Building nanosearch-svc.exe (privileged read-only NTFS/USN service)..." -ForegroundColor Cyan
+        Write-Host "[2/7] Building nanosearch-svc.exe (privileged read-only NTFS/USN service)..." -ForegroundColor Cyan
         & cargo @commonArgs -p nanosearch-svc
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build nanosearch-svc failed with exit code $LASTEXITCODE"
         }
 
-        Write-Host "[3/6] Building nanodock-bridge.exe (NanoIsland AI/CLI hook bridge)..." -ForegroundColor Cyan
+        Write-Host "[3/7] Building nanodock-bridge.exe (NanoIsland AI/CLI hook bridge)..." -ForegroundColor Cyan
         & cargo @commonArgs -p nanodock-bridge
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build nanodock-bridge failed with exit code $LASTEXITCODE"
         }
 
-        Write-Host "[4/6] Building shell-app (NanoDock.exe, --no-default-features --features feat-archive,feat-appmgr,feat-capture,feat-sysmon,feat-search,feat-files,feat-widgets,feat-stage-manager,feat-island)..." -ForegroundColor Cyan
-        & cargo @commonArgs -p shell-app --no-default-features --features feat-archive,feat-appmgr,feat-capture,feat-sysmon,feat-search,feat-files,feat-widgets,feat-stage-manager,feat-island
+        Write-Host "[4/7] Building nanodock-tools.exe (on-demand out-of-process tool suite)..." -ForegroundColor Cyan
+        & cargo @commonArgs -p nanodock-tools
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo build shell-app failed with exit code $LASTEXITCODE"
+            throw "cargo build nanodock-tools failed with exit code $LASTEXITCODE"
+        }
+
+        Write-Host "[5/7] Building nanodock-app (NanoDock.exe, --no-default-features --features $Profile)..." -ForegroundColor Cyan
+        & cargo @commonArgs -p nanodock-app --no-default-features --features $Profile
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build nanodock-app failed with exit code $LASTEXITCODE"
         }
     } finally {
         Pop-Location
@@ -216,9 +229,13 @@ if (-not $SkipBuild) {
     Write-Host "[1-2/4] Skipping Cargo build; using binaries from $resolvedBinDir" -ForegroundColor Yellow
 }
 
-$exeSrc = Join-Path $resolvedBinDir "shell-app.exe"
+$exeSrc = Join-Path $resolvedBinDir "nanodock-app.exe"
 if (-not (Test-Path $exeSrc)) {
     throw "Missing compiled binary: $exeSrc"
+}
+$toolsSrc = Join-Path $resolvedBinDir "nanodock-tools.exe"
+if (-not (Test-Path $toolsSrc)) {
+    throw "Missing compiled binary: $toolsSrc"
 }
 
 $absOutputDir = if ([System.IO.Path]::IsPathRooted($OutputDir)) {
@@ -235,8 +252,9 @@ New-Item -ItemType Directory -Force -Path $absOutputDir | Out-Null
 $stageDir = Join-Path $absOutputDir "_stage_nanodock"
 New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-Write-Host "[5/6] Staging NanoDock payload (tray_tap.dll embedded + nanosearch-svc.exe + nanodock-bridge.exe)..." -ForegroundColor Cyan
+Write-Host "[6/7] Staging NanoDock payload (NanoDock.exe + nanodock-tools.exe + nanosearch-svc.exe + nanodock-bridge.exe)..." -ForegroundColor Cyan
 Copy-Item -Path $exeSrc -Destination (Join-Path $stageDir "NanoDock.exe") -Force
+Copy-Item -Path $toolsSrc -Destination (Join-Path $stageDir "nanodock-tools.exe") -Force
 $svcSrc = Join-Path $resolvedBinDir "nanosearch-svc.exe"
 if (Test-Path $svcSrc) {
     Copy-Item -Path $svcSrc -Destination (Join-Path $stageDir "nanosearch-svc.exe") -Force
@@ -268,7 +286,7 @@ if (-not $PortableOnly) {
     }
 
     $setupBase = "NanoDock-$safeLabel-x64-Setup"
-    Write-Host "[6/6] Compiling Windows installer ($setupBase.exe) with $iscc..." -ForegroundColor Cyan
+    Write-Host "[7/7] Compiling Windows installer ($setupBase.exe) with $iscc..." -ForegroundColor Cyan
     & $iscc `
         "/DMyAppVersion=$numericVersion" `
         "/DMyAppVersionLabel=$safeLabel" `
