@@ -494,10 +494,10 @@ pub fn restore_or_reopen_hwnd(
             return Ok(false);
         }
         // Elevated apps (e.g. `argus-admin.exe`) process `WM_SYSCOMMAND(SC_RESTORE)` asynchronously.
-        // Wait up to 240ms (early-exiting immediately once `!IsIconic`) before assuming UIPI blocked
+        // Wait up to 480ms (early-exiting immediately once `!IsIconic`) before assuming UIPI blocked
         // restore and falling back to relaunching the target executable. Never re-send `SW_RESTORE`
         // or `SC_RESTORE` once the single atomic restore command has been posted.
-        for _ in 0..16 {
+        for _ in 0..32 {
             thread::sleep(Duration::from_millis(15));
             if try_activate_restored_hwnd(hwnd) {
                 return Ok(false);

@@ -53,6 +53,21 @@ impl DockState {
         }
     }
 
+    /// Like [`Self::take_suppressed_click`], but only suppresses the click that belongs to the
+    /// app whose drag just finished. A synthetic click for any other icon is never swallowed by a
+    /// stale post-drag flag (the flag is cleared on the next pointer-down as well).
+    pub fn take_suppressed_click_for(&mut self, app_id: &str) -> bool {
+        if !self.drag.suppress_next_click {
+            return false;
+        }
+        if self.drag.suppressed_app_id.as_deref() == Some(app_id) {
+            self.drag.suppress_next_click = false;
+            self.drag.suppressed_app_id = None;
+            return true;
+        }
+        false
+    }
+
     /// Computes elevated top-layer overlay geometry `(slot_index, x_dip, y_dip, alpha, pending_unpin)`
     /// for the currently dragged pinned icon, or `None` when not actively dragging.
     pub fn drag_overlay_geometry(&self) -> Option<(usize, f32, f32, f32, bool)> {
@@ -670,5 +685,54 @@ impl DockState {
             self.publish_current_pill_rect();
             self.sync_animation_active();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dock::DOCK_WINDOW_HEIGHT_DIP;
+    use crate::state::dock::DockDragOutcome;
+    use crate::state::{DockCallbacks, DockItemState, DockState};
+
+    fn drag_fixture() -> DockState {
+        let items = [("p0", true, true), ("p1", true, false), ("p2", true, false)]
+            .into_iter()
+            .map(|(id, pinned, running)| {
+                let mut it = DockItemState::new(id, id);
+                it.is_pinned = pinned;
+                it.is_running = running;
+                it
+            })
+            .collect();
+        DockState::new(items, DockCallbacks::default(), (900.0, DOCK_WINDOW_HEIGHT_DIP))
+    }
+
+    #[test]
+    fn post_drag_click_suppression_is_scoped_to_the_dragged_app() {
+        let mut state = drag_fixture();
+        let mid_y = state.current_resting_bounds().y + 30.0;
+        let p0_x = state.slot_anchor_x_dip(0);
+        let p1_x = state.slot_anchor_x_dip(1);
+
+        assert!(state.on_pointer_down_drag(p0_x, mid_y));
+        assert!(state.on_pointer_move_drag(p1_x + 12.0, mid_y));
+        assert!(state.is_dragging());
+        assert_eq!(
+            state.on_pointer_up_drag(),
+            DockDragOutcome::Reordered {
+                app_id: "p0".to_string(),
+                from_index: 0,
+                to_index: 1,
+            }
+        );
+
+        // A synthetic click on any other icon must not be swallowed by the stale post-drag flag,
+        // and must leave the flag armed for the dragged icon itself.
+        assert!(!state.take_suppressed_click_for("p1"));
+        assert!(!state.take_suppressed_click_for("p2"));
+        // The dragged icon's own trailing click is still suppressed, exactly once.
+        assert!(state.take_suppressed_click_for("p0"));
+        assert!(!state.take_suppressed_click_for("p0"));
+        assert!(!state.take_suppressed_click_for("p1"));
     }
 }

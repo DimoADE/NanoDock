@@ -340,7 +340,7 @@ fn build_dock_interactive_icon(
         interactive_icon = interactive_icon
             .hit()
             .on_press(move |state: &mut DockState, _tx: &mut Tx| {
-                if state.is_dragging() || state.take_suppressed_click() {
+                if state.is_dragging() || state.take_suppressed_click_for(&app_id_click) {
                     return;
                 }
                 if state.find_live_app_index(&app_id_click).is_some()

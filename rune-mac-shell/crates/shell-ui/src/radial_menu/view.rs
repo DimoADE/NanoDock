@@ -116,7 +116,7 @@ pub fn radial_menu_view(s: &RadialMenuState, _cx: &mut Cx<RadialMenuState>) -> E
         .border(1.0, palette.disk_border)
         .box_shadow(Shadow::core_animation(0.0, 10.0, 26.0, palette.disk_shadow));
 
-    for index in 0..4 {
+    for (index, sector_icon) in RADIAL_SECTOR_ICONS.iter().enumerate() {
         let has_item = s.slots[index].is_some();
         let active = has_item && s.active_sector == Some(index);
         let fill = if active {
@@ -131,7 +131,7 @@ pub fn radial_menu_view(s: &RadialMenuState, _cx: &mut Cx<RadialMenuState>) -> E
                 .key(format!("radial-sector-bg-{index}"))
                 .absolute(0.0, 0.0)
                 .size(RADIAL_DIAMETER_DIP, RADIAL_DIAMETER_DIP)
-                .child(icon(&RADIAL_SECTOR_ICONS[index], RADIAL_DIAMETER_DIP).color(fill)),
+                .child(icon(sector_icon, RADIAL_DIAMETER_DIP).color(fill)),
         );
     }
 
