@@ -9,6 +9,7 @@ pub mod appmgr;
 pub mod archive;
 pub mod files;
 pub mod island;
+pub mod island_policy;
 pub mod monitor;
 pub mod preferences;
 pub mod search;
@@ -49,6 +50,10 @@ pub use island::{
     MIN_ISLAND_HOVER_EXPAND_DELAY_MS, MIN_ISLAND_SCALE_PERCENT, MIN_MEDIA_LYRIC_FONT_SIZE,
     MIN_MEDIA_LYRIC_OFFSET_MS, MIN_WIRELESS_LOW_BATTERY_THRESHOLD, NanoIslandPreferences,
     is_builtin_island_page_id,
+};
+pub use island_policy::{
+    IslandDisplayMode, MAX_ISLAND_SHIELD_APPS, MAX_ISLAND_SHIELD_IGNORED_GAMES,
+    normalize_shield_exe_name,
 };
 pub use monitor::{NanoMonitorPreferences, ProcessRuleAction, ProcessRuleEntry};
 pub use preferences::{

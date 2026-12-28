@@ -21,7 +21,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::ui::StageManagerConfig;
 
 use super::bus::{BusEvent, OverlayYieldSnapshot};
-use super::cloak::reveal_incoming_group_atomically;
+use super::cloak::{
+    DeferredExternalRestore, restore_deferred_external_iconic_hwnd,
+    reveal_incoming_group_atomically,
+};
 use super::filter::{
     SingleProbe, is_hwnd_eligible_for_stage_minimize, probe_single_window,
     query_extended_or_window_rect,
@@ -31,10 +34,15 @@ use super::overlay_scene::StageGpuShared;
 use super::service::{
     OrchestratorState, StageManagerHandle, rebuild_topology_and_hosts, snapshot_own_hwnds,
 };
-use super::service_events::{apply_effects, handle_win_show_with_focus, register_record_bookkeeping};
+use super::service_events::{
+    apply_effects, cloak_and_freeze_if_minimized, handle_win_show_with_focus,
+    register_record_bookkeeping,
+};
 
 const JOIN_ACTIVE_STAGE_TTL: Duration = Duration::from_secs(2);
 const DEVICE_RECOVERY_COOLDOWN: Duration = Duration::from_millis(500);
+const EXTERNAL_RESTORE_VERIFY_DELAY: Duration = Duration::from_millis(180);
+const FRAME0_CLOAK_DELAY: Duration = Duration::from_millis(16);
 
 pub fn decode_stage_config_json(raw: &str) -> StageManagerConfig {
     serde_json::from_str::<StageManagerConfig>(raw).unwrap_or_default()
@@ -437,6 +445,18 @@ pub(super) fn compute_idle_wait_timeout_ms(st: &OrchestratorState, now_wait: Ins
     if let Some(rebuild_ms) = next_deferred_rebuild_wait_ms(st, now_wait) {
         next_ms = Some(next_ms.map_or(rebuild_ms, |w| w.min(rebuild_ms)));
     }
+    if let Some(ext_dl) = st
+        .pending_external_restore_verify
+        .values()
+        .map(|&(dl, _)| dl)
+        .min()
+    {
+        let ext_ms = ext_dl
+            .saturating_duration_since(now_wait)
+            .as_millis()
+            .clamp(8, 250) as u32;
+        next_ms = Some(next_ms.map_or(ext_ms, |w| w.min(ext_ms)));
+    }
     if st.engine.config.enabled
         && (!st.engine.windows.is_empty() || needs_periodic_fullscreen_sweep(st))
     {
@@ -448,6 +468,109 @@ pub(super) fn compute_idle_wait_timeout_ms(st: &OrchestratorState, now_wait: Ins
         next_ms = Some(next_ms.map_or(sweep_ms, |w| w.min(sweep_ms)));
     }
     next_ms.unwrap_or(INFINITE)
+}
+
+/// Arms post-activation verification for any externally activated iconic windows whose Win32
+/// restore command was deferred to avoid racing Windows `Alt+Tab`'s own queued `SC_RESTORE`.
+pub(super) fn schedule_deferred_external_restores(
+    st: &mut OrchestratorState,
+    deferred: Vec<DeferredExternalRestore>,
+) {
+    if deferred.is_empty() {
+        return;
+    }
+    let dl = Instant::now() + EXTERNAL_RESTORE_VERIFY_DELAY;
+    for item in deferred {
+        st.pending_external_restore_verify
+            .insert(item.hwnd, (dl, item.was_maximized));
+    }
+}
+
+/// Completes deferred external-activation checks: if the OS (`Alt+Tab`) already restored the
+/// window (`!IsIconic`), clears cleanly with zero duplicate restore commands; only if the window
+/// is still `active_stage` AND still `IsIconic` after the settle window does it issue a fallback.
+pub(super) fn process_pending_external_restore_verifies(st: &mut OrchestratorState, now: Instant) {
+    if st.pending_external_restore_verify.is_empty() {
+        return;
+    }
+    let mut ready = Vec::new();
+    let mut done_or_stale = Vec::new();
+    for (&hwnd, &(dl, was_maximized)) in &st.pending_external_restore_verify {
+        let h = HWND(hwnd as *mut c_void);
+        let still_valid_active = st.engine.config.enabled
+            && st.engine.is_hwnd_in_active_stage(hwnd)
+            && !st.cloaks.contains(hwnd)
+            && unsafe { IsWindow(Some(h)).as_bool() };
+        if !still_valid_active || !unsafe { IsIconic(h).as_bool() } {
+            done_or_stale.push(hwnd);
+        } else if now >= dl {
+            ready.push((hwnd, was_maximized));
+        }
+    }
+    for hwnd in done_or_stale {
+        st.pending_external_restore_verify.remove(&hwnd);
+    }
+    for (hwnd, was_maximized) in ready {
+        st.pending_external_restore_verify.remove(&hwnd);
+        restore_deferred_external_iconic_hwnd(hwnd, was_maximized);
+        st.wgc.unfreeze_thumbnail(hwnd);
+        if let Some(mon) = st.engine.windows.get(&hwnd).map(|r| r.monitor_device.clone()) {
+            st.mark_monitor_dirty(&mon);
+        }
+    }
+}
+
+/// Drains deferred external-restore checks and Frame-0 fallback cloaks (`16 ms`) on `T4`.
+pub(super) fn drain_pending_cloaks_after_frame0(st: &mut OrchestratorState, now: Instant) {
+    process_pending_external_restore_verifies(st, now);
+    if st.pending_cloak_after_frame0.is_empty() {
+        return;
+    }
+    let mut keep = Vec::new();
+    let items = std::mem::take(&mut st.pending_cloak_after_frame0);
+    for (mon, hwnds, armed_at) in items {
+        if now.saturating_duration_since(armed_at) >= FRAME0_CLOAK_DELAY {
+            for h in hwnds {
+                if !st.engine.is_hwnd_in_active_stage(h) {
+                    let _ = cloak_and_freeze_if_minimized(st, h);
+                }
+            }
+            st.mark_monitor_dirty(&mon);
+        } else {
+            keep.push((mon, hwnds, armed_at));
+        }
+    }
+    st.pending_cloak_after_frame0 = keep;
+}
+
+/// Cleanly restores all cloaked windows, releases persistent `MinAnimate` suppression, and tears
+/// down overlays/WGC streams when the `T4` orchestrator thread exits.
+pub(super) fn teardown_orchestrator(st: &mut OrchestratorState) {
+    st.drag_visuals.external = None;
+    st.last_drag_sample_at = None;
+    st.wgc_resume_after = None;
+    st.pending_post_drag_wgc_hwnd = None;
+    st.post_drag_cloak_grace.clear();
+    st.pending_cloak_after_frame0.clear();
+    st.pending_external_restore_verify.clear();
+    shell_compositor::set_shell_overlay_topmost_drag_paused(false);
+    st.bus.set_stage_enabled(false);
+    st.bus.set_wgc_drag_paused(false);
+    st.bus.set_screenshot_yielded(false);
+    let eff = st.engine.disable_all();
+    apply_effects(st, eff);
+    let lingering = st.cloaks.cloaked_hwnds();
+    if !lingering.is_empty() {
+        reveal_incoming_group_atomically(&lingering, None, &mut st.cloaks, st.wal.as_ref());
+    }
+    st.min_animate.release();
+    st.handle.publish_stage_animating(false);
+    st.proc_watch.clear_all();
+    if st.overlays.hide_all(&st.gpu) {
+        st.gpu.commit_dcomp();
+    }
+    st.thumb_backfill.clear();
+    st.wgc.close_all();
 }
 
 /// Handles an explicit minimize/stash request routed from shell UI (e.g. MenuBar `"win:minimize"`

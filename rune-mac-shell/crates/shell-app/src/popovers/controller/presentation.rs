@@ -3,14 +3,12 @@
 use std::sync::{Arc, Mutex, Weak};
 
 use shell_compositor::{
-    MonitorBoundsPx, OutsideClickDismissGuard, PopoverAnchor, RectPx, compute_popover_rect_px,
-    expand_card_rect_with_shadow_margin_px, get_primary_monitor_bounds_px, is_alt_key_down,
-    show_popover_window_with_margin,
+    OutsideClickDismissGuard, PopoverAnchor, expand_card_rect_with_shadow_margin_px,
+    get_primary_monitor_bounds_px, is_alt_key_down, show_popover_window_with_margin,
 };
 use shell_ui::{
-    MENUBAR_HEIGHT_DIP, MenuBarTriggerKind, MenuSubmenuSide,
-    POPOVER_SUBMENU_GAP_DIP, PopoverContent, compute_max_submenu_width_dip,
-    compute_popover_size_dip, popover_corner_radius_dip,
+    MENUBAR_HEIGHT_DIP, MenuBarTriggerKind, MenuSubmenuSide, PopoverContent,
+    compute_max_submenu_width_dip, compute_popover_size_dip, popover_corner_radius_dip,
 };
 use shell_win32::{PopoverToggleDecision, decide_toggle_transition};
 
@@ -27,28 +25,7 @@ use super::source::ActivePopoverSource;
 use super::state::{
     PendingPopoverShow, PopoverClosePlan, PopoverController, execute_close_plan_unlocked,
 };
-
-fn compute_submenu_side_for_content(
-    content: &PopoverContent,
-    pre_monitor: MonitorBoundsPx,
-    parent_card_rect_px: RectPx,
-    pre_scale: f32,
-) -> MenuSubmenuSide {
-    let max_sub_w = compute_max_submenu_width_dip(content);
-    if max_sub_w > 0.0 {
-        let right_avail_dip = (pre_monitor.right - parent_card_rect_px.right) as f32 / pre_scale;
-        let left_avail_dip = (parent_card_rect_px.left - pre_monitor.left) as f32 / pre_scale;
-        if right_avail_dip < max_sub_w + POPOVER_SUBMENU_GAP_DIP + 4.0
-            && left_avail_dip > right_avail_dip
-        {
-            MenuSubmenuSide::Left
-        } else {
-            MenuSubmenuSide::Right
-        }
-    } else {
-        MenuSubmenuSide::Right
-    }
-}
+use super::submenu::{InitialPopoverPlacement, compute_initial_popover_placement};
 
 #[allow(clippy::too_many_arguments)]
 fn push_popover_state_content(
@@ -600,9 +577,17 @@ impl PopoverController {
                     )
                 }
             });
-        let parent_card_rect_px = compute_popover_rect_px(anchor, size_dip, pre_monitor, pre_scale);
-        let submenu_side =
-            compute_submenu_side_for_content(&content, pre_monitor, parent_card_rect_px, pre_scale);
+        let placement = compute_initial_popover_placement(
+            anchor,
+            Some(&content),
+            size_dip,
+            None,
+            pre_monitor,
+            pre_scale,
+            shadow_margin,
+        );
+        let parent_card_rect_px = placement.card_rect_px;
+        let submenu_side = placement.submenu_side;
         let cached_content = content.clone();
         let backdrop_unavailable = !runtime.is_headless
             && (!shell_compositor::is_host_backdrop_supported() || self.backdrop_attach_failed);
@@ -626,6 +611,7 @@ impl PopoverController {
             monitor_ctx,
             size_dip,
             corner_radius_dip,
+            submenu_side,
             needs_dismiss_guard,
             dismiss_generation: expected_gen,
         };
@@ -642,13 +628,7 @@ impl PopoverController {
         self.last_monitor_ctx = monitor_ctx;
 
         if self.hwnd == 0 {
-            self.queue_lazy_popover_show(
-                pending,
-                pre_monitor,
-                pre_scale,
-                shadow_margin,
-                runtime,
-            );
+            self.queue_lazy_popover_show(pending, placement, pre_scale, runtime);
             return ShowContentPlan {
                 old_guard,
                 hide_volume_hud,
@@ -666,20 +646,19 @@ impl PopoverController {
     fn queue_lazy_popover_show(
         &mut self,
         pending: PendingPopoverShow,
-        pre_monitor: MonitorBoundsPx,
+        placement: InitialPopoverPlacement,
         pre_scale: f32,
-        shadow_margin: f32,
         runtime: &ShellRuntime,
     ) {
-        let card_rect_px =
-            compute_popover_rect_px(pending.anchor, pending.size_dip, pre_monitor, pre_scale);
-        self.active_card_rect_px = Some(card_rect_px);
+        self.active_card_rect_px = Some(placement.card_rect_px);
+        self.active_outer_rect_px = Some(placement.outer_rect_px);
         if !self.release_on_close {
+            let outer = placement.outer_rect_px;
             let frame_dip = [
-                card_rect_px.left as f32 / pre_scale,
-                card_rect_px.top as f32 / pre_scale,
-                pending.size_dip.0.max(1.0),
-                pending.size_dip.1.max(1.0),
+                outer.left as f32 / pre_scale,
+                outer.top as f32 / pre_scale,
+                (outer.width() as f32 / pre_scale).max(1.0),
+                (outer.height() as f32 / pre_scale).max(1.0),
             ];
             runtime.windows.popover_handle.update(move |_, tx| {
                 tx.instant();
@@ -688,13 +667,11 @@ impl PopoverController {
             runtime.windows.popover_handle.show();
             return;
         }
-        let (outer_rect_px, _) =
-            expand_card_rect_with_shadow_margin_px(card_rect_px, shadow_margin, pre_scale);
         self.pending_show = Some(pending);
         runtime
             .windows
             .popover_handle
-            .set_position((outer_rect_px.left, outer_rect_px.top));
+            .set_position((placement.outer_rect_px.left, placement.outer_rect_px.top));
         runtime.windows.popover_handle.show();
     }
 
@@ -912,7 +889,12 @@ impl PopoverController {
         if self.sync_floating_backdrop(reduce_transparency, Some(runtime)) {
             return;
         }
-        if self.active_open_submenu.is_some() {
+        if self.active_open_submenu.is_some()
+            || self
+                .active_content
+                .as_ref()
+                .is_some_and(|c| compute_max_submenu_width_dip(c) > 0.0)
+        {
             self.sync_submenu_geometry(self.active_open_submenu, runtime);
             return;
         }

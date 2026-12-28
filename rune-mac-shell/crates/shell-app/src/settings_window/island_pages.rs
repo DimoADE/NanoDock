@@ -1,30 +1,40 @@
 //! Settings window pages (`PAGE_ISLAND_GENERAL`, `PAGE_ISLAND_APPEARANCE`,
 //! `PAGE_ISLAND_ADVANCED`) and preference mutators for NanoIsland.
 
+use std::path::PathBuf;
+
 use super::{Pages, choices};
 use crate::state::ShellRuntime;
+use shell_ui::UiLocale;
 use shell_ui::settings_window::{
     Control::{self, *},
     Label::{self, *},
     PAGE_ISLAND_ADVANCED, PAGE_ISLAND_APPEARANCE, PAGE_ISLAND_GENERAL,
 };
-use shell_win32::{NanoIslandPreferences, ShellSettings};
+use shell_win32::{DetectedGameApp, IslandDisplayMode, NanoIslandPreferences, ShellSettings};
 
 impl ShellRuntime {
     pub(super) fn island_settings(&self, cfg: &ShellSettings, pages: &mut Pages) {
         let locale = self.locale();
         let isl = &cfg.preferences.island;
-        pages[PAGE_ISLAND_GENERAL] = island_general_page(isl, locale);
+        let detected_games = if isl.shield_apps_enabled {
+            self.detected_island_games()
+        } else {
+            Vec::new()
+        };
+        pages[PAGE_ISLAND_GENERAL] = island_general_page(isl, &detected_games, locale);
         pages[PAGE_ISLAND_APPEARANCE] = island_appearance_page(isl, locale);
         pages[PAGE_ISLAND_ADVANCED] = island_advanced_page(isl, locale);
     }
 }
 
-fn island_general_page(
+pub(crate) fn island_general_page(
     isl: &NanoIslandPreferences,
-    locale: shell_ui::UiLocale,
+    detected_games: &[DetectedGameApp],
+    locale: UiLocale,
 ) -> Vec<(Label, Control)> {
     let choice = choices(locale);
+    let display_mode = isl.display_mode();
     let mut rows: Vec<(Label, Control)> = vec![
         (IslandOpenWorkshop, Command),
         (Common, Section),
@@ -52,18 +62,109 @@ fn island_general_page(
         ));
     }
     rows.push((IslandWheelSwitch, Switch(isl.wheel_switch_enabled)));
-    rows.push((IslandAutoHide, Switch(isl.auto_hide)));
-    if isl.auto_hide {
+    rows.push((
+        IslandDisplayMode,
+        choice(
+            display_mode.to_choice_index(),
+            &[
+                IslandDisplayAutoHide,
+                IslandDisplayAlwaysShow,
+                IslandDisplayHideInFullscreen,
+            ],
+        ),
+    ));
+    if display_mode == IslandDisplayMode::AutoHide {
         rows.push((
             IslandAutoHideDelaySecs,
             Step(isl.auto_hide_delay_secs.clamp(2, 30), 2, 30, 1),
         ));
     }
-    rows.extend([
-        (IslandHideInFullscreen, Switch(isl.hide_in_fullscreen)),
-        (IslandHideWhenMaximized, Switch(isl.hide_when_maximized)),
-    ]);
+    rows.push((IslandSectionShieldApps, Section));
+    rows.push((IslandShieldAppsEnabled, Switch(isl.shield_apps_enabled)));
+    if isl.shield_apps_enabled {
+        rows.push((IslandShieldAddApp, Link(Choose.text(locale).into())));
+        let mut listed = 0usize;
+        for app in &isl.shield_apps {
+            rows.push((
+                IslandShieldAppEntry,
+                ShieldApp {
+                    title: app.clone(),
+                    subtitle: shield_manual_subtitle(locale).to_owned(),
+                    exe_name: app.clone(),
+                    auto_detected: false,
+                },
+            ));
+            listed += 1;
+        }
+        for game in detected_games {
+            if isl.is_ignored_shield_game(&game.exe_name) || isl.is_shield_app(&game.exe_name) {
+                continue;
+            }
+            rows.push((
+                IslandShieldAppEntry,
+                ShieldApp {
+                    title: game.display_name.clone(),
+                    subtitle: shield_auto_game_subtitle(locale, &game.exe_name),
+                    exe_name: game.exe_name.clone(),
+                    auto_detected: true,
+                },
+            ));
+            listed += 1;
+        }
+        if listed == 0 {
+            rows.push((
+                IslandShieldAutoGameHint,
+                Detail(shield_auto_game_empty_hint(locale).to_owned()),
+            ));
+        }
+        if !isl.shield_ignored_games.is_empty() {
+            rows.push((IslandShieldRestoreGames, Command));
+        }
+    }
     rows
+}
+
+fn shield_manual_subtitle(locale: UiLocale) -> &'static str {
+    match locale {
+        UiLocale::ZhCn => "手动添加的应用",
+        UiLocale::ZhTw | UiLocale::ZhHk => "手動新增的應用程式",
+        UiLocale::EnUs => "Added by user",
+    }
+}
+
+fn shield_auto_game_subtitle(locale: UiLocale, exe_name: &str) -> String {
+    match locale {
+        UiLocale::ZhCn => format!("自动识别的游戏 · {exe_name}"),
+        UiLocale::ZhTw | UiLocale::ZhHk => format!("自動識別的遊戲 · {exe_name}"),
+        UiLocale::EnUs => format!("Auto-detected game · {exe_name}"),
+    }
+}
+
+fn shield_auto_game_empty_hint(locale: UiLocale) -> &'static str {
+    match locale {
+        UiLocale::ZhCn => "暂未发现已安装游戏，运行游戏时仍会自动识别",
+        UiLocale::ZhTw | UiLocale::ZhHk => "暫未發現已安裝遊戲，執行遊戲時仍會自動識別",
+        UiLocale::EnUs => "No installed games found; running games are still auto-detected",
+    }
+}
+
+/// Resolves chosen or dropped `.exe` / `.lnk` paths and adds their executable basenames to
+/// `isl.shield_apps`.
+pub(crate) fn add_island_shield_paths(isl: &mut NanoIslandPreferences, paths: &[PathBuf]) {
+    for path in paths {
+        let resolved = if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+        {
+            shell_win32::resolve_shortcut_target_path(path).unwrap_or_else(|| path.clone())
+        } else {
+            path.clone()
+        };
+        if let Some(name) = resolved.file_name().and_then(|n| n.to_str()) {
+            isl.add_shield_app(name);
+        }
+    }
+    isl.normalize();
 }
 
 fn island_appearance_page(
@@ -242,10 +343,9 @@ pub(crate) fn apply_island_set_value(
         IslandExpandTrigger => isl.expand_trigger = v.min(1),
         IslandHoverExpandDelayMs => isl.hover_expand_delay_ms = v.clamp(100, 800),
         IslandWheelSwitch => isl.wheel_switch_enabled = on,
-        IslandAutoHide => isl.auto_hide = on,
+        IslandDisplayMode => isl.set_display_mode(IslandDisplayMode::from_choice_index(v)),
         IslandAutoHideDelaySecs => isl.auto_hide_delay_secs = v.clamp(2, 30),
-        IslandHideInFullscreen => isl.hide_in_fullscreen = on,
-        IslandHideWhenMaximized => isl.hide_when_maximized = on,
+        IslandShieldAppsEnabled => isl.shield_apps_enabled = on,
         IslandEnableLiquidBridge => isl.enable_liquid_bridge = on,
         IslandExcludeFromCapture => isl.exclude_from_capture = on,
         IslandOledPixelShift => isl.oled_pixel_shift = on,
@@ -298,10 +398,9 @@ mod tests {
         assert!(apply_island_set_value(&mut isl, IslandExpandTrigger, 1));
         assert!(apply_island_set_value(&mut isl, IslandHoverExpandDelayMs, 360));
         assert!(apply_island_set_value(&mut isl, IslandWheelSwitch, 1));
-        assert!(apply_island_set_value(&mut isl, IslandAutoHide, 1));
+        assert!(apply_island_set_value(&mut isl, IslandDisplayMode, 0));
         assert!(apply_island_set_value(&mut isl, IslandAutoHideDelaySecs, 12));
-        assert!(apply_island_set_value(&mut isl, IslandHideInFullscreen, 0));
-        assert!(apply_island_set_value(&mut isl, IslandHideWhenMaximized, 1));
+        assert!(apply_island_set_value(&mut isl, IslandShieldAppsEnabled, 1));
         assert!(apply_island_set_value(&mut isl, IslandEnableLiquidBridge, 0));
         assert!(apply_island_set_value(&mut isl, IslandExcludeFromCapture, 1));
         assert!(apply_island_set_value(&mut isl, IslandOledPixelShift, 1));
@@ -336,10 +435,10 @@ mod tests {
         assert_eq!(isl.expand_trigger, 1);
         assert_eq!(isl.hover_expand_delay_ms, 360);
         assert!(isl.wheel_switch_enabled);
+        assert_eq!(isl.display_mode(), IslandDisplayMode::AutoHide);
         assert!(isl.auto_hide);
         assert_eq!(isl.auto_hide_delay_secs, 12);
-        assert!(!isl.hide_in_fullscreen);
-        assert!(isl.hide_when_maximized);
+        assert!(isl.shield_apps_enabled);
         assert!(!isl.enable_liquid_bridge);
         assert!(isl.exclude_from_capture);
         assert!(isl.oled_pixel_shift);
@@ -371,7 +470,39 @@ mod tests {
         assert_eq!(def.color_scheme, 2, "default polarity must be Dark (暗色)");
         assert_eq!(def.dock_mode, 0, "default dock edge must be Top (顶部)");
         assert!(!def.wheel_switch_enabled, "wheel_switch_enabled must default to false");
-        assert!(def.hide_in_fullscreen, "hide_in_fullscreen must default to true");
+        assert_eq!(def.display_mode(), IslandDisplayMode::HideInFullscreen);
+        assert!(!def.shield_apps_enabled, "shield_apps_enabled must default to false");
+
+        // Display mode choices map 0=AutoHide, 1=AlwaysShow, 2=HideInFullscreen, and AutoHideDelaySecs
+        // only appears under AutoHide.
+        let mut general_isl = NanoIslandPreferences::default();
+        for (choice_idx, mode, expects_delay) in [
+            (0, IslandDisplayMode::AutoHide, true),
+            (1, IslandDisplayMode::AlwaysShow, false),
+            (2, IslandDisplayMode::HideInFullscreen, false),
+        ] {
+            assert!(apply_island_set_value(&mut general_isl, IslandDisplayMode, choice_idx));
+            assert_eq!(general_isl.display_mode(), mode);
+            let rows = island_general_page(&general_isl, &[], UiLocale::ZhCn);
+            assert_eq!(
+                rows.iter().any(|(l, _)| *l == IslandAutoHideDelaySecs),
+                expects_delay
+            );
+            assert!(!rows.iter().any(|(l, _)| matches!(l, IslandAutoHide | IslandHideInFullscreen | IslandHideWhenMaximized)));
+        }
+
+        // Shield list expands only when IslandShieldAppsEnabled is ON, listing user apps + detected games.
+        general_isl.shield_apps_enabled = true;
+        general_isl.add_shield_app("vlc.exe");
+        let games = vec![DetectedGameApp {
+            display_name: "Counter-Strike 2".into(),
+            exe_name: "cs2.exe".into(),
+            source: "Steam",
+        }];
+        let shield_rows = island_general_page(&general_isl, &games, UiLocale::ZhCn);
+        assert!(shield_rows.iter().any(|(l, _)| *l == IslandShieldAddApp));
+        assert!(shield_rows.iter().any(|(_, c)| matches!(c, ShieldApp { exe_name, auto_detected: false, .. } if exe_name == "vlc.exe")));
+        assert!(shield_rows.iter().any(|(_, c)| matches!(c, ShieldApp { exe_name, auto_detected: true, .. } if exe_name == "cs2.exe")));
 
         // 5 dock mode UI choices: 0=Top(0), 1=Left(2), 2=Right(3), 3=BottomLeft(4,1), 4=BottomRight(4,2).
         let mut isl = NanoIslandPreferences::default();

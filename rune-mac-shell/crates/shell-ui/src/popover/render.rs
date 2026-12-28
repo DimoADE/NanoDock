@@ -235,10 +235,8 @@ fn build_cascading_menu_popover(
     s: &PopoverState,
     title: Option<&str>,
     items: &[PopoverMenuItem],
-    sub_items: &[PopoverMenuItem],
-    open_idx: usize,
+    active_submenu: Option<([f32; 4], usize, &[PopoverMenuItem])>,
     layout: super::model::MenuSubmenuLayoutDip,
-    sr: [f32; 4],
     margin: f32,
     flash: Option<(&str, super::model::MenuConfirmFlashPhase)>,
     cfg: &PopoverChromeConfig,
@@ -253,13 +251,6 @@ fn build_cascading_menu_popover(
         s.hovered_menu_index,
         s.open_submenu_index,
         s.reduce_transparency,
-    );
-    let sub_body = submenu_body(
-        sub_items,
-        cfg.dark,
-        flash,
-        s.option_alt_held,
-        s.hovered_submenu_item_index,
     );
     let mut parent_card = build_popover_card_chrome(
         s,
@@ -284,44 +275,54 @@ fn build_cascading_menu_popover(
     if margin <= 0.0 {
         parent_card = parent_card.size(pr[2], pr[3]);
     }
-    let mut sub_card = build_popover_card_chrome(
-        s,
-        format!("popover-submenu-card-{}-{}", s.open_generation, open_idx),
-        sub_body,
-        true,
-        if margin > 0.0 {
-            Some((sr[2], sr[3]))
-        } else {
-            None
-        },
-        cfg.radius,
-        cfg.glass_variant,
-        cfg.elevation,
-        cfg.dark,
-        cfg.scale,
-        cfg.scale_spring,
-        cfg.opacity_spring,
-        cfg.content_open_anim,
-    )
-    .absolute(sr[0], sr[1]);
-    if margin <= 0.0 {
-        sub_card = sub_card.size(sr[2], sr[3]);
-    }
 
     let (tw, th) = layout.total_size;
     let mut group = el()
         .key(format!("popover-menu-group-{}", s.open_generation))
         .size(tw, th)
-        .child(parent_card)
-        .child(sub_card);
-    if let Some(br) = layout.bridge_rect {
-        group = group.child(
-            el().key("popover-submenu-bridge")
-                .absolute(br[0], br[1])
-                .size(br[2], br[3])
-                .hit()
-                .on_hover_change(|_: &mut PopoverState, _, _| {}),
+        .child(parent_card);
+
+    if let Some((sr, open_idx, sub_items)) = active_submenu {
+        let sub_body = submenu_body(
+            sub_items,
+            cfg.dark,
+            flash,
+            s.option_alt_held,
+            s.hovered_submenu_item_index,
         );
+        let mut sub_card = build_popover_card_chrome(
+            s,
+            format!("popover-submenu-card-{}-{}", s.open_generation, open_idx),
+            sub_body,
+            true,
+            if margin > 0.0 {
+                Some((sr[2], sr[3]))
+            } else {
+                None
+            },
+            cfg.radius,
+            cfg.glass_variant,
+            cfg.elevation,
+            cfg.dark,
+            cfg.scale,
+            cfg.scale_spring,
+            cfg.opacity_spring,
+            cfg.content_open_anim,
+        )
+        .absolute(sr[0], sr[1]);
+        if margin <= 0.0 {
+            sub_card = sub_card.size(sr[2], sr[3]);
+        }
+        group = group.child(sub_card);
+        if let Some(br) = layout.bridge_rect {
+            group = group.child(
+                el().key("popover-submenu-bridge")
+                    .absolute(br[0], br[1])
+                    .size(br[2], br[3])
+                    .hit()
+                    .on_hover_change(|_: &mut PopoverState, _, _| {}),
+            );
+        }
     }
     group
 }
@@ -535,20 +536,23 @@ pub fn popover_view(s: &PopoverState, cx: &mut Cx<PopoverState>) -> El {
 
     if let PopoverContent::Menu { title, items } = &s.content
         && let Some(layout) = s.active_menu_layout_dip()
-        && let Some(sr) = layout.submenu_rect
-        && let Some(open_idx) = s.open_submenu_index
-        && let Some(PopoverMenuItem::Submenu {
-            items: sub_items, ..
-        }) = items.get(open_idx)
+        && layout.has_reserved_submenu_space()
     {
+        let active_submenu = layout
+            .submenu_rect
+            .zip(s.open_submenu_index)
+            .and_then(|(sr, open_idx)| match items.get(open_idx) {
+                Some(PopoverMenuItem::Submenu {
+                    items: sub_items, ..
+                }) => Some((sr, open_idx, sub_items.as_slice())),
+                _ => None,
+            });
         let group = build_cascading_menu_popover(
             s,
             title.as_deref(),
             items,
-            sub_items,
-            open_idx,
+            active_submenu,
             layout,
-            sr,
             margin,
             flash,
             &cfg,

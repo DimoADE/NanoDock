@@ -436,6 +436,7 @@ impl PopoverController {
         self.backdrop_attach_failed = false;
         self.hwnd = 0;
         self.window_handle = None;
+        self.active_outer_rect_px = None;
         self.deferred_release_at = None;
         runtime.set_popover_hwnd(0);
         runtime.set_tooltip_release_delay(None);
@@ -525,6 +526,7 @@ impl PopoverController {
         }
         self.active_content = None;
         self.active_card_rect_px = None;
+        self.active_outer_rect_px = None;
         self.active_open_submenu = None;
         self.active_submenu_card_rect_px = None;
         self.active_parent_card_rect_px = None;

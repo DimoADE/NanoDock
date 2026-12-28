@@ -26,8 +26,8 @@ use super::bridge_api::{
     NoopIslandAudioBackend, NoopIslandOpticalLensProbe,
 };
 use super::config::{
-    compute_island_menubar_avoidance_dip, prefs_to_ui_config, prefs_to_v2_config,
-    should_suppress_island_for_ecology,
+    IslandEcologySnapshot, prefs_to_ui_config, prefs_to_v2_config,
+    should_edge_hide_island_for_ecology, should_suppress_island_for_ecology,
 };
 use super::cursor_hit::IslandCursorHitCache;
 use super::data_bridge::{ImAppIconCache, try_build_plugin_cards_and_ids};
@@ -57,8 +57,10 @@ pub struct NanoIslandController {
     pub(super) allow_screenshots: bool,
     locale: UiLocale,
     pub(super) phase: IslandPhase,
-    user_toggled_hidden: bool,
-    ecology_suppressed: bool,
+    pub(super) user_toggled_hidden: bool,
+    pub(super) ecology_suppressed: bool,
+    pub(super) ecology_fullscreen_active: bool,
+    pub(super) last_ecology: IslandEcologySnapshot,
     pub(super) screenshot_yielded: bool,
     pub(super) active_monitor_hmon: isize,
     pub(super) active_monitor_bounds_px: RectPx,
@@ -131,6 +133,8 @@ impl NanoIslandController {
             phase: IslandPhase::Compact,
             user_toggled_hidden: false,
             ecology_suppressed: false,
+            ecology_fullscreen_active: false,
+            last_ecology: IslandEcologySnapshot::default(),
             screenshot_yielded: false,
             active_monitor_hmon: 0,
             active_monitor_bounds_px: RectPx::new(0, 0, 1920, 1080),
@@ -363,6 +367,7 @@ impl NanoIslandController {
 
         if !self.prefs.enabled {
             self.ecology_suppressed = false;
+            self.ecology_fullscreen_active = false;
             self.user_toggled_hidden = false;
             self.phase = IslandPhase::Compact;
             self.last_safe_width_dip = None;
@@ -395,14 +400,21 @@ impl NanoIslandController {
         if prev_show_network && !self.prefs.show_network_speed {
             self.clear_network();
         }
-        if !self.prefs.hide_in_fullscreen
-            && !self.prefs.hide_when_maximized
-            && self.ecology_suppressed
-        {
-            self.ecology_suppressed = false;
-            self.detached_pool.set_suppressed(false);
-        }
-        if !self.prefs.auto_hide && self.phase == IslandPhase::HiddenEdge {
+        let target_monitor = self.resolve_ecology_target_monitor(host.as_ref());
+        let quns = if self.is_headless { 5 } else { host.query_user_notification_state() };
+        self.ecology_suppressed = should_suppress_island_for_ecology(
+            &self.prefs,
+            target_monitor,
+            &self.last_ecology,
+            quns,
+        );
+        self.ecology_fullscreen_active =
+            should_edge_hide_island_for_ecology(target_monitor, &self.last_ecology, quns);
+        self.detached_pool.set_suppressed(!self.should_be_visible());
+        let mode = self.prefs.display_mode();
+        let stay_edge_hidden = mode == nano_config::IslandDisplayMode::AutoHide
+            || (mode == nano_config::IslandDisplayMode::HideInFullscreen && self.ecology_fullscreen_active);
+        if !stay_edge_hidden && self.phase == IslandPhase::HiddenEdge {
             self.phase = IslandPhase::Compact;
             self.set_polled_cursor_inside(None);
         }
@@ -732,50 +744,18 @@ impl NanoIslandController {
         self.detached_pool.refresh_widget_trees(host, self.locale);
     }
 
-    /// Updates fullscreen & maximized avoidance state across main & detached island surfaces.
+    /// Updates fullscreen & app-shielding avoidance state across main & detached island surfaces.
     pub(crate) fn sync_ecology_state(
         &mut self,
-        fullscreen_monitors: &[isize],
-        maximized_monitors: &[isize],
+        ecology: IslandEcologySnapshot,
         host: &dyn IslandHostBridge,
     ) -> MainWindowOp {
+        self.last_ecology = ecology;
         if !self.prefs.enabled {
             return MainWindowOp::None;
         }
         self.sync_im_app_icons_to_ui(host);
-        let quns = if self.is_headless {
-            5
-        } else {
-            host.query_user_notification_state()
-        };
-        let mut suppressed = should_suppress_island_for_ecology(
-            &self.prefs,
-            self.active_monitor_hmon,
-            fullscreen_monitors,
-            maximized_monitors,
-            quns,
-        );
-        if suppressed && self.module_hub.has_piercing_alert() {
-            suppressed = false;
-        }
-        if suppressed == self.ecology_suppressed {
-            return MainWindowOp::None;
-        }
-        self.ecology_suppressed = suppressed;
-        self.sync_shared_hud_visibility();
-        if suppressed {
-            self.abort_active_bridge_and_drag(host);
-            self.detached_pool.set_suppressed(true);
-            host.sync_menubar_avoidance(None);
-            self.hide_main_surface(false)
-        } else {
-            self.detached_pool.set_suppressed(false);
-            if self.should_be_visible() {
-                self.ensure_main_window_shown(host)
-            } else {
-                MainWindowOp::None
-            }
-        }
+        self.apply_ecology_for_active_monitor(host, false)
     }
 
     /// Removes a zombie detached entry closed externally (e.g. OS/Alt+F4) from memory & settings.
@@ -868,6 +848,7 @@ impl NanoIslandController {
         let glass_tinted = self.glass_tinted;
         let low_cost_igpu = self.optical_probe.is_low_cost_igpu();
         let locale = self.locale;
+        let ecology_fs = self.ecology_fullscreen_active;
         let cards_and_ids =
             try_build_plugin_cards_and_ids(&self.prefs.mounted_plugins, host, locale);
         if let Some(h) = &self.island_handle {
@@ -879,6 +860,7 @@ impl NanoIslandController {
                 st.glass_tinted = glass_tinted;
                 st.low_cost_igpu = low_cost_igpu;
                 st.locale = locale;
+                st.ecology_fullscreen_active = ecology_fs;
                 st.apply_config(ui_cfg);
                 st.set_v2_config(v2_cfg);
                 st.set_hub_snapshot(hub_snap);
@@ -898,51 +880,6 @@ impl NanoIslandController {
                 }
             });
         }
-    }
-
-    /// Synchronizes the live top-edge NanoIsland horizontal footprint into `MenuBarState` so tray
-    /// icons, quick launchers, and status capsules skip or collect around the island in BOTH
-    /// `Compact` and `Expanded` phases (and immediately clear when hidden/disabled).
-    pub(super) fn sync_menubar_avoidance(&self, host: &dyn IslandHostBridge) {
-        let cap_px = match self.phase {
-            IslandPhase::Expanded => {
-                let target = self.main_capsule_screen_rect_px(IslandPhase::Expanded);
-                let live = self.live_capsule_screen_rect_px();
-                match (live, target) {
-                    (Some(a), Some(b)) => Some(RectPx::new(
-                        a.left.min(b.left),
-                        a.top.min(b.top),
-                        a.right.max(b.right),
-                        a.bottom.max(b.bottom),
-                    )),
-                    (a, b) => a.or(b),
-                }
-            }
-            IslandPhase::Compact => {
-                let target = self.main_capsule_screen_rect_px(IslandPhase::Compact);
-                let live = self.live_capsule_screen_rect_px();
-                match (live, target) {
-                    (Some(l), Some(t)) if l.height() <= t.height() + 24 => Some(l),
-                    (_, Some(t)) => Some(t),
-                    (l, None) => l,
-                }
-            }
-            _ => self.main_capsule_screen_rect_px(IslandPhase::Compact),
-        };
-        let span = compute_island_menubar_avoidance_dip(
-            self.prefs.enabled,
-            self.should_be_visible(),
-            self.screenshot_yielded,
-            self.phase,
-            self.prefs.dock_mode,
-            self.prefs.shape_style == 1 && self.last_actually_flush,
-            self.active_monitor_hmon,
-            self.active_monitor_bounds_px,
-            self.active_dpi_scale,
-            cap_px,
-            self.im_wing_screen_rect_px(),
-        );
-        host.sync_menubar_avoidance(span);
     }
 
     #[cfg(test)]

@@ -270,7 +270,7 @@ impl NanoIslandState {
             *rem -= dt;
             if *rem <= 0.0 {
                 self.auto_hide_timer_secs = None;
-                if self.config.auto_hide
+                if self.should_auto_hide_now()
                     && !self.pointer_inside
                     && !self.keep_expanded
                     && self.phase == IslandPhase::Compact

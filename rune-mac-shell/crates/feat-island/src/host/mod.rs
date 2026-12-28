@@ -51,6 +51,7 @@ pub use bridge_api::{
     MockIslandHostBridge, NoopIslandAudioBackend, NoopIslandOpticalLensProbe, extract_win32_hwnd,
     island_overlay_window_options, island_widget_instance_id,
 };
+pub use config::IslandEcologySnapshot;
 pub use controller::NanoIslandController;
 pub use data_bridge::{matches_im_app_entry, matches_im_app_text};
 pub use host_handle::IslandHostHandle;

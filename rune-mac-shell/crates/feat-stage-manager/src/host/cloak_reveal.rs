@@ -15,9 +15,9 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetWindowPlacement, GetWindowRect,
-    HWND_TOP, IsIconic, IsWindow, SW_SHOWMAXIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT,
-    WPF_RESTORETOMAXIMIZED,
+    HWND_TOP, IsIconic, IsWindow, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
+    ShowWindowAsync, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
 };
 
 use super::cloak::{
@@ -98,6 +98,29 @@ pub fn reveal_self_heal_window_with_ops(
     mutated
 }
 
+/// Pure policy deciding whether `restore_cloaked_or_iconic_states` must skip issuing an
+/// immediate Win32 restore (`ShowWindowAsync(SW_SHOWMAXIMIZED)` / `SC_RESTORE`) for `hwnd`
+/// because the OS (e.g. `Alt+Tab` / Task Switcher) already activated and is asynchronously
+/// restoring `hwnd`. Issuing a second restore while the OS `SC_RESTORE` is still queued causes
+/// a Double-Restore / order-inversion race that unmaximizes a maximized window.
+#[inline]
+pub const fn should_defer_external_iconic_restore(
+    hwnd: isize,
+    external_activated_hwnd: Option<isize>,
+    is_iconic: bool,
+) -> bool {
+    is_iconic && matches!(external_activated_hwnd, Some(ext) if ext == hwnd)
+}
+
+/// Window whose iconic restore was deferred because the OS (`Alt+Tab`) already activated it;
+/// verified after a short settle window so a launcher that only called `SetForegroundWindow`
+/// without restoring still recovers cleanly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DeferredExternalRestore {
+    pub(super) hwnd: isize,
+    pub(super) was_maximized: bool,
+}
+
 /// Atomically restores minimized / DWM-cloaked / `LWA_ALPHA` windows, commits `BeginDeferWindowPos`
 /// Z-order, restores original styles & WAL, and reliably focuses the stage leader.
 pub fn reveal_incoming_group_atomically(
@@ -106,13 +129,27 @@ pub fn reveal_incoming_group_atomically(
     table: &mut WindowCloakTable,
     wal: Option<&WatchdogShmGuard>,
 ) {
+    let _ = reveal_incoming_group_with_external_hint(hwnds, focus_hwnd, None, table, wal);
+}
+
+/// Variant of [`reveal_incoming_group_atomically`] aware of an externally OS-activated HWND
+/// (e.g. `Alt+Tab` `EVENT_SYSTEM_FOREGROUND`): avoids issuing a duplicate restore command against
+/// that HWND while the OS restore is still in flight, returning any deferred iconic HWND so the
+/// orchestrator can verify completion after a short settle window.
+pub(super) fn reveal_incoming_group_with_external_hint(
+    hwnds: &[isize],
+    focus_hwnd: Option<isize>,
+    external_activated_hwnd: Option<isize>,
+    table: &mut WindowCloakTable,
+    wal: Option<&WatchdogShmGuard>,
+) -> Vec<DeferredExternalRestore> {
     let mut live: Vec<isize> = hwnds
         .iter()
         .copied()
         .filter(|&h| h != 0 && unsafe { IsWindow(Some(HWND(h as *mut c_void))).as_bool() })
         .collect();
     if live.is_empty() {
-        return;
+        return Vec::new();
     }
 
     // Restore companion windows before the focused stage leader so `SC_RESTORE` order
@@ -124,13 +161,30 @@ pub fn reveal_incoming_group_atomically(
         live.push(fh);
     }
 
-    let async_restored = restore_cloaked_or_iconic_states(&live, table);
+    let (async_restored, deferred_external) =
+        restore_cloaked_or_iconic_states(&live, external_activated_hwnd, table);
     batch_commit_zorder(&live, &async_restored);
     restore_styles_and_wal(&live, &async_restored, table, wal);
 
-    if let Some(fh) = focus_hwnd.filter(|h| live.contains(h)) {
+    if let Some(fh) = focus_hwnd.filter(|h| live.contains(h))
+        && !deferred_external.iter().any(|d| d.hwnd == fh)
+    {
         force_activate_stage_leader(fh);
     }
+    deferred_external
+}
+
+/// Fallback restore invoked strictly after the external-activation settle window if the OS only
+/// transferred foreground focus without actually un-minimizing the window.
+pub(super) fn restore_deferred_external_iconic_hwnd(raw: isize, was_maximized: bool) {
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut c_void);
+    if !unsafe { IsWindow(Some(hwnd)).as_bool() } || !unsafe { IsIconic(hwnd).as_bool() } {
+        return;
+    }
+    restore_minimized_respecting_maximized(raw, hwnd, was_maximized);
 }
 
 /// Self-heals and uncloaks a still-live window before dropping its cloak record (e.g. during
@@ -188,6 +242,7 @@ fn restore_minimized_respecting_maximized(raw: isize, hwnd: HWND, was_maximized:
         ..Default::default()
     };
     let restore_to_max_armed = unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok()
+        && wp.showCmd == SW_SHOWMINIMIZED.0 as u32
         && (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0;
     if should_restore_via_show_maximized(
         is_window_uipi_elevated(raw),
@@ -202,8 +257,13 @@ fn restore_minimized_respecting_maximized(raw: isize, hwnd: HWND, was_maximized:
     let _ = restore_minimized_window_atomic(raw);
 }
 
-fn restore_cloaked_or_iconic_states(live: &[isize], table: &WindowCloakTable) -> Vec<isize> {
+fn restore_cloaked_or_iconic_states(
+    live: &[isize],
+    external_activated_hwnd: Option<isize>,
+    table: &WindowCloakTable,
+) -> (Vec<isize>, Vec<DeferredExternalRestore>) {
     let mut async_restored = Vec::new();
+    let mut deferred_external = Vec::new();
     for &raw in live {
         let hwnd = HWND(raw as *mut c_void);
         match table.entries.get(&raw).map(|e| e.method) {
@@ -219,20 +279,39 @@ fn restore_cloaked_or_iconic_states(live: &[isize], table: &WindowCloakTable) ->
                 }
             }
             Some(CloakMethod::MinimizedFallback { was_maximized, .. }) => {
-                if unsafe { IsIconic(hwnd).as_bool() } {
+                let is_iconic = unsafe { IsIconic(hwnd).as_bool() };
+                if should_defer_external_iconic_restore(raw, external_activated_hwnd, is_iconic) {
+                    deferred_external.push(DeferredExternalRestore {
+                        hwnd: raw,
+                        was_maximized,
+                    });
+                    async_restored.push(raw);
+                } else if is_iconic {
                     restore_minimized_respecting_maximized(raw, hwnd, was_maximized);
                     async_restored.push(raw);
                 }
             }
             Some(CloakMethod::LayeredAlpha { .. }) | None => {
-                if unsafe { IsIconic(hwnd).as_bool() } {
+                let is_iconic = unsafe { IsIconic(hwnd).as_bool() };
+                if should_defer_external_iconic_restore(raw, external_activated_hwnd, is_iconic) {
+                    let was_maximized = table
+                        .last_known_maximized
+                        .get(&raw)
+                        .copied()
+                        .unwrap_or(false);
+                    deferred_external.push(DeferredExternalRestore {
+                        hwnd: raw,
+                        was_maximized,
+                    });
+                    async_restored.push(raw);
+                } else if is_iconic {
                     restore_minimized_respecting_maximized(raw, hwnd, false);
                     async_restored.push(raw);
                 }
             }
         }
     }
-    async_restored
+    (async_restored, deferred_external)
 }
 
 fn batch_commit_zorder(live: &[isize], async_restored: &[isize]) {

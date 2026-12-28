@@ -277,6 +277,9 @@ impl DesktopWidgetsController {
             if self.active_drag_monitor_id == Some(old_primary) {
                 self.active_drag_monitor_id = Some(monitor_id);
             }
+            if self.settling_drag_monitors.remove(&old_primary) {
+                self.settling_drag_monitors.insert(monitor_id);
+            }
             if self.occluded_monitors.remove(&old_primary) {
                 self.occluded_monitors.insert(monitor_id);
             }
@@ -378,6 +381,7 @@ impl DesktopWidgetsController {
         if self.active_drag_monitor_id == Some(monitor_id) {
             self.active_drag_monitor_id = None;
         }
+        self.settling_drag_monitors.remove(&monitor_id);
         if self.last_active_widget_monitor_id == monitor_id {
             self.last_active_widget_monitor_id = self.primary_monitor_id;
         }
@@ -431,6 +435,7 @@ impl DesktopWidgetsController {
             .card_monitor_id(card_id)
             .unwrap_or(self.primary_monitor_id);
         let unparked = self.occlusion_park.clear_monitor(mon_id);
+        self.settling_drag_monitors.remove(&mon_id);
         if self.active_drag_monitor_id != Some(mon_id) {
             let prev = self.active_drag_monitor_id.replace(mon_id);
             if let Some(old_mon) = prev
@@ -440,6 +445,17 @@ impl DesktopWidgetsController {
             }
             self.sync_single_monitor_surface(mon_id);
         } else if unparked {
+            self.sync_single_monitor_surface(mon_id);
+        }
+    }
+
+    /// Contracts a monitor's expanded desktop widget surface back to its tight card union AABB
+    /// once post-drag grid-snap springs and cooldown have settled.
+    pub fn handle_card_drag_settled(&mut self, monitor_id: Option<isize>) {
+        let mon_id = monitor_id.unwrap_or(self.primary_monitor_id);
+        if self.settling_drag_monitors.remove(&mon_id)
+            && self.active_drag_monitor_id != Some(mon_id)
+        {
             self.sync_single_monitor_surface(mon_id);
         }
     }
@@ -454,7 +470,8 @@ impl DesktopWidgetsController {
     ) -> MonitorSurfaceGeometry {
         let scale = dpi_scale.max(0.5);
         let has_preview = self.active_preview_monitor_id == Some(monitor_id);
-        let is_dragging = self.active_drag_monitor_id == Some(monitor_id);
+        let is_dragging = self.active_drag_monitor_id == Some(monitor_id)
+            || self.settling_drag_monitors.contains(&monitor_id);
         let expand_full = has_preview || is_dragging || self.virtual_desktop_mode;
         let visible = !cards.is_empty() || has_preview;
         let parked = visible && !expand_full && self.occlusion_park.is_parked(monitor_id);
@@ -619,6 +636,7 @@ impl DesktopWidgetsController {
                 snapshot,
                 primary_cards,
                 self.work_area_dip,
+                self.work_area_origin_px,
                 primary_geom.canvas_origin_dip,
                 primary_geom.canvas_size_dip,
                 self.dpi_scale,
@@ -645,6 +663,7 @@ impl DesktopWidgetsController {
                     snapshot,
                     sec_cards,
                     sec.work_area_dip,
+                    sec.work_area_origin_px,
                     sec_geom.canvas_origin_dip,
                     sec_geom.canvas_size_dip,
                     sec.dpi_scale,
@@ -685,6 +704,7 @@ impl DesktopWidgetsController {
                     snapshot,
                     primary_cards,
                     self.work_area_dip,
+                    self.work_area_origin_px,
                     geom.canvas_origin_dip,
                     geom.canvas_size_dip,
                     self.dpi_scale,
@@ -718,6 +738,7 @@ impl DesktopWidgetsController {
                 snapshot,
                 sec_cards,
                 sec.work_area_dip,
+                sec.work_area_origin_px,
                 geom.canvas_origin_dip,
                 geom.canvas_size_dip,
                 sec.dpi_scale,
@@ -887,12 +908,20 @@ fn apply_preview_and_geometry(
     size: [f32; 2],
 ) {
     handle.update_if(move |st, tx| {
-        let geom_changed = st.canvas_origin_dip != origin || st.canvas_size_dip != size;
+        let has_live_rect = st
+            .live_surface_wake
+            .as_ref()
+            .and_then(|w| w.live_rect_px())
+            .is_some();
+        let geom_changed =
+            !has_live_rect && (st.canvas_origin_dip != origin || st.canvas_size_dip != size);
         let preview_changed = st.external_drag_preview != preview;
         if geom_changed || preview_changed {
             st.external_drag_preview = preview;
-            st.canvas_origin_dip = origin;
-            st.canvas_size_dip = size;
+            if !has_live_rect {
+                st.canvas_origin_dip = origin;
+                st.canvas_size_dip = size;
+            }
             tx.wake_after(Duration::ZERO);
             true
         } else {
@@ -901,11 +930,13 @@ fn apply_preview_and_geometry(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_state_to_app_handle(
     handle: &AppHandle<DesktopWidgetsState>,
     snap: SurfaceSyncSnapshot,
     cards: Vec<DesktopWidgetCardView>,
     work_area: [f32; 4],
+    work_area_origin_px: (i32, i32),
     canvas_origin_dip: [f32; 2],
     canvas_size_dip: [f32; 2],
     dpi_scale: f32,
@@ -930,8 +961,16 @@ fn apply_state_to_app_handle(
         st.dev_mode = snap.dev_mode;
         st.wireframe_on = snap.wireframe_on;
         st.work_area = work_area;
-        st.canvas_origin_dip = canvas_origin_dip;
-        st.canvas_size_dip = canvas_size_dip;
+        st.work_area_origin_px = work_area_origin_px;
+        if st
+            .live_surface_wake
+            .as_ref()
+            .and_then(|w| w.live_rect_px())
+            .is_none()
+        {
+            st.canvas_origin_dip = canvas_origin_dip;
+            st.canvas_size_dip = canvas_size_dip;
+        }
         st.dpi_scale = dpi_scale.max(0.5);
         st.aod_mode = snap.aod_mode;
         tx.wake_after(Duration::ZERO);

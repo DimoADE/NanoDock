@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
@@ -115,6 +116,18 @@ pub fn classify_monitor_window_modes(
     classify_window_snapshot(windows, exclusive_d3d_active, foreground_is_desktop_monitor, ignore_hwnds).modes
 }
 
+/// Per-monitor frontmost fullscreen or maximized window identity used by NanoIsland's
+/// display mode (`HideInFullscreen`) and per-app shield policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorCoveringApp {
+    pub monitor_id: isize,
+    pub exe_name: String,
+    pub class_name: String,
+    pub is_fullscreen: bool,
+    pub is_maximized: bool,
+    pub is_auto_detected_game: bool,
+}
+
 /// Foreground interaction and persistent top-edge coverage from one Z-order scan.
 #[derive(Default)]
 pub struct MonitorWindowSnapshot {
@@ -125,6 +138,8 @@ pub struct MonitorWindowSnapshot {
     pub maximized_monitors: HashSet<isize>,
     /// Every visible fullscreen or maximized application window, keyed by HWND.
     pub tray_covering_windows: HashMap<isize, isize>,
+    /// Frontmost fullscreen or maximized application per monitor (for NanoIsland shielding & auto-hide).
+    pub covering_apps: Vec<MonitorCoveringApp>,
 }
 
 /// Cheap stale-event check: inspect only the previously fullscreen HWNDs.
@@ -159,58 +174,94 @@ fn classify_window_snapshot(
     foreground_is_desktop_monitor: Option<isize>,
     ignore_hwnds: &[isize],
 ) -> MonitorWindowSnapshot {
+    classify_window_snapshot_with_paths(
+        windows,
+        &[],
+        exclusive_d3d_active,
+        foreground_is_desktop_monitor,
+        ignore_hwnds,
+    )
+}
+
+fn should_skip_mode_probe(w: &MonitorWindowProbe<'_>, ignore_hwnds: &[isize]) -> bool {
+    if !w.is_visible || w.is_iconic || w.cloaked != 0 {
+        return true;
+    }
+    if w.is_own_process
+        || ignore_hwnds.contains(&w.hwnd)
+        || w.is_behind_desktop_or_wallpaper
+        || is_shell_desktop_or_taskbar_class(w.class_name)
+        || is_wallpaper_engine_or_lively_exe(w.exe_name)
+    {
+        return true;
+    }
+    let is_tool = (w.ex_style & WS_EX_TOOLWINDOW.0) != 0;
+    let is_transparent = (w.ex_style & WS_EX_TRANSPARENT.0) != 0;
+    let is_noactivate_tool = (w.ex_style & WS_EX_NOACTIVATE.0) != 0 && is_tool;
+    is_transparent
+        || is_tool
+        || is_noactivate_tool
+        || is_screenshot_or_overlay_exe(w.exe_name)
+        || is_screenshot_overlay_window(w.class_name, w.exe_name, w.style, w.ex_style)
+}
+
+fn build_covering_app(
+    w: &MonitorWindowProbe<'_>,
+    exe_path: Option<&Path>,
+    is_fullscreen: bool,
+    is_maximized: bool,
+    is_d3d_fg: bool,
+) -> MonitorCoveringApp {
+    MonitorCoveringApp {
+        monitor_id: w.monitor_id,
+        exe_name: w.exe_name.to_owned(),
+        class_name: w.class_name.to_owned(),
+        is_fullscreen,
+        is_maximized,
+        is_auto_detected_game: super::game_discovery::is_auto_detected_game_window(
+            w.exe_name,
+            exe_path,
+            w.class_name,
+            is_d3d_fg,
+        ),
+    }
+}
+
+fn classify_window_snapshot_with_paths(
+    windows: &[MonitorWindowProbe<'_>],
+    exe_paths: &[Option<&Path>],
+    exclusive_d3d_active: bool,
+    foreground_is_desktop_monitor: Option<isize>,
+    ignore_hwnds: &[isize],
+) -> MonitorWindowSnapshot {
     let mut snapshot = MonitorWindowSnapshot::default();
     let modes = &mut snapshot.modes;
-    let mut fg_mode_on_mon = BTreeMap::new();
-    let mut topmost_mode_on_mon = BTreeMap::new();
+    let mut fg_mode_on_mon: BTreeMap<isize, (MonitorWindowMode, bool, Option<MonitorCoveringApp>)> =
+        BTreeMap::new();
+    let mut topmost_mode_on_mon: BTreeMap<
+        isize,
+        (MonitorWindowMode, bool, Option<MonitorCoveringApp>),
+    > = BTreeMap::new();
+    let mut fs_app_on_mon: BTreeMap<isize, MonitorCoveringApp> = BTreeMap::new();
 
-    for w in windows {
+    for (idx, w) in windows.iter().enumerate() {
+        let exe_path = exe_paths.get(idx).copied().flatten();
         if w.monitor_id == 0 {
             continue;
         }
         modes
             .entry(w.monitor_id)
             .or_insert(MonitorWindowMode::NormalFloating);
-
-        // Gate 1: Visible & non-minimized
-        if !w.is_visible || w.is_iconic {
+        if should_skip_mode_probe(w, ignore_hwnds) {
             continue;
         }
-        // Gate 2: Non-cloaked (blocks suspended UWP ghost windows covering entire monitor)
-        if w.cloaked != 0 {
-            continue;
-        }
-        // Gate 3: Exclude own process, ignored HWNDs, shell classes, and dynamic wallpapers
-        if w.is_own_process
-            || ignore_hwnds.contains(&w.hwnd)
-            || w.is_behind_desktop_or_wallpaper
-            || is_shell_desktop_or_taskbar_class(w.class_name)
-            || is_wallpaper_engine_or_lively_exe(w.exe_name)
-        {
-            continue;
-        }
-        // Gate 4: Exclude click-through / OSD / screenshot / tool overlays
-        let is_tool = (w.ex_style & WS_EX_TOOLWINDOW.0) != 0;
-        let is_transparent = (w.ex_style & WS_EX_TRANSPARENT.0) != 0;
-        let is_noactivate_tool = (w.ex_style & WS_EX_NOACTIVATE.0) != 0 && is_tool;
-        if is_transparent
-            || is_tool
-            || is_noactivate_tool
-            || is_screenshot_or_overlay_exe(w.exe_name)
-            || is_screenshot_overlay_window(w.class_name, w.exe_name, w.style, w.ex_style)
-        {
-            continue;
-        }
-        // Gate 5 & Gate 6: Exact `TrueFullscreen` classification (Law 2).
-        // When `work_rect.top` has deducted the MenuBar, regular `Win+↑` maximized windows stop at
-        // `work_rect.top` (`> monitor_rect.top + 1`), so ANY frontmost window whose visible frame
-        // (`DWMWA_EXTENDED_FRAME_BOUNDS`) covers `monitor_rect` (±1 px)—even if it retains
-        // `WS_CAPTION` or `IsZoomed == true` (e.g. maximized browser/Explorer pressing `F11`)—is
-        // classified as `BorderlessFullscreen`. Only in the startup transient before `rcWork` is
-        // deducted (`work_top <= mon_top + 1`) is a standard DWM-overhanging captioned maximized
-        // window (`is_zoomed && raw.top <= mon_top - 4 && (style & WS_CAPTION) != 0`) excluded.
-        let is_d3d_fg = exclusive_d3d_active && w.is_foreground
-            && super::predicates::rect_covers_monitor_with_tolerance(w.frame_rect, w.monitor_rect, 1);
+        let is_d3d_fg = exclusive_d3d_active
+            && w.is_foreground
+            && super::predicates::rect_covers_monitor_with_tolerance(
+                w.frame_rect,
+                w.monitor_rect,
+                1,
+            );
         let inferred_menubar_px = (w.work_rect.1 - w.monitor_rect.1).max(28);
         let is_frontmost_on_mon =
             w.is_foreground || !topmost_mode_on_mon.contains_key(&w.monitor_id);
@@ -226,8 +277,6 @@ fn classify_window_snapshot(
         );
         let is_noactivate = (w.ex_style & WS_EX_NOACTIVATE.0) != 0;
         let is_appwindow = (w.ex_style & WS_EX_APPWINDOW.0) != 0;
-        // A floating foreground window can partly obscure a browser that still
-        // needs the full work area. Keep both HWNDs independent on focus changes.
         if (fullscreen || w.is_zoomed) && (!is_noactivate || is_appwindow) {
             snapshot.tray_covering_windows.insert(w.hwnd, w.monitor_id);
         }
@@ -235,34 +284,41 @@ fn classify_window_snapshot(
             if w.is_foreground && is_game_executable(w.exe_name) {
                 snapshot.game_monitor = Some(w.monitor_id);
             }
+            let app = build_covering_app(w, exe_path, true, false, is_d3d_fg);
+            if w.is_foreground || !fs_app_on_mon.contains_key(&w.monitor_id) {
+                fs_app_on_mon.insert(w.monitor_id, app);
+            }
             let (left, top, right, bottom) = w.frame_rect;
-            snapshot.fullscreen_watch.windows.push((w.hwnd, RECT { left, top, right, bottom }));
+            snapshot
+                .fullscreen_watch
+                .windows
+                .push((w.hwnd, RECT { left, top, right, bottom }));
             if is_d3d_fg {
                 modes.insert(w.monitor_id, MonitorWindowMode::ExclusiveD3DFullscreen);
-            } else {
-                let cur = modes
-                    .get(&w.monitor_id)
-                    .copied()
-                    .unwrap_or(MonitorWindowMode::NormalFloating);
-                if !cur.is_exclusive_d3d() {
-                    modes.insert(w.monitor_id, MonitorWindowMode::BorderlessFullscreen);
-                }
+            } else if !modes
+                .get(&w.monitor_id)
+                .copied()
+                .unwrap_or(MonitorWindowMode::NormalFloating)
+                .is_exclusive_d3d()
+            {
+                modes.insert(w.monitor_id, MonitorWindowMode::BorderlessFullscreen);
             }
             continue;
         }
-
         if is_noactivate && !is_appwindow {
             continue;
         }
-
         let win_mode = if w.is_zoomed || is_bottom_aero_snap_rect(w.frame_rect, w.work_rect) {
             MonitorWindowMode::Win11MaximizedOrBottomSnap
         } else {
             MonitorWindowMode::NormalFloating
         };
-
-        let placement = (win_mode, w.is_zoomed);
-        topmost_mode_on_mon.entry(w.monitor_id).or_insert(placement);
+        let covering_app =
+            w.is_zoomed.then(|| build_covering_app(w, exe_path, false, true, false));
+        let placement = (win_mode, w.is_zoomed, covering_app);
+        topmost_mode_on_mon
+            .entry(w.monitor_id)
+            .or_insert_with(|| placement.clone());
         if w.is_foreground {
             fg_mode_on_mon.insert(w.monitor_id, placement);
         }
@@ -270,19 +326,25 @@ fn classify_window_snapshot(
 
     for (mon_id, mode) in modes {
         if mode.is_fullscreen() {
+            if let Some(app) = fs_app_on_mon.remove(mon_id) {
+                snapshot.covering_apps.push(app);
+            }
             continue;
         }
         if foreground_is_desktop_monitor == Some(*mon_id) {
             *mode = MonitorWindowMode::NormalFloating;
             continue;
         }
-        if let Some(&(front_mode, zoomed)) = fg_mode_on_mon
+        if let Some((front_mode, zoomed, app)) = fg_mode_on_mon
             .get(mon_id)
             .or_else(|| topmost_mode_on_mon.get(mon_id))
         {
-            *mode = front_mode;
-            if zoomed {
+            *mode = *front_mode;
+            if *zoomed {
                 snapshot.maximized_monitors.insert(*mon_id);
+                if let Some(app) = app {
+                    snapshot.covering_apps.push(app.clone());
+                }
             }
         }
     }
@@ -374,14 +436,19 @@ pub(super) fn query_window_frame_and_raw_rects(hwnd: HWND) -> Option<WindowFrame
     }
 }
 
-pub(super) fn read_process_exe_name(pid: u32) -> String {
+pub(super) fn read_process_exe_name_and_path(pid: u32) -> (String, Option<PathBuf>) {
     let (exe_path, _) = query_process_exe_and_aumid(pid);
-    exe_path
+    let exe_name = exe_path
         .as_deref()
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
         .unwrap_or("")
-        .to_string()
+        .to_string();
+    (exe_name, exe_path)
+}
+
+pub(super) fn read_process_exe_name(pid: u32) -> String {
+    read_process_exe_name_and_path(pid).0
 }
 
 // Exact image basenames only. Launchers, generic runtimes and store paths also host
@@ -447,6 +514,7 @@ struct OwnedProbe {
     cloaked: u32,
     class_name: String,
     exe_name: String,
+    exe_path: Option<PathBuf>,
     style: u32,
     ex_style: u32,
     raw_window_rect: Option<(i32, i32, i32, i32)>,
@@ -584,7 +652,7 @@ unsafe extern "system" fn enum_mode_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         (false, false) => return BOOL(1),
     };
 
-    let exe_name = read_process_exe_name(pid);
+    let (exe_name, exe_path) = read_process_exe_name_and_path(pid);
 
     scan.probes.push(OwnedProbe {
         hwnd: raw,
@@ -597,6 +665,7 @@ unsafe extern "system" fn enum_mode_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         cloaked,
         class_name,
         exe_name,
+        exe_path,
         style,
         ex_style,
         raw_window_rect,
@@ -709,8 +778,10 @@ pub fn query_monitor_window_snapshot(ignore_hwnds: &[isize]) -> MonitorWindowSna
     }
 
     let borrowed = to_borrowed_monitor_probes(&scan.probes);
-    let mut snapshot = classify_window_snapshot(
+    let exe_paths: Vec<Option<&Path>> = scan.probes.iter().map(|p| p.exe_path.as_deref()).collect();
+    let mut snapshot = classify_window_snapshot_with_paths(
         &borrowed,
+        &exe_paths,
         exclusive_d3d_active,
         foreground_is_desktop_monitor,
         ignore_hwnds,

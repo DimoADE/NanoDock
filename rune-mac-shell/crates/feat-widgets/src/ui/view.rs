@@ -11,7 +11,7 @@ use shell_ui::motion::{
 };
 use shell_widget_ir::{KeyedWidgetNode, WidgetHealthState, WidgetNode};
 
-use super::card::render_desktop_widget_card;
+use super::card::{DRAG_SURFACE_CONTRACT_DELAY_SECS, render_desktop_widget_card};
 use super::stack_motion::render_external_drag_preview;
 use super::state::{DesktopWidgetCardView, DesktopWidgetsState};
 
@@ -39,7 +39,8 @@ pub fn desktop_widgets_poll(s: &mut DesktopWidgetsState, now: f64, tx: &mut Tx) 
     } else {
         1.0 / 120.0
     };
-    let mut dirty = step_motion_springs(s, dt);
+    let mut dirty = s.sync_canvas_geometry_from_live_surface();
+    dirty |= step_motion_springs(s, dt);
     let vsync_needed = springs_active(s);
     let shimmer_needed = !s.reduce_motion && !s.aod_mode && !s.occluded && s.has_skeleton_loading;
     if shimmer_needed {
@@ -57,6 +58,24 @@ pub fn desktop_widgets_poll(s: &mut DesktopWidgetsState, now: f64, tx: &mut Tx) 
     let mut next_wake: Option<f64> = s.dots_visible_until.values().copied().fold(None, |acc, t| {
         Some(acc.map_or(t, |cur: f64| cur.min(t)))
     });
+
+    if s.drag_session.is_some() {
+        s.drag_contract_pending = false;
+        s.drag_contract_at = None;
+    } else if s.drag_contract_pending && !s.has_active_card_position_motion() {
+        let deadline = *s
+            .drag_contract_at
+            .get_or_insert(now + DRAG_SURFACE_CONTRACT_DELAY_SECS);
+        if now >= deadline {
+            s.drag_contract_pending = false;
+            s.drag_contract_at = None;
+            if let Some(cb) = s.callbacks.on_card_drag_settled.clone() {
+                cb();
+            }
+        } else {
+            next_wake = Some(next_wake.map_or(deadline, |cur| cur.min(deadline)));
+        }
+    }
 
     if let Some((_id, _rect, deadline)) = s.flash_rect {
         if now > deadline {
@@ -327,10 +346,11 @@ pub fn desktop_widgets_view(
     state: &DesktopWidgetsState,
     _cx: &mut Cx<DesktopWidgetsState>,
 ) -> El {
+    let canvas_size = state.effective_canvas_size_dip();
     let mut root = el()
         .key("desktop-widgets-root")
-        .w(state.canvas_size_dip[0].max(1.0))
-        .h(state.canvas_size_dip[1].max(1.0));
+        .w(canvas_size[0].max(1.0))
+        .h(canvas_size[1].max(1.0));
     for card in &state.cards {
         root = root.child(render_desktop_widget_card(state, card));
     }

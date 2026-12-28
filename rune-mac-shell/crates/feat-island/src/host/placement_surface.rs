@@ -2,6 +2,7 @@
 //! handlers, and show/hide operations for [`NanoIslandController`].
 
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use rune::WindowHandle;
 use shell_compositor::island_surface::IslandSurfaceController;
@@ -10,7 +11,9 @@ use shell_win32::log_warn;
 use crate::ui::{IslandPhase, IslandStyleMode};
 
 use super::bridge_api::IslandHostBridge;
-use super::config::island_backdrop_style;
+use super::config::{
+    island_backdrop_style, should_edge_hide_island_for_ecology, should_suppress_island_for_ecology,
+};
 use super::controller::NanoIslandController;
 use super::detached_pool::clamp_detached_slots_for_topology;
 use super::placement::{MainWindowOp, register_live_hwnd, unregister_live_hwnd};
@@ -109,22 +112,106 @@ impl NanoIslandController {
         }
     }
 
-    /// Repositions the main island onto the cursor's current monitor when Follow-Cursor policy is on.
-    pub(crate) fn on_cursor_monitor_changed(&mut self, host: &dyn IslandHostBridge) {
+    /// Resolves the active `HMONITOR` used for per-monitor ecology checks, seeding
+    /// `active_monitor_hmon` when uninitialized or when the target monitor switched.
+    pub(super) fn resolve_ecology_target_monitor(&mut self, host: &dyn IslandHostBridge) -> isize {
+        if let Some(desc) = self.resolve_target_monitor(host)
+            && desc.hmonitor != 0
+        {
+            if self.active_monitor_hmon == 0
+                || self.prefs.monitor_policy == 0
+                || self.prefs.monitor_policy == 1
+            {
+                self.active_monitor_hmon = desc.hmonitor;
+            }
+            return desc.hmonitor;
+        }
+        self.active_monitor_hmon
+    }
+
+    /// Re-evaluates per-monitor fullscreen edge-hide and app-shielding suppression against the
+    /// currently cached ecology snapshot for the active target monitor.
+    pub(super) fn apply_ecology_for_active_monitor(
+        &mut self,
+        host: &dyn IslandHostBridge,
+        monitor_changed: bool,
+    ) -> MainWindowOp {
+        if !self.prefs.enabled {
+            return MainWindowOp::None;
+        }
+        let prev_monitor = self.active_monitor_hmon;
+        let target_monitor = self.resolve_ecology_target_monitor(host);
+        let moved = monitor_changed || (prev_monitor != 0 && prev_monitor != target_monitor);
+        let quns = if self.is_headless { 5 } else { host.query_user_notification_state() };
+        let fs_active =
+            should_edge_hide_island_for_ecology(target_monitor, &self.last_ecology, quns);
+        if fs_active != self.ecology_fullscreen_active {
+            self.ecology_fullscreen_active = fs_active;
+            if !fs_active
+                && self.phase == IslandPhase::HiddenEdge
+                && self.prefs.display_mode() == nano_config::IslandDisplayMode::HideInFullscreen
+            {
+                self.phase = IslandPhase::Compact;
+                self.set_polled_cursor_inside(None);
+            }
+            if let Some(h) = &self.island_handle {
+                h.update(move |st, tx| {
+                    if st.set_ecology_fullscreen_active(fs_active) {
+                        tx.wake_after(Duration::ZERO);
+                    }
+                });
+            }
+        }
+        let suppressed = should_suppress_island_for_ecology(
+            &self.prefs,
+            target_monitor,
+            &self.last_ecology,
+            quns,
+        );
+        if suppressed == self.ecology_suppressed {
+            if moved && self.should_be_visible() {
+                self.clear_compact_idle_state();
+                return self.ensure_main_window_shown(host);
+            }
+            return MainWindowOp::None;
+        }
+        self.ecology_suppressed = suppressed;
+        self.sync_shared_hud_visibility();
+        if suppressed {
+            self.abort_active_bridge_and_drag(host);
+            self.detached_pool.set_suppressed(true);
+            host.sync_menubar_avoidance(None);
+            self.hide_main_surface(false)
+        } else {
+            self.detached_pool.set_suppressed(false);
+            if self.should_be_visible() {
+                self.clear_compact_idle_state();
+                self.ensure_main_window_shown(host)
+            } else {
+                MainWindowOp::None
+            }
+        }
+    }
+
+    /// Repositions the main island onto the cursor's current monitor when Follow-Cursor policy is
+    /// on, re-evaluating per-monitor fullscreen/shield suppression so moving off a fullscreen
+    /// display restores the island immediately on the non-fullscreen display.
+    pub(crate) fn on_cursor_monitor_changed(&mut self, host: &dyn IslandHostBridge) -> MainWindowOp {
         if !self.prefs.enabled
             || self.prefs.monitor_policy != 1
             || self.bridge_session.is_some()
             || self.main_drag.is_some()
-            || !self.should_be_visible()
+            || self.user_toggled_hidden
         {
-            return;
+            return MainWindowOp::None;
         }
         if let Some(desc) = self.resolve_target_monitor(host)
             && desc.hmonitor != self.active_monitor_hmon
         {
-            self.clear_compact_idle_state();
-            self.reposition_main_window(host, true);
+            self.active_monitor_hmon = desc.hmonitor;
+            return self.apply_ecology_for_active_monitor(host, true);
         }
+        MainWindowOp::None
     }
 
     /// Advances compact-mode OLED burn-in mitigation pixel shifting on the 1-minute timer tick.
@@ -165,9 +252,9 @@ impl NanoIslandController {
         &mut self,
         host: &Arc<dyn IslandHostBridge>,
         self_weak: &Weak<Mutex<Self>>,
-    ) {
+    ) -> MainWindowOp {
         if !self.prefs.enabled {
-            return;
+            return MainWindowOp::None;
         }
         self.abort_active_bridge_and_drag(host.as_ref());
         let topo = host.current_monitor_topology();
@@ -178,10 +265,7 @@ impl NanoIslandController {
             }));
         }
         self.reconcile_detached_pool(host, self_weak);
-        if self.should_be_visible() {
-            self.clear_compact_idle_state();
-            self.reposition_main_window(host.as_ref(), true);
-        }
+        self.apply_ecology_for_active_monitor(host.as_ref(), true)
     }
 
     pub(super) fn ensure_main_window_shown(&mut self, host: &dyn IslandHostBridge) -> MainWindowOp {

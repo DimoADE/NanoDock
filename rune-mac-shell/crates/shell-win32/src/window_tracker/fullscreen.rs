@@ -1,25 +1,30 @@
 //! Fullscreen, maximized/snap, focus-monitor, and immersive cursor/D3D detection.
 
 mod focus_and_monitors;
+mod game_discovery;
 mod immersive;
 mod monitor_modes;
 mod predicates;
 mod screenshot_overlay;
 
 pub use focus_and_monitors::{
-    FullscreenMonitorWindow, evaluate_fullscreen_monitor_ids, fullscreen_monitor_ids,
-    fullscreen_monitor_ids_ignoring, is_foreground_maximized_on_primary, is_monitor_fullscreen,
-    is_native_popup_menu_open, is_primary_monitor_fullscreen, probe_foreground_window_mode,
+    ForegroundWindowProbeDetail, FullscreenMonitorWindow, evaluate_fullscreen_monitor_ids,
+    fullscreen_monitor_ids, fullscreen_monitor_ids_ignoring, is_foreground_maximized_on_primary,
+    is_monitor_fullscreen, is_native_popup_menu_open, is_primary_monitor_fullscreen,
+    probe_foreground_window_mode, probe_foreground_window_mode_detail,
     probe_foreground_window_mode_with_maximized, query_active_focus_monitor,
+};
+pub use game_discovery::{
+    DetectedGameApp, discover_installed_games, is_auto_detected_game_window, is_game_install_path,
 };
 pub use immersive::{
     ImmersiveHideInput, evaluate_immersive_hide, is_clip_rect_confined_to_window,
     query_immersive_hide_snapshot,
 };
 pub use monitor_modes::{
-    FullscreenWatch, MonitorWindowMode, MonitorWindowProbe, MonitorWindowSnapshot,
-    classify_monitor_window_modes, is_game_engine_window_class, is_game_executable,
-    query_monitor_window_modes, query_monitor_window_modes_with_maximized,
+    FullscreenWatch, MonitorCoveringApp, MonitorWindowMode, MonitorWindowProbe,
+    MonitorWindowSnapshot, classify_monitor_window_modes, is_game_engine_window_class,
+    is_game_executable, query_monitor_window_modes, query_monitor_window_modes_with_maximized,
     query_monitor_window_snapshot,
 };
 pub use predicates::{

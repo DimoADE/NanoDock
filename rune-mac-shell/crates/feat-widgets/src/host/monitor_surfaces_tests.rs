@@ -445,3 +445,83 @@ fn drag_preview_and_virtual_desktop_suppress_occlusion_parking() {
     assert!(!ctrl.sync_occlusion_park_at(t2 + Duration::from_secs(60)));
     assert!(!ctrl.occlusion_park.is_parked(0x1001));
 }
+
+#[test]
+fn commit_card_move_defers_contraction_until_drag_settled_on_live_surface() {
+    let work = [0.0, 0.0, 1920.0, 1080.0];
+    let mut ctrl = DesktopWidgetsController::new(true, false, work, (0, 0), 1.0, true, false);
+    ctrl.is_headless = false;
+    ctrl.set_primary_monitor_id(0x1001);
+    let app = App::new(AppSpec::new(
+        "Primary",
+        (1920.0, 1080.0),
+        || DesktopWidgetsState::new([0.0, 0.0, 1920.0, 1080.0], true, false),
+        desktop_widgets_view,
+    ));
+    ctrl.app_handle = Some(app.handle());
+    ctrl.layout.cards.truncate(1);
+    ctrl.layout.cards[0].x_dip = 600.0;
+    ctrl.layout.cards[0].y_dip = 300.0;
+    ctrl.layout.cards[0].size = WidgetSize::Small;
+    ctrl.rebuild_views_from_layout();
+    ctrl.sync_ui_and_surface();
+    let _ = ctrl.surface_wake().take_pending();
+
+    let card_id = ctrl.layout.cards[0].card_id;
+    ctrl.handle_card_drag_start(card_id);
+    let expanded = ctrl.surface_wake().take_pending().0.expect("expanded");
+    assert_eq!(expanded.rect_px, RectPx::new(0, 0, 1920, 1080));
+
+    // Same-monitor drag end leaves active drag intact until commit_card_move runs.
+    let bridge = NoopWidgetsHostBridge;
+    assert!(!ctrl.handle_card_cross_monitor_drag_end(card_id, Some((700, 350)), false, &bridge));
+
+    // Committing move keeps the live surface expanded while grid-snap spring & grace settle.
+    ctrl.commit_card_move(card_id, 700.0, 360.0, None);
+    let settling = ctrl.surface_wake().take_pending().0.expect("settling target");
+    assert_eq!(settling.rect_px, RectPx::new(0, 0, 1920, 1080));
+
+    // Once the UI signals drag settled, surface contracts cleanly to the new tight AABB.
+    ctrl.handle_card_drag_settled(None);
+    let contracted = ctrl.surface_wake().take_pending().0.expect("contracted target");
+    assert_eq!(contracted.rect_px, RectPx::new(660, 320, 904, 564));
+}
+
+#[test]
+fn reconcile_surface_rect_transition_shifts_lens_subrect_origin_for_zero_frame_drift() {
+    use crate::host::backdrop_crop::reconcile_surface_rect_transition;
+    use macos_optical::{LensSubrectPx, hwnd_lens_subrect_px, set_hwnd_lens_subrect_px};
+
+    let fake_hwnd: isize = 0x7FFF_1234;
+    let tight = RectPx::new(560, 260, 804, 504);
+    let full = RectPx::new(0, 0, 1920, 1080);
+
+    set_hwnd_lens_subrect_px(
+        fake_hwnd,
+        Some(LensSubrectPx {
+            origin_px: [0, 0],
+            size_px: [244, 244],
+        }),
+    );
+
+    assert!(reconcile_surface_rect_transition(fake_hwnd, Some(tight), Some(full)));
+    assert_eq!(
+        hwnd_lens_subrect_px(fake_hwnd),
+        Some(LensSubrectPx {
+            origin_px: [560, 260],
+            size_px: [244, 244],
+        })
+    );
+
+    assert!(reconcile_surface_rect_transition(fake_hwnd, Some(full), Some(tight)));
+    assert_eq!(
+        hwnd_lens_subrect_px(fake_hwnd),
+        Some(LensSubrectPx {
+            origin_px: [0, 0],
+            size_px: [244, 244],
+        })
+    );
+
+    assert!(!reconcile_surface_rect_transition(fake_hwnd, Some(tight), Some(tight)));
+    set_hwnd_lens_subrect_px(fake_hwnd, None);
+}

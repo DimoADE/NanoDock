@@ -212,6 +212,43 @@ impl ShellRuntime {
     }
 }
 
+pub(crate) fn set_files_value(
+    files: &mut shell_win32::NanoFilesPreferences,
+    label: shell_ui::settings_window::Label,
+    v: u32,
+) {
+    let on = v != 0;
+    match label {
+        FilesEnabled => files.enabled = on,
+        FilesStartupLocation => files.startup_location = v,
+        FilesDefaultView => files.default_view = v,
+        FilesDefaultSort => files.default_sort = v,
+        FilesFoldersFirst => files.folders_first = on,
+        FilesShowHidden => files.show_hidden_files = on,
+        FilesShowExtensions => files.show_extensions = on,
+        FilesShowDropShelf => files.show_drop_shelf = on,
+        FilesShowPathBar => files.show_path_bar = on,
+        FilesDoubleClickOpen => files.double_click_open = on,
+        FilesCompactRows => files.compact_rows = on,
+        FilesQuickLook => files.quick_look_enabled = on,
+        FilesBrowseArchives => files.browse_archives_as_folders = on,
+        FilesShowThumbnails => files.show_thumbnails = on,
+        FilesCalculateFolderSizes => files.calculate_folder_sizes = on,
+        FilesConfirmPermanentDelete => files.confirm_permanent_delete = on,
+        FilesDefaultTerminal => files.default_terminal = v,
+        FilesInterceptDockFinder => files.intercept_dock_finder = on,
+        FilesInterceptRadialExplorer => files.intercept_radial_explorer = on,
+        FilesInterceptWinE => files.intercept_win_e = on,
+        FilesDefaultHandler => files.default_file_manager = on,
+        FilesExternalFolders => files.intercept_external_folders = on,
+        FilesReveal => files.intercept_reveal = on,
+        FilesNewTab => files.open_in_new_tab = on,
+        FilesShiftBypass => files.shift_bypass = on,
+        FilesIndexForSpotlight => files.index_for_spotlight = on,
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;

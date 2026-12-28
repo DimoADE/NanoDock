@@ -114,34 +114,94 @@ fn tray_dual_zone_expand_keeps_pinned_zero_displacement_and_renders_1x14_divider
 }
 
 #[test]
-fn tray_empty_zones_preserve_22dip_drop_target_when_expanded_and_dragging() {
-    // 1. Empty collapsible zone (all pinned)
+fn tray_empty_zones_hide_at_rest_and_appear_as_22dip_drop_targets_while_dragging() {
+    // 1. Empty collapsible zone (all pinned), even when `tray_expanded == true` (persisted state):
+    //    must NOT show an empty 22x22 box, orphan divider, or dead chevron at rest.
+    let rt_persisted_expanded = build_explicit_tray_runtime(
+        &[],
+        &["p0", "p1"],
+        true,
+        false,
+        MenuBarCallbacks::default(),
+    );
+    assert!(
+        rt_persisted_expanded
+            .presented("menubar-tray-empty-collapsible")
+            .is_none(),
+        "expanded empty collapsible zone must not render a 22x22 placeholder at rest"
+    );
+    assert!(
+        rt_persisted_expanded
+            .presented("menubar-tray-divider")
+            .is_none(),
+        "expanded empty collapsible zone must not render an orphan divider at rest"
+    );
+    assert!(
+        rt_persisted_expanded
+            .presented("menubar-tray-chevron")
+            .is_none(),
+        "empty collapsible zone at rest must hide dead overflow chevron"
+    );
+
+    // Starting a drag from a pinned icon when collapsible is empty (and chevron is hidden)
+    // immediately reveals the 22 DIP empty collapsible drop target + divider + chevron, and
+    // dropping onto it commits the icon into Collapsible.
+    let reorders = Arc::new(Mutex::new(Vec::<TrayReorderCommit>::new()));
+    let reorders_cb = Arc::clone(&reorders);
     let mut rt_empty_c = build_explicit_tray_runtime(
         &[],
         &["p0", "p1"],
         false,
         false,
-        MenuBarCallbacks::default(),
+        MenuBarCallbacks {
+            on_tray_reorder: Some(Arc::new(move |commit| {
+                reorders_cb.lock().unwrap().push(commit.clone());
+            })),
+            ..Default::default()
+        },
     );
-    assert!(
-        rt_empty_c.presented("menubar-tray-empty-collapsible").is_none(),
-        "collapsed strip must not occupy empty drop zone width"
-    );
-    let (cx, cy) = rt_empty_c.find("menubar-tray-chevron").expect("chevron");
-    rt_empty_c.pointer_down(cx, cy);
-    rt_empty_c.pointer_up(cx, cy);
+    assert!(rt_empty_c.presented("menubar-tray-empty-collapsible").is_none());
+    assert!(rt_empty_c.presented("menubar-tray-chevron").is_none());
+
+    let p0_rect = rt_empty_c.presented("menubar-tray-item-p0").expect("p0").0;
+    let p0_cx = p0_rect[0] + p0_rect[2] * 0.5;
+    let p0_cy = p0_rect[1] + p0_rect[3] * 0.5;
+    rt_empty_c.pointer_down(p0_cx, p0_cy);
+    rt_empty_c.frame(1.0 / 60.0);
+    rt_empty_c.pointer_move(p0_cx - 6.0, p0_cy);
     for _ in 0..36 {
         rt_empty_c.frame(1.0 / 60.0);
     }
+    assert!(rt_empty_c.state.is_tray_dragging());
     let ec = rt_empty_c
         .presented("menubar-tray-empty-collapsible")
-        .expect("empty collapsible 22 DIP drop zone must appear when expanded")
+        .expect("empty collapsible 22 DIP drop zone must appear while dragging")
         .0;
     assert!((ec[2] - MENUBAR_TRAY_EMPTY_DROP_ZONE_W_DIP).abs() < 0.1);
     let div_c = rt_empty_c.presented("menubar-tray-divider").expect("divider").0;
     assert!(ec[0] + ec[2] < div_c[0]);
 
-    // 2. Empty pinned zone (all collapsible)
+    let drop_x = ec[0] + ec[2] * 0.5;
+    rt_empty_c.pointer_move(drop_x, p0_cy);
+    for _ in 0..8 {
+        rt_empty_c.frame(1.0 / 60.0);
+    }
+    rt_empty_c.pointer_up(drop_x, p0_cy);
+    for _ in 0..36 {
+        rt_empty_c.frame(1.0 / 60.0);
+    }
+    let commit = reorders.lock().unwrap().pop().expect("drop into empty collapsible commits");
+    assert_eq!(commit.moved_id, "p0");
+    assert_eq!(commit.to_zone, TrayZone::Collapsible);
+    assert_eq!(commit.collapsible_ids, vec!["p0"]);
+    assert_eq!(commit.pinned_ids, vec!["p1"]);
+    assert!(
+        rt_empty_c.presented("menubar-tray-chevron").is_some(),
+        "chevron must appear once collapsible zone is non-empty"
+    );
+
+    // 2. Empty pinned zone (all collapsible): expanded at rest shows NO 22x22 empty pinned box;
+    //    dragging a collapsible icon reveals the 22 DIP empty pinned drop target + divider.
     let mut rt_empty_p = build_explicit_tray_runtime(
         &["c0", "c1"],
         &[],
@@ -159,9 +219,22 @@ fn tray_empty_zones_preserve_22dip_drop_target_when_expanded_and_dragging() {
     for _ in 0..36 {
         rt_empty_p.frame(1.0 / 60.0);
     }
+    assert!(
+        rt_empty_p.presented("menubar-tray-empty-pinned").is_none(),
+        "expanded strip with 0 pinned must not show empty drop box at rest"
+    );
+
+    let c0_rect = rt_empty_p.presented("menubar-tray-item-c0").expect("c0").0;
+    let c0_cx = c0_rect[0] + c0_rect[2] * 0.5;
+    let c0_cy = c0_rect[1] + c0_rect[3] * 0.5;
+    rt_empty_p.pointer_down(c0_cx, c0_cy);
+    rt_empty_p.frame(1.0 / 60.0);
+    rt_empty_p.pointer_move(c0_cx - 6.0, c0_cy);
+    rt_empty_p.frame(1.0 / 60.0);
+    assert!(rt_empty_p.state.is_tray_dragging());
     let ep = rt_empty_p
         .presented("menubar-tray-empty-pinned")
-        .expect("empty pinned 22 DIP drop zone must appear when expanded")
+        .expect("empty pinned 22 DIP drop zone must appear while dragging")
         .0;
     assert!((ep[2] - MENUBAR_TRAY_EMPTY_DROP_ZONE_W_DIP).abs() < 0.1);
     let div_p = rt_empty_p.presented("menubar-tray-divider").expect("divider").0;
@@ -325,18 +398,25 @@ fn tray_cross_divider_and_same_zone_drag_commit_and_empty_zone_drop() {
     assert_eq!(commit2.moved_id, "p1");
     assert!(commit2.crossed_divider);
     assert!(commit2.pinned_ids.is_empty());
-    let empty_p = rt
-        .presented("menubar-tray-empty-pinned")
-        .expect("empty pinned 22 DIP zone must render after dragging last pinned icon out")
-        .0;
-    assert!((empty_p[2] - MENUBAR_TRAY_EMPTY_DROP_ZONE_W_DIP).abs() < 0.1);
+    assert!(
+        rt.presented("menubar-tray-empty-pinned").is_none(),
+        "empty pinned zone must not leave a 22 DIP placeholder box at rest after drag ends"
+    );
 
-    // 3. Drag `c0` rightward across `│` into the empty 22 DIP Pinned drop zone!
+    // 3. Drag `c0` rightward: activating drag reveals the 22 DIP empty pinned drop zone,
+    //    then dropping onto it commits `c0` into Pinned!
     let c0_now = rt.presented("menubar-tray-item-c0").expect("c0").0;
     let c0_cx = c0_now[0] + c0_now[2] * 0.5;
-    let empty_p_cx = empty_p[0] + empty_p[2] * 0.5;
     rt.pointer_down(c0_cx, start_y);
     rt.frame(1.0 / 60.0);
+    rt.pointer_move(c0_cx + 6.0, start_y);
+    rt.frame(1.0 / 60.0);
+    let empty_p = rt
+        .presented("menubar-tray-empty-pinned")
+        .expect("empty pinned 22 DIP drop zone must appear once drag activates")
+        .0;
+    assert!((empty_p[2] - MENUBAR_TRAY_EMPTY_DROP_ZONE_W_DIP).abs() < 0.1);
+    let empty_p_cx = empty_p[0] + empty_p[2] * 0.5;
     rt.pointer_move(empty_p_cx, start_y);
     for _ in 0..8 {
         rt.frame(1.0 / 60.0);

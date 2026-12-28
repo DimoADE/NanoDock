@@ -11,8 +11,8 @@ use shell_widget_ir::WidgetDevAction;
 
 use crate::ui::{
     DesktopWidgetsCallbacks, ExternalWidgetDragPreview, WidgetCardDragEndCallback,
-    WidgetCardDragMoveCallback, WidgetCardDragStartCallback, WidgetContextMenuCallback,
-    WidgetMoveCommitCallback,
+    WidgetCardDragMoveCallback, WidgetCardDragSettledCallback, WidgetCardDragStartCallback,
+    WidgetContextMenuCallback, WidgetMoveCommitCallback,
 };
 
 use super::bridge::{WidgetPopoverSource, WidgetUiStage, WidgetsHostBridge};
@@ -117,10 +117,11 @@ impl DesktopWidgetsController {
         cancelled: bool,
         bridge: &dyn WidgetsHostBridge,
     ) -> bool {
-        let prev_drag_mon = self.active_drag_monitor_id.take();
         self.set_active_external_preview(None, None);
         if cancelled {
+            let prev_drag_mon = self.active_drag_monitor_id.take();
             if let Some(mon_id) = prev_drag_mon {
+                self.settling_drag_monitors.remove(&mon_id);
                 self.sync_single_monitor_surface(mon_id);
             }
             return false;
@@ -135,6 +136,8 @@ impl DesktopWidgetsController {
         if dst_target.monitor_id == src_mon {
             return false;
         }
+        self.active_drag_monitor_id = None;
+        self.settling_drag_monitors.remove(&src_mon);
         let Some(card_size) = self
             .layout
             .cards
@@ -217,6 +220,15 @@ pub fn build_desktop_widgets_callbacks_for_monitor(
             ctrl.handle_card_drag_start(card_id);
         }
     }) as WidgetCardDragStartCallback);
+
+    let ctrl_drag_settled = Arc::clone(&controller);
+    let b_drag_settled = Arc::clone(&bridge);
+    let on_card_drag_settled = Some(Arc::new(move || {
+        let _stage = b_drag_settled.enter_ui_stage(WidgetUiStage::WindowLifecycle);
+        if let Ok(mut ctrl) = ctrl_drag_settled.lock() {
+            ctrl.handle_card_drag_settled(surface_monitor_id);
+        }
+    }) as WidgetCardDragSettledCallback);
 
     let ctrl_move = Arc::clone(&controller);
     let b_move = Arc::clone(&bridge);
@@ -326,6 +338,7 @@ pub fn build_desktop_widgets_callbacks_for_monitor(
         on_node_action,
         on_select_stack_page,
         on_card_drag_start,
+        on_card_drag_settled,
         on_commit_card_move,
         on_card_drag_move,
         on_card_drag_end,

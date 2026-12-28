@@ -17,10 +17,10 @@ pub use appmgr_preferences::{
 pub use archive_preferences::{DEFAULT_ARCHIVE_EXTENSIONS, NanoArchivePreferences};
 pub use island_preferences::{
     DEFAULT_ISLAND_MOUNTED_PLUGINS, DETACHED_SLOT_EDGE_MARGIN_DIP, DetachedIslandSlot,
-    MAX_ISLAND_AUTO_HIDE_DELAY_SECS, MAX_ISLAND_DETACHED_PLUGINS,
+    IslandDisplayMode, MAX_ISLAND_AUTO_HIDE_DELAY_SECS, MAX_ISLAND_DETACHED_PLUGINS,
     MAX_ISLAND_HOVER_EXPAND_DELAY_MS, MAX_ISLAND_MOUNTED_PLUGINS, MAX_ISLAND_SCALE_PERCENT,
     MIN_ISLAND_AUTO_HIDE_DELAY_SECS, MIN_ISLAND_HOVER_EXPAND_DELAY_MS, MIN_ISLAND_SCALE_PERCENT,
-    NanoIslandPreferences, is_builtin_island_page_id,
+    NanoIslandPreferences, is_builtin_island_page_id, normalize_shield_exe_name,
 };
 pub use preferences::{
     DEFAULT_NANOSHOT_FILE_NAME_TEMPLATE, MAX_CUSTOM_SIDEBAR_GROUPS, MAX_NEW_FILE_TEMPLATES,

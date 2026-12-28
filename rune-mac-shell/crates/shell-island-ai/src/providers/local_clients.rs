@@ -16,6 +16,11 @@ use crate::adapter::{
 use crate::providers::antigravity_cli::{
     agy_group_selector_for_account, fetch_agy_usage_cached, parse_agy_usage_json,
 };
+use crate::providers::codex::{
+    codex_candidate_paths, codex_home_dir, fetch_codex_app_server_cached,
+    fetch_codex_wham_usage_cached, has_codex_local_source,
+};
+pub use crate::providers::codex::parse_codex_cache_json;
 use crate::providers::local_probe::{
     build_window_bars, parse_claude_limits_array, parse_claude_plan_usage_history,
     probe_claude_local_dir, probe_codex_local_dir,
@@ -37,7 +42,7 @@ fn env_dir(primary: &str, fallback: Option<&str>) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn build_candidate_paths(
+pub(crate) fn build_candidate_paths(
     override_path: Option<&Path>,
     home_rels: &[&[&str]],
     appdata_rels: &[&[&str]],
@@ -78,7 +83,7 @@ fn read_first_existing_json(paths: &[PathBuf]) -> Result<Option<Value>, String> 
     Ok(None)
 }
 
-fn value_f64(v: &Value) -> Option<f64> {
+pub(crate) fn value_f64(v: &Value) -> Option<f64> {
     if let Some(n) = v.as_f64() {
         return n.is_finite().then_some(n);
     }
@@ -93,7 +98,7 @@ fn norm_ratio(raw: f64, is_used: bool) -> f32 {
     rem.clamp(0.0, 1.0) as f32
 }
 
-fn check_session_expired(value: &Value, provider: AiProviderKind) -> Result<(), String> {
+pub(crate) fn check_session_expired(value: &Value, provider: AiProviderKind) -> Result<(), String> {
     let name = provider.display_name();
     if value.get("expired").and_then(Value::as_bool) == Some(true)
         || value.get("logged_in").and_then(Value::as_bool) == Some(false)
@@ -115,11 +120,16 @@ fn check_session_expired(value: &Value, provider: AiProviderKind) -> Result<(), 
     Ok(())
 }
 
-fn extract_window_remaining(obj: &Value) -> Option<f32> {
+pub(crate) fn extract_window_remaining(obj: &Value) -> Option<f32> {
     if let Some(pct) = obj
         .get("remaining_pct")
+        .or_else(|| obj.get("remainingPct"))
         .or_else(|| obj.get("remaining_percent"))
+        .or_else(|| obj.get("remainingPercent"))
         .or_else(|| obj.get("remaining_ratio"))
+        .or_else(|| obj.get("remainingRatio"))
+        .or_else(|| obj.get("remaining_fraction"))
+        .or_else(|| obj.get("remainingFraction"))
         .and_then(value_f64)
     {
         return Some(norm_ratio(pct, false));
@@ -127,8 +137,11 @@ fn extract_window_remaining(obj: &Value) -> Option<f32> {
     if let Some(used_pct) = obj
         .get("utilization")
         .or_else(|| obj.get("used_percentage"))
+        .or_else(|| obj.get("usedPercentage"))
         .or_else(|| obj.get("used_percent"))
+        .or_else(|| obj.get("usedPercent"))
         .or_else(|| obj.get("used_pct"))
+        .or_else(|| obj.get("usedPct"))
         .or_else(|| obj.get("percent"))
         .and_then(value_f64)
     {
@@ -146,7 +159,7 @@ fn extract_window_remaining(obj: &Value) -> Option<f32> {
     Some(((limit - used) / limit).clamp(0.0, 1.0) as f32)
 }
 
-fn find_reset_text(value: &Value, now_unix_secs: i64) -> String {
+pub(crate) fn find_reset_text(value: &Value, now_unix_secs: i64) -> String {
     for key in ["resets_at", "reset_at", "next_reset_at", "next_reset_unix"] {
         if let Some(ts) = value.get(key).and_then(parse_reset_value) {
             return format_reset_countdown(ts, now_unix_secs);
@@ -163,7 +176,7 @@ fn find_reset_text(value: &Value, now_unix_secs: i64) -> String {
     String::new()
 }
 
-fn join_window_secondary(
+pub(crate) fn join_window_secondary(
     weekly: Option<f32>,
     plan: Option<&str>,
     fallback_prefix: &str,
@@ -236,60 +249,6 @@ pub fn parse_claude_cache_json(
         return Ok(parsed);
     }
     Err("Claude 本地缓存缺少 5h/周套餐额度字段".to_owned())
-}
-
-/// Parses local `~/.codex` subscription rate-limit / quota cache JSON.
-/// Historical session counts, token totals, and model metadata without quota ratios are ignored.
-pub fn parse_codex_cache_json(
-    value: &Value,
-    now_unix_secs: i64,
-) -> Result<ParsedLocalQuota, String> {
-    check_session_expired(value, AiProviderKind::Codex)?;
-    let limits = value
-        .get("rate_limits")
-        .or_else(|| value.get("payload").and_then(|p| p.get("rate_limits")))
-        .unwrap_or(value);
-    let primary = limits.get("primary").unwrap_or(limits);
-    if let Some(ratio) = extract_window_remaining(primary) {
-        let reset = find_reset_text(primary, now_unix_secs);
-        let reset = if reset.is_empty() {
-            find_reset_text(limits, now_unix_secs)
-        } else {
-            reset
-        };
-        let reset = if reset.is_empty() {
-            find_reset_text(value, now_unix_secs)
-        } else {
-            reset
-        };
-        let secondary_obj = limits.get("secondary");
-        let weekly = secondary_obj.and_then(extract_window_remaining);
-        let weekly_reset = secondary_obj
-            .map(|w| find_reset_text(w, now_unix_secs))
-            .unwrap_or_default();
-        let plan = value
-            .get("plan_type")
-            .or_else(|| value.get("plan"))
-            .or_else(|| limits.get("plan_type"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let quota_bars = if let Some(w) = weekly {
-            build_window_bars(Some((ratio, reset.clone())), Some((w, weekly_reset)))
-        } else {
-            Vec::new()
-        };
-
-        return Ok(ParsedLocalQuota {
-            primary_remaining_01: Some(ratio),
-            primary_text: format!("5h 剩余 {}%", (ratio * 100.0).round() as u32),
-            secondary_text: join_window_secondary(weekly, plan, "Codex"),
-            reset_countdown_text: reset,
-            quota_bars,
-        });
-    }
-
-    Err("Codex 本地缓存缺少套餐额度比率字段".to_owned())
 }
 
 /// Parses local Antigravity CLI state & quota cache JSON.
@@ -627,16 +586,7 @@ fn claude_candidate_paths() -> Vec<PathBuf> {
     )
 }
 
-fn codex_candidate_paths() -> Vec<PathBuf> {
-    build_candidate_paths(
-        None,
-        &[&[".codex", "quota.json"], &[".codex", "usage.json"]],
-        &[],
-        &[],
-    )
-}
-
-fn read_first_parseable_json<F>(
+pub(crate) fn read_first_parseable_json<F>(
     paths: &[PathBuf],
     now_unix_secs: i64,
     parser: F,
@@ -679,13 +629,6 @@ fn claude_home_dir() -> Option<PathBuf> {
         .or_else(|| env_dir("USERPROFILE", Some("HOME")).map(|h| h.join(".claude")))
 }
 
-fn codex_home_dir() -> Option<PathBuf> {
-    std::env::var_os("CODEX_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env_dir("USERPROFILE", Some("HOME")).map(|h| h.join(".codex")))
-}
-
 /// Read-only adapter for Claude Desktop / Claude Code local usage caches & stats-cache.json.
 #[derive(Debug, Default)]
 pub struct ClaudeAdapter;
@@ -726,7 +669,8 @@ impl AiQuotaAdapter for ClaudeAdapter {
     }
 }
 
-/// Read-only adapter for local `~/.codex` quota cache, rollout session logs, and CLI config.
+/// Read-only adapter for local Codex CLI/Desktop quota caches, `codex app-server`,
+/// read-only `wham/usage`, and `~/.codex/sessions/**/rollout-*.jsonl` logs.
 #[derive(Debug, Default)]
 pub struct CodexAdapter;
 
@@ -744,16 +688,63 @@ impl AiQuotaAdapter for CodexAdapter {
                 parse_codex_cache_json,
             );
         }
+
         let paths = codex_candidate_paths();
-        let (parsed, last_err) =
+        let (parsed, mut last_err) =
             read_first_parseable_json(&paths, ctx.now_unix_secs, parse_codex_cache_json);
         if let Some(quota) = parsed {
             return entry_from_local_result(ctx, Ok(quota), "状态异常");
         }
+
+        let mut auth_missing = false;
+        match fetch_codex_app_server_cached() {
+            Ok(Some(json)) => match parse_codex_cache_json(&json, ctx.now_unix_secs) {
+                Ok(quota) => return entry_from_local_result(ctx, Ok(quota), "状态异常"),
+                Err(err) => {
+                    if err.to_ascii_lowercase().contains("authentication required") {
+                        auth_missing = true;
+                    } else if last_err.is_none() {
+                        last_err = Some(err);
+                    }
+                }
+            },
+            Ok(None) => {}
+            Err(err) => {
+                if last_err.is_none() {
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        match fetch_codex_wham_usage_cached() {
+            Ok(Some(json)) => match parse_codex_cache_json(&json, ctx.now_unix_secs) {
+                Ok(quota) => return entry_from_local_result(ctx, Ok(quota), "状态异常"),
+                Err(err) => {
+                    if last_err.is_none() {
+                        last_err = Some(err);
+                    }
+                }
+            },
+            Ok(None) => {}
+            Err(err) => {
+                if last_err.is_none() {
+                    last_err = Some(err);
+                }
+            }
+        }
+
         if let Some(dir) = codex_home_dir()
             && let Some(local_status) = probe_codex_local_dir(&dir, ctx.now_unix_secs)
         {
             return entry_from_local_result(ctx, Ok(local_status), "状态异常");
+        }
+
+        if auth_missing && last_err.is_none() {
+            return build_error_entry(
+                ctx,
+                "未登录 / 未配置",
+                "Codex 尚未登录 ChatGPT 订阅账号，请先运行 codex login",
+            );
         }
         match last_err {
             Some(err) => build_error_entry(ctx, "状态异常", err),
@@ -845,14 +836,7 @@ pub(crate) fn has_readable_local_cache(provider: AiProviderKind, now_unix_secs: 
                 || claude_home_dir()
                     .is_some_and(|dir| probe_claude_local_dir(&dir, now_unix_secs).is_some())
         }
-        AiProviderKind::Codex => {
-            let paths = codex_candidate_paths();
-            read_first_parseable_json(&paths, now_unix_secs, parse_codex_cache_json)
-                .0
-                .is_some()
-                || codex_home_dir()
-                    .is_some_and(|dir| probe_codex_local_dir(&dir, now_unix_secs).is_some())
-        }
+        AiProviderKind::Codex => has_codex_local_source(now_unix_secs),
         AiProviderKind::Kiro => {
             let paths = build_candidate_paths(
                 None,

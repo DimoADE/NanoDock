@@ -154,8 +154,63 @@ pub fn compute_max_submenu_width_dip(content: &PopoverContent) -> f32 {
         .fold(0.0_f32, f32::max)
 }
 
+#[inline]
+fn menu_item_row_height_dip(item: &PopoverMenuItem) -> f32 {
+    match item {
+        PopoverMenuItem::Action { .. } | PopoverMenuItem::Submenu { .. } => {
+            POPOVER_MENU_ROW_HEIGHT_DIP
+        }
+        PopoverMenuItem::Header(_) => POPOVER_MENU_HEADER_HEIGHT_DIP,
+        PopoverMenuItem::Separator => POPOVER_MENU_SEPARATOR_SLOT_HEIGHT_DIP,
+    }
+}
+
+/// Computes `(max_submenu_width_dip, max_combined_height_dip)` across every enabled non-empty
+/// cascading submenu in `items` so menus containing submenus pre-allocate their full transparent
+/// outer canvas up front and never resize their native HWND/SwapChain when expanding, switching,
+/// or collapsing submenus.
+fn compute_menu_submenu_envelope(
+    title: Option<&str>,
+    items: &[PopoverMenuItem],
+    parent_h: f32,
+) -> (f32, f32) {
+    let mut row_y = POPOVER_MENU_PADDING_DIP;
+    if title.is_some() {
+        row_y += POPOVER_MENU_TITLE_HEIGHT_DIP + POPOVER_MENU_ITEM_GAP_DIP;
+    }
+    let mut max_sub_w = 0.0_f32;
+    let mut max_total_h = parent_h;
+    for item in items {
+        if let PopoverMenuItem::Submenu {
+            items: sub_items,
+            enabled: true,
+            ..
+        } = item
+            && !sub_items.is_empty()
+        {
+            let (sw, sh) = compute_single_menu_size_dip(None, sub_items);
+            let raw_sub_y = (row_y - POPOVER_MENU_PADDING_DIP).max(0.0);
+            let sub_y = if parent_h >= sh {
+                raw_sub_y.min(parent_h - sh)
+            } else {
+                0.0
+            };
+            max_sub_w = max_sub_w.max(sw);
+            max_total_h = max_total_h.max(sub_y + sh);
+        }
+        row_y += menu_item_row_height_dip(item) + POPOVER_MENU_ITEM_GAP_DIP;
+    }
+    (max_sub_w, max_total_h)
+}
+
 /// Computes parent + optional cascading submenu rectangles, bridge corridor, and combined canvas
 /// dimensions in card-local DIPs for [`PopoverContent::Menu`].
+///
+/// When `content` contains at least one enabled non-empty [`PopoverMenuItem::Submenu`], the
+/// returned `total_size` and `parent_rect` stay invariant across collapsed (`None`) and expanded
+/// (`Some(idx)`) states by pre-allocating the maximum submenu width and vertical headroom on the
+/// active `side`, preventing mid-frame HWND/SwapChain resize races on first submenu hover.
+/// Menus without submenus reserve zero extra space.
 pub fn compute_menu_submenu_layout_dip(
     content: &PopoverContent,
     open_submenu_index: Option<usize>,
@@ -165,6 +220,21 @@ pub fn compute_menu_submenu_layout_dip(
         return None;
     };
     let (pw, ph) = compute_single_menu_size_dip(title.as_deref(), items);
+    let (max_sub_w, max_total_h) = compute_menu_submenu_envelope(title.as_deref(), items, ph);
+    let has_submenus = max_sub_w > 0.0;
+    let total_w = if has_submenus {
+        pw + POPOVER_SUBMENU_GAP_DIP + max_sub_w
+    } else {
+        pw
+    };
+    let total_h = if has_submenus { max_total_h } else { ph };
+    let parent_x = if has_submenus && side == MenuSubmenuSide::Left {
+        max_sub_w + POPOVER_SUBMENU_GAP_DIP
+    } else {
+        0.0
+    };
+    let parent_rect = [parent_x, 0.0, pw, ph];
+
     let mut trigger_row_y = POPOVER_MENU_PADDING_DIP;
     if title.is_some() {
         trigger_row_y += POPOVER_MENU_TITLE_HEIGHT_DIP + POPOVER_MENU_ITEM_GAP_DIP;
@@ -179,14 +249,7 @@ pub fn compute_menu_submenu_layout_dip(
         && !sub_items.is_empty()
     {
         for item in &items[..target_idx] {
-            let row_h = match item {
-                PopoverMenuItem::Action { .. } | PopoverMenuItem::Submenu { .. } => {
-                    POPOVER_MENU_ROW_HEIGHT_DIP
-                }
-                PopoverMenuItem::Header(_) => POPOVER_MENU_HEADER_HEIGHT_DIP,
-                PopoverMenuItem::Separator => POPOVER_MENU_SEPARATOR_SLOT_HEIGHT_DIP,
-            };
-            trigger_row_y += row_h + POPOVER_MENU_ITEM_GAP_DIP;
+            trigger_row_y += menu_item_row_height_dip(item) + POPOVER_MENU_ITEM_GAP_DIP;
         }
         let (sw, sh) = compute_single_menu_size_dip(None, sub_items);
         let raw_sub_y = (trigger_row_y - POPOVER_MENU_PADDING_DIP).max(0.0);
@@ -195,39 +258,32 @@ pub fn compute_menu_submenu_layout_dip(
         } else {
             0.0
         };
-        let total_w = pw + POPOVER_SUBMENU_GAP_DIP + sw;
-        let total_h = ph.max(sub_y + sh);
         let bridge_top = trigger_row_y.min(sub_y);
         let bridge_bottom = (trigger_row_y + POPOVER_MENU_ROW_HEIGHT_DIP).max(sub_y + sh);
         let bridge_h = (bridge_bottom - bridge_top).max(POPOVER_MENU_ROW_HEIGHT_DIP);
 
-        let (parent_rect, submenu_rect, bridge_x) = match side {
-            MenuSubmenuSide::Right => (
-                [0.0, 0.0, pw, ph],
-                [pw + POPOVER_SUBMENU_GAP_DIP, sub_y, sw, sh],
-                pw,
-            ),
-            MenuSubmenuSide::Left => (
-                [sw + POPOVER_SUBMENU_GAP_DIP, 0.0, pw, ph],
-                [0.0, sub_y, sw, sh],
-                sw,
-            ),
+        let (submenu_x, bridge_x) = match side {
+            MenuSubmenuSide::Right => (pw + POPOVER_SUBMENU_GAP_DIP, pw),
+            MenuSubmenuSide::Left => ((max_sub_w - sw).max(0.0), max_sub_w),
         };
         return Some(MenuSubmenuLayoutDip {
             parent_rect,
-            submenu_rect: Some(submenu_rect),
+            submenu_rect: Some([submenu_x, sub_y, sw, sh]),
             bridge_rect: Some([bridge_x, bridge_top, POPOVER_SUBMENU_GAP_DIP, bridge_h]),
-            total_size: (total_w, total_h),
+            total_size: (
+                total_w.max(pw + POPOVER_SUBMENU_GAP_DIP + sw),
+                total_h.max(sub_y + sh),
+            ),
             trigger_row_y,
             side,
         });
     }
 
     Some(MenuSubmenuLayoutDip {
-        parent_rect: [0.0, 0.0, pw, ph],
+        parent_rect,
         submenu_rect: None,
         bridge_rect: None,
-        total_size: (pw, ph),
+        total_size: (total_w, total_h),
         trigger_row_y,
         side,
     })

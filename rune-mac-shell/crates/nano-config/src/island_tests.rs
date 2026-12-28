@@ -463,3 +463,59 @@ fn card_enabled_map_migrates_legacy_booleans_and_supports_custom_plugins() {
     prefs.set_card_enabled("custom.pomodoro", true);
     assert!(prefs.is_card_enabled("custom.pomodoro"));
 }
+
+#[test]
+fn display_mode_and_shield_apps_policy_normalize_and_round_trip() {
+    use crate::IslandDisplayMode;
+
+    let mut prefs = NanoIslandPreferences::default();
+    assert_eq!(prefs.display_mode(), IslandDisplayMode::HideInFullscreen);
+    assert!(!prefs.shield_apps_enabled);
+    assert!(prefs.shield_apps.is_empty());
+    assert!(prefs.shield_ignored_games.is_empty());
+
+    prefs.set_display_mode(IslandDisplayMode::AutoHide);
+    assert_eq!(prefs.display_mode(), IslandDisplayMode::AutoHide);
+    assert!(prefs.auto_hide);
+
+    prefs.set_display_mode(IslandDisplayMode::AlwaysShow);
+    assert_eq!(prefs.display_mode(), IslandDisplayMode::AlwaysShow);
+    assert!(!prefs.auto_hide && !prefs.hide_in_fullscreen);
+
+    prefs.set_display_mode(IslandDisplayMode::HideInFullscreen);
+    assert_eq!(prefs.display_mode(), IslandDisplayMode::HideInFullscreen);
+    assert!(!prefs.auto_hide && prefs.hide_in_fullscreen);
+
+    // Shield app normalization extracts basenames and deduplicates case-insensitively.
+    assert!(prefs.add_shield_app(r"C:\Program Files\VideoLAN\VLC\vlc.exe"));
+    assert!(!prefs.add_shield_app("VLC.EXE"));
+    assert!(prefs.add_shield_app("  \"Photoshop.exe\" "));
+    assert_eq!(prefs.shield_apps, vec!["vlc.exe", "Photoshop.exe"]);
+    assert!(prefs.is_shield_app("VLC.exe"));
+    assert!(prefs.is_shield_app(r"D:\Apps\photoshop.exe"));
+    assert!(!prefs.is_shield_app("notepad.exe"));
+
+    // Dismissing an auto-detected game records it; re-adding as user app clears dismissal.
+    prefs.ignore_auto_detected_shield_game("CS2.exe");
+    assert!(prefs.is_ignored_shield_game("cs2.exe"));
+    assert!(prefs.add_shield_app("cs2.exe"));
+    assert!(!prefs.is_ignored_shield_game("cs2.exe"));
+    assert!(prefs.is_shield_app("cs2.exe"));
+
+    prefs.remove_shield_app("vlc.exe");
+    assert!(!prefs.is_shield_app("vlc.exe"));
+    prefs.ignore_auto_detected_shield_game("dota2.exe");
+    assert!(prefs.is_ignored_shield_game("dota2.exe"));
+    prefs.restore_ignored_shield_games();
+    assert!(prefs.shield_ignored_games.is_empty());
+
+    // Serde round trip preserves shield settings and migrates legacy JSON cleanly.
+    prefs.shield_apps_enabled = true;
+    prefs.ignore_auto_detected_shield_game("YuanShen.exe");
+    let json = serde_json::to_string(&prefs).expect("serialize");
+    let mut decoded: NanoIslandPreferences = serde_json::from_str(&json).expect("deserialize");
+    decoded.normalize();
+    assert!(decoded.shield_apps_enabled);
+    assert_eq!(decoded.shield_apps, prefs.shield_apps);
+    assert_eq!(decoded.shield_ignored_games, vec!["YuanShen.exe"]);
+}

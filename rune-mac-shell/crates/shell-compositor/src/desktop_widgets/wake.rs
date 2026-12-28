@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU32,
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
 use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW};
 
-use crate::hit_test::{InteractiveHitRegions, RectPx, sync_cursor_screen_point};
+use crate::hit_test::{AtomicOptionalRectPx, InteractiveHitRegions, RectPx, sync_cursor_screen_point};
 use crate::window_style::sync_window_click_through_ex_style;
 
 /// Coalesced `WM_APP` message posted to the desktop-widgets UI HWND so all Win32 `SetWindowPos`,
@@ -38,10 +39,21 @@ pub struct DesktopWidgetsSurfaceWakeHandle {
     visible: Arc<AtomicBool>,
     origin_x_px: Arc<AtomicI32>,
     origin_y_px: Arc<AtomicI32>,
+    live_rect_px: Arc<AtomicOptionalRectPx>,
     pressed_buttons: Arc<AtomicU8>,
     click_through_applied: Arc<AtomicBool>,
     click_through_exit_seq: Arc<AtomicU64>,
     click_through_lock: Arc<Mutex<()>>,
+}
+
+impl std::fmt::Debug for DesktopWidgetsSurfaceWakeHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopWidgetsSurfaceWakeHandle")
+            .field("hwnd", &self.hwnd())
+            .field("visible", &self.is_expected_visible())
+            .field("live_rect_px", &self.live_rect_px())
+            .finish_non_exhaustive()
+    }
 }
 
 impl DesktopWidgetsSurfaceWakeHandle {
@@ -65,6 +77,7 @@ impl DesktopWidgetsSurfaceWakeHandle {
             visible: Arc::new(AtomicBool::new(false)),
             origin_x_px: Arc::new(AtomicI32::new(0)),
             origin_y_px: Arc::new(AtomicI32::new(0)),
+            live_rect_px: Arc::new(AtomicOptionalRectPx::new()),
             pressed_buttons: Arc::new(AtomicU8::new(0)),
             click_through_applied: Arc::new(AtomicBool::new(true)),
             click_through_exit_seq: Arc::new(AtomicU64::new(0)),
@@ -105,10 +118,27 @@ impl DesktopWidgetsSurfaceWakeHandle {
         self.visible.store(visible, Ordering::Release);
     }
 
+    /// Atomically updates the live physical-pixel window rectangle observed on the Win32 `HWND`.
+    #[inline]
+    pub fn set_live_rect_px(&self, rect: Option<RectPx>) {
+        if let Some(r) = rect {
+            self.origin_x_px.store(r.left, Ordering::Release);
+            self.origin_y_px.store(r.top, Ordering::Release);
+        }
+        self.live_rect_px.store(rect);
+    }
+
+    /// Returns the live physical-pixel window rectangle currently applied to the Win32 `HWND`.
+    #[inline]
+    pub fn live_rect_px(&self) -> Option<RectPx> {
+        self.live_rect_px.load()
+    }
+
     #[inline]
     pub(crate) fn on_hwnd_destroyed(&self) {
         self.hwnd.store(0, Ordering::Release);
         self.visible.store(false, Ordering::Release);
+        self.live_rect_px.store(None);
         self.pressed_buttons.store(0, Ordering::Release);
         self.click_through_applied.store(true, Ordering::Release);
     }
@@ -389,6 +419,26 @@ pub fn post_desktop_widgets_zorder_sync(hwnd: isize) -> bool {
     }
 }
 
+/// Immediately flushes a synchronous `WM_PAINT` on the owning UI thread after a `SetWindowPos`
+/// geometry transition so the resized/moved DirectComposition swapchain presents a matching frame
+/// in the same message turn rather than leaving stale coordinates visible for a VBlank.
+///
+/// Must only be called on the UI thread owning `hwnd` with no active `RepositionGuard` or surface mutex held.
+pub fn flush_desktop_widgets_paint_sync(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let hwnd_win = HWND(hwnd as *mut _);
+    // SAFETY: `IsWindow` validates `hwnd_win`; `RDW_INVALIDATE | RDW_UPDATENOW` dispatches `WM_PAINT`
+    // synchronously on the owning UI thread outside any reposition guard or mutex.
+    unsafe {
+        if !IsWindow(Some(hwnd_win)).as_bool() {
+            return false;
+        }
+        RedrawWindow(Some(hwnd_win), None, None, RDW_INVALIDATE | RDW_UPDATENOW).as_bool()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,5 +453,21 @@ mod tests {
         assert!(!wake.set_fullscreen_suspended(true));
         assert!(wake.set_fullscreen_suspended(false));
         assert!(!wake.is_fullscreen_suspended());
+    }
+
+    #[test]
+    fn live_rect_px_updates_atomically_and_clears_on_destroy() {
+        let wake = DesktopWidgetsSurfaceWakeHandle::new(1.5);
+        assert_eq!(wake.live_rect_px(), None);
+        let tight = RectPx::new(560, 260, 804, 504);
+        wake.set_live_rect_px(Some(tight));
+        assert_eq!(wake.live_rect_px(), Some(tight));
+
+        let full = RectPx::new(0, 0, 1920, 1080);
+        wake.set_live_rect_px(Some(full));
+        assert_eq!(wake.live_rect_px(), Some(full));
+
+        wake.on_hwnd_destroyed();
+        assert_eq!(wake.live_rect_px(), None);
     }
 }

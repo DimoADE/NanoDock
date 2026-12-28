@@ -317,11 +317,15 @@ fn fallback_pinned_match_score_with_resolved(
     {
         let win_dirs = extract_app_install_dirs(w_norm);
         if !win_dirs.is_empty() {
+            // Require a common dedicated app install root extracted for BOTH executables so
+            // sibling apps installed under a shared software folder (`D:\soft\aDrive\...` vs
+            // `D:\soft\CC Switch\...`, or any custom user directory) never cross-match.
             let shares_dir = pin_raw_exes.iter().any(|pe| {
                 let p_norm = normalize_path_key(pe);
-                extract_app_install_dirs(&p_norm)
-                    .iter()
-                    .any(|pd| win_dirs.contains(pd))
+                !p_norm.is_empty()
+                    && extract_app_install_dirs(&p_norm)
+                        .iter()
+                        .any(|pd| win_dirs.contains(pd))
             });
             if shares_dir {
                 return 1;

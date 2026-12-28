@@ -34,7 +34,7 @@ pub use guards::{
     PendingGeometryChange, RepositionGuard, WM_APP_STATE_UPDATED, is_repositioning_hwnd,
     post_wm_app_state_updated,
 };
-pub(crate) use guards::DpiSyncGuard;
+pub(crate) use guards::{AtomicOptionalRectPx, DpiSyncGuard};
 pub use menu_surface::{
     DisplayChangeHook, MenuSurfaceEvent, MenuSurfaceEventHook, MenuSurfaceSubclass,
 };
@@ -51,7 +51,7 @@ use geometry::{AtomicHitCache, modifiers_from_mouse_wparam};
 #[cfg(test)]
 #[allow(unused_imports)]
 use guards::{
-    AtomicOptionalRectPx, HWND_GUARD_SLOTS, HwndGuardTable, MK_CONTROL_MASK, MK_LBUTTON_MASK,
+    HWND_GUARD_SLOTS, HwndGuardTable, MK_CONTROL_MASK, MK_LBUTTON_MASK,
     MK_RBUTTON_MASK, MK_SHIFT_MASK, decode_wm_dpichanged, decode_wm_windowpos,
     normalize_client_rect_for_hwnd,
 };

@@ -315,3 +315,141 @@ fn dock_order_tracker_merge_with_recents_promotes_in_place_without_shifting_pins
     assert!(active[3].is_running && active[3].first_seen_seq > 0);
 }
 
+#[test]
+fn shared_parent_software_dirs_never_bind_unrelated_running_windows_to_pinned_slot() {
+    let cases = [
+        (
+            r"D:\soft\aDrive\aDrive.exe",
+            "aDrive",
+            r"D:\soft\CC Switch\cc-switch.exe",
+            "CC Switch",
+        ),
+        (
+            r"D:\my_custom_dir\AppA\appa.exe",
+            "AppA",
+            r"D:\my_custom_dir\AppB\appb.exe",
+            "AppB",
+        ),
+        (
+            r"D:\常用软件\aDrive\aDrive.exe",
+            "aDrive",
+            r"D:\常用软件\CC Switch\cc-switch.exe",
+            "CC Switch",
+        ),
+    ];
+
+    for (idx, (pin_exe, pin_title, win_exe, win_title)) in cases.into_iter().enumerate() {
+        let pin = PinnedShortcut {
+            app_id: normalize_path_key(Path::new(pin_exe)),
+            title: pin_title.into(),
+            exe_path: Some(PathBuf::from(pin_exe)),
+            launch_path: PathBuf::from(pin_exe),
+            profile_directory: None,
+        };
+        let win = RunningWindowInfo {
+            hwnd: 9500 + idx as isize,
+            app_id: normalize_path_key(Path::new(win_exe)),
+            window_aumid: None,
+            process_aumid: None,
+            title: win_title.into(),
+            app_name: win_title.into(),
+            exe_path: Some(PathBuf::from(win_exe)),
+            profile_directory: None,
+            is_minimized: false,
+        };
+
+        assert_eq!(
+            pinned_match_score(&pin, &win),
+            0,
+            "{pin_exe} must not primary-match {win_exe}"
+        );
+        assert_eq!(
+            best_pinned_match(std::slice::from_ref(&pin), &win),
+            None,
+            "{pin_exe} must not fallback-match {win_exe}"
+        );
+
+        let merged = merge_pinned_and_running(
+            std::slice::from_ref(&pin),
+            std::slice::from_ref(&win),
+            win.hwnd,
+            &HashSet::new(),
+        );
+        assert_eq!(merged.len(), 2, "{win_exe} must stay unpinned and separate from {pin_exe}");
+        assert!(merged[0].is_pinned && !merged[0].is_running);
+        assert!(!merged[1].is_pinned && merged[1].is_running && merged[1].hwnds == vec![win.hwnd]);
+    }
+}
+
+#[test]
+fn nested_app_executables_still_bind_to_pinned_slot_via_dedicated_install_root() {
+    // 1. Discord pinned as `Update.exe` binds `D:\soft\Discord\app-1.0.9001\Discord.exe`.
+    let pin_discord = PinnedShortcut {
+        app_id: r"d:\soft\discord\update.exe".into(),
+        title: "Discord".into(),
+        exe_path: Some(PathBuf::from(r"D:\soft\Discord\Update.exe")),
+        launch_path: PathBuf::from(r"D:\soft\Discord\Update.exe"),
+        profile_directory: None,
+    };
+    let win_discord = RunningWindowInfo {
+        hwnd: 9601,
+        app_id: r"d:\soft\discord\app-1.0.9001\discord.exe".into(),
+        window_aumid: None,
+        process_aumid: None,
+        title: "Discord".into(),
+        app_name: "Discord".into(),
+        exe_path: Some(PathBuf::from(r"D:\soft\Discord\app-1.0.9001\Discord.exe")),
+        profile_directory: None,
+        is_minimized: false,
+    };
+    assert_eq!(best_pinned_match(&[pin_discord], &win_discord), Some(0));
+
+    // 2. Steam pinned under `D:\soft\Steam\steam.exe` binds `steamwebhelper.exe` under `bin\cef\...`.
+    let pin_steam = PinnedShortcut {
+        app_id: r"d:\soft\steam\steam.exe".into(),
+        title: "Steam".into(),
+        exe_path: Some(PathBuf::from(r"D:\soft\Steam\steam.exe")),
+        launch_path: PathBuf::from(r"D:\soft\Steam\steam.exe"),
+        profile_directory: None,
+    };
+    let win_steam_helper = RunningWindowInfo {
+        hwnd: 9602,
+        app_id: r"d:\soft\steam\bin\cef\cef.win7x64\steamwebhelper.exe".into(),
+        window_aumid: None,
+        process_aumid: None,
+        title: "Steam".into(),
+        app_name: "Steamwebhelper".into(),
+        exe_path: Some(PathBuf::from(
+            r"D:\soft\Steam\bin\cef\cef.win7x64\steamwebhelper.exe",
+        )),
+        profile_directory: None,
+        is_minimized: false,
+    };
+    assert_eq!(best_pinned_match(&[pin_steam], &win_steam_helper), Some(0));
+
+    // 3. Huorong pinned `HipsMain.exe` binds sibling `HipsTray.exe` inside `Huorong\Sysdiag\bin\`.
+    let pin_huorong = PinnedShortcut {
+        app_id: r"c:\program files\huorong\sysdiag\bin\hipsmain.exe".into(),
+        title: "Huorong".into(),
+        exe_path: Some(PathBuf::from(
+            r"C:\Program Files\Huorong\Sysdiag\bin\HipsMain.exe",
+        )),
+        launch_path: PathBuf::from(r"C:\Program Files\Huorong\Sysdiag\bin\HipsMain.exe"),
+        profile_directory: None,
+    };
+    let win_huorong_tray = RunningWindowInfo {
+        hwnd: 9603,
+        app_id: r"c:\program files\huorong\sysdiag\bin\hipstray.exe".into(),
+        window_aumid: None,
+        process_aumid: None,
+        title: "火绒安全".into(),
+        app_name: "HipsTray".into(),
+        exe_path: Some(PathBuf::from(
+            r"C:\Program Files\Huorong\Sysdiag\bin\HipsTray.exe",
+        )),
+        profile_directory: None,
+        is_minimized: false,
+    };
+    assert_eq!(best_pinned_match(&[pin_huorong], &win_huorong_tray), Some(0));
+}
+

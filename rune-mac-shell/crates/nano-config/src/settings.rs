@@ -8,8 +8,9 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::preferences::Preferences;
+use crate::shortcuts::DEFAULT_CHORD_OPEN_ARCHIVE;
 
-pub const SHELL_SETTINGS_SCHEMA_VERSION: u32 = 8;
+pub const SHELL_SETTINGS_SCHEMA_VERSION: u32 = 9;
 
 /// Default resting Dock icon size in DIP (`44 DIP`).
 pub const DEFAULT_DOCK_ICON_SIZE_DIP: u32 = 44;
@@ -279,7 +280,7 @@ impl ShellSettings {
         }
     }
 
-    /// Normalizes all bounds, trims strings, deduplicates lists, and runs pure schema v6/v7/v8
+    /// Normalizes all bounds, trims strings, deduplicates lists, and runs pure schema v6/v7/v8/v9
     /// field migrations using `fallback_language` when `language` is empty.
     #[must_use]
     pub fn normalized_with_fallback_language(mut self, fallback_language: &str) -> Self {
@@ -350,7 +351,7 @@ pub struct ShellSettingsNormalizeView<'a> {
     pub folder_stacks: &'a mut Vec<FolderStackSettings>,
 }
 
-/// Shared pure normalization and schema v6/v7/v8 migration logic for `ShellSettings`.
+/// Shared pure normalization and schema v6/v7/v8/v9 migration logic for `ShellSettings`.
 pub fn normalize_shell_settings_common(
     v: ShellSettingsNormalizeView<'_>,
     fallback_language: &str,
@@ -406,6 +407,18 @@ pub fn normalize_shell_settings_common(
     // Schema v8 migration: enable Win+E takeover automatically when NanoFiles is enabled.
     if v.schema_version < 8 && v.preferences.files.enabled {
         v.preferences.files.intercept_win_e = true;
+    }
+    // Schema v9 migration: move legacy NanoArchive shortcut `Alt+A` (which collides with WeChat's
+    // global screenshot hotkey) to `Alt+Shift+A` while respecting explicit v9+ user overrides.
+    if v.schema_version < 9
+        && v.preferences
+            .shortcuts
+            .open_archive
+            .chord
+            .trim()
+            .eq_ignore_ascii_case("Alt+A")
+    {
+        v.preferences.shortcuts.open_archive.chord = DEFAULT_CHORD_OPEN_ARCHIVE.to_owned();
     }
 
     let mut names = HashSet::new();

@@ -190,6 +190,19 @@ pub struct MenuSubmenuLayoutDip {
     pub side: MenuSubmenuSide,
 }
 
+impl MenuSubmenuLayoutDip {
+    /// Returns `true` when this menu canvas reserves transparent space beyond the parent card
+    /// (either for an open submenu or pre-allocated cascading submenu envelope headroom).
+    #[inline]
+    pub fn has_reserved_submenu_space(&self) -> bool {
+        self.submenu_rect.is_some()
+            || self.parent_rect[0] > 0.0
+            || self.parent_rect[1] > 0.0
+            || self.total_size.0 > self.parent_rect[2] + 0.01
+            || self.total_size.1 > self.parent_rect[3] + 0.01
+    }
+}
+
 /// Hit-test result for a dropdown / context menu item in DIPs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MenuItemHit {

@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{COLORREF, ERROR_SUCCESS, GetLastError, HWND, SetLastError};
@@ -24,9 +25,10 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAK, DWMWA_CLOAKED, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GWL_EXSTYLE, GetAncestor, GetLayeredWindowAttributes, GetWindowLongPtrW, IsWindow,
-    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SetLayeredWindowAttributes, SetWindowLongPtrW,
-    WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    GA_ROOT, GWL_EXSTYLE, GetAncestor, GetLayeredWindowAttributes, GetWindowLongPtrW,
+    HWND_TOPMOST, IsWindow, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 use super::tray_guard::is_tray_window_class;
@@ -310,9 +312,142 @@ fn apply_saved_cloak_restore(raw: isize, record: SavedTrayCloak, ops: &impl Tray
 }
 
 static CLOAKED_TRAYS: OnceLock<Mutex<TrayCloakLedger>> = OnceLock::new();
+static DEMOTED_TRAY_ZORDERS: OnceLock<Mutex<HashMap<isize, bool>>> = OnceLock::new();
+static LAST_DWM_CLOAK_FAIL_LOG_SECS: AtomicU64 = AtomicU64::new(0);
+const DWM_CLOAK_FAIL_LOG_INTERVAL_SECS: u64 = 60;
 
 fn cloaked_trays() -> &'static Mutex<TrayCloakLedger> {
     CLOAKED_TRAYS.get_or_init(|| Mutex::new(TrayCloakLedger::default()))
+}
+
+fn demoted_tray_zorders() -> &'static Mutex<HashMap<isize, bool>> {
+    DEMOTED_TRAY_ZORDERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Records `raw -> was_topmost` once without overwriting an earlier pre-demotion topmost flag.
+/// Returns `true` when `raw` was newly inserted.
+fn insert_demoted_zorder(map: &mut HashMap<isize, bool>, raw: isize, was_topmost: bool) -> bool {
+    if raw == 0 || map.contains_key(&raw) {
+        return false;
+    }
+    map.insert(raw, was_topmost);
+    true
+}
+
+/// Captures `hwnd`'s pre-demotion `WS_EX_TOPMOST` state before moving it to `HWND_BOTTOM` so
+/// clean exit, hot-toggle, emergency restore, and `--restore` can restore its topmost band.
+pub(in crate::explorer_guard) fn record_demoted_tray_zorder(hwnd: HWND) -> bool {
+    let raw = hwnd.0 as isize;
+    if raw == 0 {
+        return false;
+    }
+    let was_topmost = read_ex_style(hwnd).is_some_and(|ex| (ex & WS_EX_TOPMOST.0 as isize) != 0);
+    let mut map = demoted_tray_zorders()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    insert_demoted_zorder(&mut map, raw, was_topmost)
+}
+
+/// Removes a newly recorded demotion entry if `SetWindowPos(HWND_BOTTOM)` failed immediately.
+pub(in crate::explorer_guard) fn unrecord_demoted_tray_zorder(raw: isize) {
+    if raw == 0 {
+        return;
+    }
+    let mut map = demoted_tray_zorders()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.remove(&raw);
+}
+
+fn restore_demoted_tray_zorder(raw: isize) -> bool {
+    if raw == 0 {
+        return false;
+    }
+    let was_topmost = demoted_tray_zorders()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&raw);
+    if was_topmost != Some(true) {
+        return false;
+    }
+    let hwnd = HWND(raw as *mut c_void);
+    if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return false;
+    }
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+    true
+}
+
+fn restore_all_demoted_tray_zorders() {
+    let drained: Vec<(isize, bool)> = {
+        let mut map = demoted_tray_zorders()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.drain().collect()
+    };
+    for (raw, was_topmost) in drained {
+        if raw == 0 || !was_topmost {
+            continue;
+        }
+        let hwnd = HWND(raw as *mut c_void);
+        if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            };
+        }
+    }
+}
+
+#[inline]
+fn should_log_dwm_cloak_failure(
+    slot: &AtomicU64,
+    now_secs: u64,
+    min_interval_secs: u64,
+) -> bool {
+    let prev = slot.load(Ordering::Acquire);
+    (prev == 0 || now_secs.saturating_sub(prev) >= min_interval_secs)
+        && slot
+            .compare_exchange(prev, now_secs.max(1), Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+}
+
+fn format_dwm_cloak_failure(raw_hwnd: isize, cloaked: bool, hr: u32) -> String {
+    let flag = u32::from(cloaked);
+    format!(
+        "explorer_guard DwmSetWindowAttribute(DWMWA_CLOAK={flag}) failed hwnd=0x{raw_hwnd:x} hr=0x{hr:08x}"
+    )
+}
+
+fn log_dwm_cloak_failure_throttled(hwnd: HWND, cloaked: bool, hr: u32) {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1);
+    if should_log_dwm_cloak_failure(
+        &LAST_DWM_CLOAK_FAIL_LOG_SECS,
+        now_secs,
+        DWM_CLOAK_FAIL_LOG_INTERVAL_SECS,
+    ) {
+        crate::logger::log_warn(format_dwm_cloak_failure(hwnd.0 as isize, cloaked, hr));
+    }
 }
 
 fn read_ex_style(hwnd: HWND) -> Option<isize> {
@@ -381,15 +516,21 @@ fn set_dwm_cloak(hwnd: HWND, cloaked: bool) -> bool {
         return false;
     }
     let value: u32 = u32::from(cloaked);
-    unsafe {
+    match unsafe {
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_CLOAK,
             (&raw const value).cast::<c_void>(),
             size_of::<u32>() as u32,
         )
+    } {
+        Ok(()) => true,
+        Err(err) => {
+            let hr = err.code().0 as u32;
+            log_dwm_cloak_failure_throttled(hwnd, cloaked, hr);
+            false
+        }
     }
-    .is_ok()
 }
 
 /// Returns `true` if `hwnd` is currently tracked as cloaked by `ExplorerGuard`.
@@ -446,29 +587,45 @@ pub(crate) fn restore_tray_cloak_or_orphaned(raw: isize) -> bool {
         return false;
     }
     let hwnd = HWND(raw as *mut c_void);
+    let restored_zorder = restore_demoted_tray_zorder(raw);
     if uncloak_tray_window(hwnd) {
         return true;
     }
 
     // Standalone `--restore` / orphaned-process fallback for native Explorer taskbar classes only.
     if !unsafe { IsWindow(Some(hwnd)).as_bool() } || !is_tray_window_class(hwnd) {
-        return false;
+        return restored_zorder;
     }
     let mut restored_any = false;
     if read_dwm_cloaked(hwnd).is_some_and(|flags| flags != 0) && set_dwm_cloak(hwnd, false) {
         restored_any = true;
     }
-    if let Some(cur_ex) = read_ex_style(hwnd)
-        && (cur_ex & WS_EX_LAYERED.0 as isize) != 0
-        && let Some(attrs) = read_layered_attrs(hwnd)
-        && (attrs.flags & LWA_ALPHA.0) != 0
-        && attrs.alpha == 0
-    {
-        let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) };
-        let _ = write_ex_style(hwnd, cur_ex & !TRAY_CLOAK_EX_BITS);
-        restored_any = true;
+    if let Some(cur_ex) = read_ex_style(hwnd) {
+        if (cur_ex & WS_EX_LAYERED.0 as isize) != 0
+            && let Some(attrs) = read_layered_attrs(hwnd)
+            && (attrs.flags & LWA_ALPHA.0) != 0
+            && attrs.alpha == 0
+        {
+            let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) };
+            let _ = write_ex_style(hwnd, cur_ex & !TRAY_CLOAK_EX_BITS);
+            restored_any = true;
+        }
+        if !restored_zorder && (cur_ex & WS_EX_TOPMOST.0 as isize) == 0 {
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            };
+            restored_any = true;
+        }
     }
-    restored_any
+    restored_any || restored_zorder
 }
 
 /// Drains and restores every currently tracked cloaked taskbar HWND. Idempotent.
@@ -482,6 +639,7 @@ pub(in crate::explorer_guard) fn restore_all_cloaked_trays() {
             apply_saved_cloak_restore(raw, record, &Win32TrayCloakOps);
         }
     }
+    restore_all_demoted_tray_zorders();
 }
 
 #[cfg(test)]
@@ -490,4 +648,45 @@ pub(in crate::explorer_guard) fn cloaked_tray_count() -> usize {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .len()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicU64;
+
+    use super::{
+        format_dwm_cloak_failure, insert_demoted_zorder, should_log_dwm_cloak_failure,
+    };
+
+    #[test]
+    fn dwm_cloak_failure_log_throttles_after_first_error_and_formats_hresult() {
+        let slot = AtomicU64::new(0);
+        assert!(should_log_dwm_cloak_failure(&slot, 100, 60));
+        assert!(!should_log_dwm_cloak_failure(&slot, 100, 60));
+        assert!(!should_log_dwm_cloak_failure(&slot, 159, 60));
+        assert!(should_log_dwm_cloak_failure(&slot, 160, 60));
+        assert!(!should_log_dwm_cloak_failure(&slot, 180, 60));
+
+        let msg_cloak = format_dwm_cloak_failure(0x1234, true, 0x8007_0005);
+        assert!(msg_cloak.contains("DWMWA_CLOAK=1"));
+        assert!(msg_cloak.contains("hwnd=0x1234"));
+        assert!(msg_cloak.contains("hr=0x80070005"));
+
+        let msg_uncloak = format_dwm_cloak_failure(0x5678, false, 0x8000_4005);
+        assert!(msg_uncloak.contains("DWMWA_CLOAK=0"));
+        assert!(msg_uncloak.contains("hwnd=0x5678"));
+        assert!(msg_uncloak.contains("hr=0x80004005"));
+    }
+
+    #[test]
+    fn demoted_zorder_record_preserves_initial_topmost_flag() {
+        let mut map = HashMap::new();
+        assert!(!insert_demoted_zorder(&mut map, 0, true));
+        assert!(insert_demoted_zorder(&mut map, 0xABCD, true));
+        // Subsequent fallback attempts after demotion observe WS_EX_TOPMOST == 0 and must NOT
+        // overwrite the original `was_topmost = true` bit.
+        assert!(!insert_demoted_zorder(&mut map, 0xABCD, false));
+        assert_eq!(map.get(&0xABCD), Some(&true));
+    }
 }

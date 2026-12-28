@@ -38,12 +38,14 @@ use super::overlay_scene::StageGpuShared;
 use super::overlay_wnd::{OverlayHostSet, StageSidebarWindow};
 use super::process_watch::ProcessExitWatcher;
 use super::service_events::{
-    apply_effects, drain_pending_cloaks_after_frame0, handle_bus_event,
-    process_wake_collapse_deadlines, prune_dead_windows, register_record_bookkeeping,
-    teardown_orchestrator,
+    apply_effects, handle_bus_event, process_wake_collapse_deadlines, prune_dead_windows,
+    register_record_bookkeeping,
 };
 pub use super::service_interop::{decode_stage_config_json, encode_stage_config_json};
-pub(super) use super::service_interop::{load_config_from_disk, save_config_to_disk};
+pub(super) use super::service_interop::{
+    drain_pending_cloaks_after_frame0, load_config_from_disk, save_config_to_disk,
+    teardown_orchestrator,
+};
 use super::service_render::{
     any_spring_active, render_all_monitors, sync_wgc_tiers, tick_springs,
 };
@@ -551,6 +553,7 @@ pub(super) struct OrchestratorState {
     pub(super) wake_expanded: HashMap<String, bool>,
     pub(super) wake_collapse_deadline: HashMap<String, Instant>,
     pub(super) pending_cloak_after_frame0: Vec<(String, Vec<isize>, Instant)>,
+    pub(super) pending_external_restore_verify: HashMap<isize, (Instant, bool)>,
     pub(super) drag_visuals: StageDragVisualState,
     pub(super) last_drag_sample_at: Option<Instant>,
     pub(super) wgc_resume_after: Option<Instant>,
@@ -648,6 +651,7 @@ fn run_t4_orchestrator(handle: StageManagerHandle, bus: Arc<LockFreeShellBus>) {
         wake_expanded: HashMap::new(),
         wake_collapse_deadline: HashMap::new(),
         pending_cloak_after_frame0: Vec::new(),
+        pending_external_restore_verify: HashMap::new(),
         drag_visuals: StageDragVisualState::default(),
         last_drag_sample_at: None,
         wgc_resume_after: None,

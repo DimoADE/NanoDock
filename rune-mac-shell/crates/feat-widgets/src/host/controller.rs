@@ -17,7 +17,7 @@ use shell_widgets::{WidgetCommand, WidgetInstanceUpdate, WidgetMountSpec, Widget
 
 use crate::ui::{DesktopWidgetCardView, DesktopWidgetItemView, DesktopWidgetsState};
 
-use super::backdrop_crop::sync_widget_backdrop_capture;
+use super::backdrop_crop::{reconcile_surface_rect_transition, sync_widget_backdrop_capture};
 use super::bridge::{
     NoopOpticalLensProbe, WidgetBackdropCaptureHandle, WidgetOpticalLensProbe,
     WidgetRuntimeSummary, WidgetUiStage, WidgetsHostBridge,
@@ -74,6 +74,7 @@ pub struct DesktopWidgetsController {
     pub(crate) last_active_widget_monitor_id: isize,
     pub(crate) active_preview_monitor_id: Option<isize>,
     pub(crate) active_drag_monitor_id: Option<isize>,
+    pub(crate) settling_drag_monitors: HashSet<isize>,
     pub(crate) occluded_monitors: HashSet<isize>,
     pub(crate) occlusion_park: OcclusionParkTracker,
     pub(crate) virtual_desktop_mode: bool,
@@ -145,6 +146,7 @@ impl DesktopWidgetsController {
             last_active_widget_monitor_id: 0,
             active_preview_monitor_id: None,
             active_drag_monitor_id: None,
+            settling_drag_monitors: HashSet::new(),
             occluded_monitors: HashSet::new(),
             occlusion_park: OcclusionParkTracker::new(),
             virtual_desktop_mode: false,
@@ -833,25 +835,38 @@ impl DesktopWidgetsController {
             if target.is_none() && !zorder_dirty {
                 return;
             }
-            match slot_sync.try_lock() {
+            let sync_outcome = match slot_sync.try_lock() {
                 Ok(mut guard) => {
                     if let Some(surf) = guard.as_mut() {
                         let prev_rect = surf.last_rect_px();
                         let _ = surf.apply_pending_on_ui_thread(target, zorder_dirty);
-                        if surf.last_rect_px() != prev_rect {
-                            macos_optical::set_hwnd_lens_subrect_px(surf.hwnd(), None);
-                            if let Some(app) = &app_sync {
-                                app.wake();
-                            } else if let Ok(c) = ctrl_sync.try_lock()
-                                && let Some(app) = &c.app_handle
-                            {
-                                app.wake();
-                            }
-                        }
+                        let next_rect = surf.last_rect_px();
+                        let rect_changed =
+                            reconcile_surface_rect_transition(surf.hwnd(), prev_rect, next_rect);
+                        let flush_hwnd =
+                            (rect_changed && surf.is_visible()).then_some(surf.hwnd());
+                        Some((rect_changed, flush_hwnd))
+                    } else {
+                        None
                     }
                 }
                 Err(_) => {
                     wake_sync.requeue_pending(target, zorder_dirty);
+                    None
+                }
+            };
+            if let Some((rect_changed, flush_hwnd)) = sync_outcome {
+                if let Some(hwnd) = flush_hwnd {
+                    let _ = shell_compositor::flush_desktop_widgets_paint_sync(hwnd);
+                }
+                if rect_changed {
+                    if let Some(app) = &app_sync {
+                        app.wake();
+                    } else if let Ok(c) = ctrl_sync.try_lock()
+                        && let Some(app) = &c.app_handle
+                    {
+                        app.wake();
+                    }
                 }
             }
         });

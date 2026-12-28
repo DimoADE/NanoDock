@@ -660,6 +660,7 @@ pub(super) fn system_tray_strip(
         reduce_motion,
         press_motion,
     );
+    let has_chevron = geom.chevron.is_some();
     let has_collection_btn = geom.collection_btn.is_some();
     let total_w = geom.total_w();
     let mut strip = el()
@@ -684,6 +685,12 @@ pub(super) fn system_tray_strip(
                         }
                     }
                 }
+            }
+            if !has_chevron
+                && state.tray_chevron_rect.take().is_some()
+                && let Some(cb) = &state.callbacks.on_tray_rect
+            {
+                cb(None, [0.0; 4]);
             }
             if !has_collection_btn
                 && state.tray_collection_rect.take().is_some()

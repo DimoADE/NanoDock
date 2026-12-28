@@ -193,6 +193,7 @@ pub(super) struct PendingPopoverShow {
     pub(super) monitor_ctx: Option<PopoverMonitorContext>,
     pub(super) size_dip: (f32, f32),
     pub(super) corner_radius_dip: f32,
+    pub(super) submenu_side: MenuSubmenuSide,
     pub(super) needs_dismiss_guard: bool,
     pub(super) dismiss_generation: u64,
 }
@@ -223,6 +224,7 @@ pub struct PopoverController {
     pub(crate) active_source: Option<ActivePopoverSource>,
     pub(crate) active_content: Option<PopoverContent>,
     pub(super) active_card_rect_px: Option<RectPx>,
+    pub(super) active_outer_rect_px: Option<RectPx>,
     pub(super) active_open_submenu: Option<usize>,
     pub(super) active_submenu_side: MenuSubmenuSide,
     pub(super) active_parent_card_rect_px: Option<RectPx>,
@@ -279,6 +281,7 @@ impl PopoverController {
             active_source: None,
             active_content: None,
             active_card_rect_px: None,
+            active_outer_rect_px: None,
             active_open_submenu: None,
             active_submenu_side: MenuSubmenuSide::Right,
             active_parent_card_rect_px: None,

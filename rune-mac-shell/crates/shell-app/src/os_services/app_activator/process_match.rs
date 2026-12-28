@@ -162,6 +162,46 @@ fn matches_tray_leaf(targets: &[String], candidate: &str) -> bool {
     targets.iter().any(|target| target == candidate || wechat_alias(target, candidate))
 }
 
+fn collect_target_install_dirs(target_paths: &[PathBuf], is_squirrel_wrapper: bool) -> Vec<String> {
+    if is_squirrel_wrapper {
+        return Vec::new();
+    }
+    let mut dirs = Vec::new();
+    for p in target_paths {
+        for d in extract_app_install_dirs(&normalize_path_key(p)) {
+            if !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        }
+    }
+    dirs
+}
+
+/// Returns `true` when `candidate_norm` belongs to one of `target_dirs`:
+/// - Both executables extract a shared dedicated application install root (covering nested
+///   helpers/versions such as `Steam\bin\cef\...\steamwebhelper.exe`, `Discord\app-*\Discord.exe`,
+///   `Huorong\Sysdiag\bin\*`, and `LGHUB\agent\lghub_agent.exe`), OR
+/// - `candidate_norm` is a direct sibling executable inside a target install root (never bleeding
+///   into unrelated sibling application subdirectories under a shared parent directory).
+fn shares_app_install_dir(target_dirs: &[String], candidate_norm: &str) -> bool {
+    if target_dirs.is_empty() || candidate_norm.is_empty() {
+        return false;
+    }
+    let candidate_dirs = extract_app_install_dirs(candidate_norm);
+    if candidate_dirs.iter().any(|cd| target_dirs.contains(cd)) {
+        return true;
+    }
+    target_dirs.iter().any(|dir| {
+        if candidate_norm.len() <= dir.len() || !candidate_norm.starts_with(dir.as_str()) {
+            return false;
+        }
+        matches!(
+            candidate_norm.as_bytes().get(dir.len()).copied(),
+            Some(b'\\' | b'/')
+        ) && !candidate_norm[dir.len() + 1..].contains(['\\', '/'])
+    })
+}
+
 fn collect_target_exe_candidates(target: &AppTargetSpec) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let mut push_unique = |p: PathBuf| {
@@ -239,14 +279,7 @@ pub fn match_running_app_pids(
         .iter()
         .any(|(_, leaf)| leaf.as_deref() == Some("update.exe"));
 
-    let install_dirs: Vec<String> = if is_squirrel_wrapper {
-        Vec::new()
-    } else {
-        target_paths
-            .iter()
-            .flat_map(|p| extract_app_install_dirs(&normalize_path_key(p)))
-            .collect()
-    };
+    let install_dirs = collect_target_install_dirs(&target_paths, is_squirrel_wrapper);
 
     let primary_leaf = expected_squirrel_leaf
         .clone()
@@ -279,12 +312,7 @@ pub fn match_running_app_pids(
                 });
             let install_dir_hit = !exact_hit
                 && !squirrel_hit
-                && !install_dirs.is_empty()
-                && install_dirs.iter().any(|dir| {
-                    proc_norm.len() > dir.len()
-                        && proc_norm.starts_with(dir.as_str())
-                        && matches!(proc_norm.as_bytes().get(dir.len()).copied(), Some(b'\\' | b'/'))
-                });
+                && shares_app_install_dir(&install_dirs, &proc_norm);
             exact_hit || squirrel_hit || install_dir_hit
         } else {
             // Elevated target process within the same desktop session where QueryFullProcessImageNameW
@@ -344,14 +372,7 @@ pub(super) fn resolve_matching_tray_and_pids(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
     let is_squirrel_wrapper = target_leaves.iter().any(|l| l == "update.exe");
-    let install_dirs: Vec<String> = if is_squirrel_wrapper {
-        Vec::new()
-    } else {
-        target_paths
-            .iter()
-            .flat_map(|p| extract_app_install_dirs(&normalize_path_key(p)))
-            .collect()
-    };
+    let install_dirs = collect_target_install_dirs(&target_paths, is_squirrel_wrapper);
 
     let proc_by_pid: HashMap<u32, &ProcessRecord> = processes.iter().map(|p| (p.pid, p)).collect();
     let mut tray_pids = HashSet::new();
@@ -387,14 +408,7 @@ pub(super) fn resolve_matching_tray_and_pids(
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
 
-        let dir_matches = |norm: &str| -> bool {
-            !install_dirs.is_empty()
-                && install_dirs.iter().any(|dir| {
-                    norm.len() > dir.len()
-                        && norm.starts_with(dir.as_str())
-                        && matches!(norm.as_bytes().get(dir.len()).copied(), Some(b'\\' | b'/'))
-                })
-        };
+        let dir_matches = |norm: &str| -> bool { shares_app_install_dir(&install_dirs, norm) };
 
         // Check owner PID's process path (when alive in our session) or tray exe_name match.
         let pid_matches_target = owner_pid != 0
@@ -500,14 +514,7 @@ pub fn entry_matches_live_tray_icon(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
     let is_squirrel_wrapper = target_leaves.iter().any(|l| l == "update.exe");
-    let install_dirs: Vec<String> = if is_squirrel_wrapper {
-        Vec::new()
-    } else {
-        target_paths
-            .iter()
-            .flat_map(|p| extract_app_install_dirs(&normalize_path_key(p)))
-            .collect()
-    };
+    let install_dirs = collect_target_install_dirs(&target_paths, is_squirrel_wrapper);
 
     for entry in tray_entries {
         if !entry.is_visible {
@@ -537,12 +544,7 @@ pub fn entry_matches_live_tray_icon(
                 &tray_path,
             )
         });
-        let dir_hit = !install_dirs.is_empty()
-            && install_dirs.iter().any(|dir| {
-                tray_norm.len() > dir.len()
-                    && tray_norm.starts_with(dir.as_str())
-                    && matches!(tray_norm.as_bytes().get(dir.len()).copied(), Some(b'\\' | b'/'))
-            });
+        let dir_hit = shares_app_install_dir(&install_dirs, &tray_norm);
         let leaf_hit = squirrel_leaf.as_deref() == Some(tray_leaf.as_str())
             || (matches_tray_leaf(&target_leaves, &tray_leaf) && tray_leaf != "update.exe");
 
@@ -552,4 +554,147 @@ pub fn entry_matches_live_tray_icon(
     }
 
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target_spec(exe: &str, title: &str) -> AppTargetSpec {
+        AppTargetSpec {
+            app_id: normalize_path_key(Path::new(exe)),
+            title: title.to_string(),
+            exe_path: Some(PathBuf::from(exe)),
+            launch_path: Some(PathBuf::from(exe)),
+            ..Default::default()
+        }
+    }
+
+    fn proc_rec(pid: u32, exe: &str) -> ProcessRecord {
+        let exe_name = Path::new(exe)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        ProcessRecord {
+            pid,
+            ppid: 1,
+            session_id: 1,
+            exe_name,
+            exe_path: Some(PathBuf::from(exe)),
+        }
+    }
+
+    fn tray_entry(id: &str, exe: &str) -> TrayIconEntry {
+        TrayIconEntry {
+            id: id.to_string(),
+            exe_name: exe.to_string(),
+            is_visible: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn shared_parent_dirs_never_cross_match_processes_or_tray_icons() {
+        let cases = [
+            (
+                r"D:\soft\aDrive\aDrive.exe",
+                "aDrive",
+                r"D:\soft\CC Switch\cc-switch.exe",
+                "cc-switch-soft",
+            ),
+            (
+                r"D:\my_custom_dir\AppA\appa.exe",
+                "AppA",
+                r"D:\my_custom_dir\AppB\appb.exe",
+                "app-b-custom",
+            ),
+            (
+                r"D:\常用软件\aDrive\aDrive.exe",
+                "aDrive",
+                r"D:\常用软件\CC Switch\cc-switch.exe",
+                "cc-switch-cn",
+            ),
+            (
+                r"D:\my_custom_dir\bin\appa.exe",
+                "AppA",
+                r"D:\my_custom_dir\AppB\appb.exe",
+                "app-b-after-bin",
+            ),
+        ];
+
+        for (target_exe, title, other_exe, tray_id) in cases {
+            let target = target_spec(target_exe, title);
+            let other_procs = [proc_rec(5100, other_exe)];
+            let other_tray = [tray_entry(tray_id, other_exe)];
+
+            assert!(
+                !entry_matches_live_tray_icon(&target, &other_tray),
+                "{target_exe} must not claim live tray icon of {other_exe}"
+            );
+            let (matched_tray, tray_pids) =
+                resolve_matching_tray_and_pids(&target, &other_procs, &other_tray);
+            assert!(
+                matched_tray.is_none() && tray_pids.is_empty(),
+                "{target_exe} must not resolve tray wake target of {other_exe}"
+            );
+            assert!(
+                match_running_app_pids(&target, &other_procs, 1, &HashSet::new()).is_empty(),
+                "{target_exe} must not match running PID of {other_exe}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_app_helpers_and_versions_still_match_processes_and_tray_icons() {
+        // Steam main exe <-> deeply nested `Steam\bin\cef\cef.win7x64\steamwebhelper.exe`
+        let steam = target_spec(r"D:\soft\Steam\steam.exe", "Steam");
+        let steam_procs = [
+            proc_rec(6101, r"D:\soft\Steam\bin\cef\cef.win7x64\steamwebhelper.exe"),
+            proc_rec(6102, r"D:\soft\CC Switch\cc-switch.exe"),
+        ];
+        assert_eq!(
+            match_running_app_pids(&steam, &steam_procs, 1, &HashSet::new()),
+            vec![6101]
+        );
+
+        // Discord Squirrel stub <-> `D:\soft\Discord\app-1.0.9001\Discord.exe`
+        let mut discord = target_spec(r"D:\soft\Discord\Update.exe", "Discord");
+        discord.squirrel_process_start = Some("Discord.exe".to_string());
+        let discord_procs = [
+            proc_rec(6201, r"D:\soft\Discord\app-1.0.9001\Discord.exe"),
+            proc_rec(6202, r"D:\soft\CC Switch\cc-switch.exe"),
+        ];
+        let discord_tray = [tray_entry(
+            "discord-tray",
+            r"D:\soft\Discord\app-1.0.9001\Discord.exe",
+        )];
+        assert!(entry_matches_live_tray_icon(&discord, &discord_tray));
+        let (icon, tray_pids) =
+            resolve_matching_tray_and_pids(&discord, &discord_procs, &discord_tray);
+        assert_eq!(icon.map(|t| t.id), Some("discord-tray".to_string()));
+        assert_eq!(
+            match_running_app_pids(&discord, &discord_procs, 1, &tray_pids),
+            vec![6201]
+        );
+
+        // Huorong nested `Sysdiag\bin\HipsMain.exe` <-> `HipsTray.exe`
+        let huorong = target_spec(r"C:\Program Files\Huorong\Sysdiag\bin\HipsMain.exe", "Huorong");
+        let huorong_tray = [tray_entry(
+            "huorong-tray",
+            r"C:\Program Files\Huorong\Sysdiag\bin\HipsTray.exe",
+        )];
+        let huorong_procs = [proc_rec(
+            6301,
+            r"C:\Program Files\Huorong\Sysdiag\bin\HipsTray.exe",
+        )];
+        assert!(entry_matches_live_tray_icon(&huorong, &huorong_tray));
+        let (hr_icon, hr_pids) =
+            resolve_matching_tray_and_pids(&huorong, &huorong_procs, &huorong_tray);
+        assert_eq!(hr_icon.map(|t| t.id), Some("huorong-tray".to_string()));
+        assert_eq!(
+            match_running_app_pids(&huorong, &huorong_procs, 1, &hr_pids),
+            vec![6301]
+        );
+    }
 }

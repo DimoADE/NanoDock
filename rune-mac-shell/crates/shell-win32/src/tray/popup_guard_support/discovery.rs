@@ -95,36 +95,58 @@ fn collect_process_tree_pids(seed_pids: &[u32]) -> HashSet<u32> {
     result
 }
 
+fn shares_app_install_dir(target_dirs: &[String], candidate_norm: &str) -> bool {
+    if target_dirs.is_empty() || candidate_norm.is_empty() {
+        return false;
+    }
+    let candidate_dirs = extract_app_install_dirs(candidate_norm);
+    if candidate_dirs.iter().any(|cd| target_dirs.contains(cd)) {
+        return true;
+    }
+    target_dirs.iter().any(|dir| {
+        if candidate_norm.len() <= dir.len() || !candidate_norm.starts_with(dir.as_str()) {
+            return false;
+        }
+        matches!(
+            candidate_norm.as_bytes().get(dir.len()).copied(),
+            Some(b'\\' | b'/')
+        ) && !candidate_norm[dir.len() + 1..].contains(['\\', '/'])
+    })
+}
+
+fn collect_install_root_sibling_pids(
+    resolved_exe: &std::path::Path,
+    by_full_path: &HashMap<String, Vec<u32>>,
+    seeds: &mut Vec<u32>,
+) {
+    let norm_exe = normalize_path_key(resolved_exe);
+    let install_dirs = extract_app_install_dirs(&norm_exe);
+    if install_dirs.is_empty() {
+        return;
+    }
+    for (full_path, pids) in by_full_path {
+        if shares_app_install_dir(&install_dirs, full_path) {
+            for &p in pids {
+                if p != 0 && !seeds.contains(&p) {
+                    seeds.push(p);
+                }
+            }
+        }
+    }
+}
+
 pub(in crate::tray) fn collect_tray_entry_tree_pids(item: &TrayIconEntry) -> HashSet<u32> {
     let mut seeds = Vec::new();
     let resolved_exe = resolve_notify_icon_exe_path(&item.exe_name);
     if !resolved_exe.as_os_str().is_empty() {
         let proc_map = snapshot_running_processes();
         seeds.extend(proc_map.find_pids(&resolved_exe));
-        // Also seed sibling/helper processes inside the same non-generic application install root
+        // Also seed sibling/helper processes inside the same dedicated application install root
         // (e.g. `LGHUB\lghub.exe`, `Steam\bin\cef\...\steamwebhelper.exe`, `Google\Gemini\*`,
         // `Huorong\Sysdiag\bin\*`) so sibling UI/popup processes are captured even when spawned by
-        // a service or updater parent rather than directly by the tray helper PID.
-        let norm_exe = normalize_path_key(&resolved_exe);
-        let install_dirs = extract_app_install_dirs(&norm_exe);
-        if !install_dirs.is_empty() {
-            for (full_path, pids) in &proc_map.by_full_path {
-                if install_dirs.iter().any(|dir| {
-                    full_path.len() > dir.len()
-                        && full_path.starts_with(dir.as_str())
-                        && matches!(
-                            full_path.as_bytes().get(dir.len()).copied(),
-                            Some(b'\\' | b'/')
-                        )
-                }) {
-                    for &p in pids {
-                        if p != 0 && !seeds.contains(&p) {
-                            seeds.push(p);
-                        }
-                    }
-                }
-            }
-        }
+        // a service or updater parent rather than directly by the tray helper PID, without ever
+        // bleeding into sibling apps under a shared software folder (e.g. `D:\soft\*`).
+        collect_install_root_sibling_pids(&resolved_exe, &proc_map.by_full_path, &mut seeds);
     }
     if item.hwnd != 0 {
         let h = HWND(item.hwnd as *mut c_void);
@@ -759,4 +781,103 @@ pub fn is_cursor_over_tray_app_popup_excluding(
 pub fn is_cursor_over_tray_app_popup(item: &TrayIconEntry, screen_pt_phys: (i32, i32)) -> bool {
     let tree_pids = collect_tray_entry_tree_pids(item);
     is_cursor_over_tray_popups_with_pids(&tree_pids, screen_pt_phys, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn proc_table(rows: &[(&str, &[u32])]) -> HashMap<String, Vec<u32>> {
+        rows.iter()
+            .map(|(path, pids)| (normalize_path_key(Path::new(path)), pids.to_vec()))
+            .collect()
+    }
+
+    #[test]
+    fn tray_sibling_pid_discovery_isolates_apps_under_shared_parent_dirs() {
+        let by_full = proc_table(&[
+            (r"D:\soft\aDrive\aDrive.exe", &[1001]),
+            (r"D:\soft\CC Switch\cc-switch.exe", &[1002]),
+            (r"D:\my_custom_dir\AppA\appa.exe", &[2001]),
+            (r"D:\my_custom_dir\AppB\appb.exe", &[2002]),
+            (r"D:\my_custom_dir\bin\tool_a.exe", &[2003]),
+            (r"D:\常用软件\aDrive\aDrive.exe", &[3001]),
+            (r"D:\常用软件\CC Switch\cc-switch.exe", &[3002]),
+        ]);
+
+        let mut adrive_soft = Vec::new();
+        collect_install_root_sibling_pids(
+            Path::new(r"D:\soft\aDrive\aDrive.exe"),
+            &by_full,
+            &mut adrive_soft,
+        );
+        assert_eq!(adrive_soft, vec![1001]);
+
+        let mut app_a = Vec::new();
+        collect_install_root_sibling_pids(
+            Path::new(r"D:\my_custom_dir\AppA\appa.exe"),
+            &by_full,
+            &mut app_a,
+        );
+        assert_eq!(app_a, vec![2001]);
+
+        // Even when an app sits under `<custom>\bin\`, it must never bleed into `<custom>\AppB\`.
+        let mut bin_tool = Vec::new();
+        collect_install_root_sibling_pids(
+            Path::new(r"D:\my_custom_dir\bin\tool_a.exe"),
+            &by_full,
+            &mut bin_tool,
+        );
+        assert!(bin_tool.contains(&2003));
+        assert!(!bin_tool.contains(&2001));
+        assert!(!bin_tool.contains(&2002));
+
+        let mut adrive_cn = Vec::new();
+        collect_install_root_sibling_pids(
+            Path::new(r"D:\常用软件\aDrive\aDrive.exe"),
+            &by_full,
+            &mut adrive_cn,
+        );
+        assert_eq!(adrive_cn, vec![3001]);
+    }
+
+    #[test]
+    fn tray_sibling_pid_discovery_captures_legitimate_nested_helpers() {
+        let by_full = proc_table(&[
+            (r"D:\soft\Steam\steam.exe", &[4001]),
+            (r"D:\soft\Steam\bin\cef\cef.win7x64\steamwebhelper.exe", &[4002]),
+            (r"D:\soft\CC Switch\cc-switch.exe", &[4003]),
+            (r"C:\Program Files\Huorong\Sysdiag\bin\HipsTray.exe", &[5001]),
+            (r"C:\Program Files\Huorong\Sysdiag\bin\HipsMain.exe", &[5002]),
+            (r"C:\Program Files\LGHUB\lghub.exe", &[6001]),
+            (r"C:\Program Files\LGHUB\system_tray\lghub_system_tray.exe", &[6002]),
+            (r"C:\Program Files\LGHUB\agent\lghub_agent.exe", &[6003]),
+        ]);
+
+        let mut steam = Vec::new();
+        collect_install_root_sibling_pids(
+            Path::new(r"D:\soft\Steam\steam.exe"),
+            &by_full,
+            &mut steam,
+        );
+        assert!(steam.contains(&4001) && steam.contains(&4002));
+        assert!(!steam.contains(&4003));
+
+        let mut huorong = Vec::new();
+        collect_install_root_sibling_pids(
+            Path::new(r"C:\Program Files\Huorong\Sysdiag\bin\HipsTray.exe"),
+            &by_full,
+            &mut huorong,
+        );
+        assert!(huorong.contains(&5001) && huorong.contains(&5002));
+
+        let mut lghub = Vec::new();
+        collect_install_root_sibling_pids(
+            Path::new(r"C:\Program Files\LGHUB\system_tray\lghub_system_tray.exe"),
+            &by_full,
+            &mut lghub,
+        );
+        assert!(lghub.contains(&6001) && lghub.contains(&6002) && lghub.contains(&6003));
+    }
 }

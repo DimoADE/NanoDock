@@ -93,6 +93,17 @@ fn pages_fingerprint(locale: UiLocale, pages: &[Vec<(Label, Control)>]) -> u64 {
                     process_name.hash(&mut h);
                     action_summary.hash(&mut h);
                 }
+                Control::ShieldApp {
+                    title,
+                    subtitle,
+                    exe_name,
+                    auto_detected,
+                } => {
+                    title.hash(&mut h);
+                    subtitle.hash(&mut h);
+                    exe_name.hash(&mut h);
+                    auto_detected.hash(&mut h);
+                }
                 Control::RadialOption(data) => data.title.hash(&mut h),
                 Control::Choice(_, choices) => choices.hash(&mut h),
                 Control::ChoiceOwned(_, choices) => choices.hash(&mut h),
@@ -127,7 +138,8 @@ fn build_normalized_index(
                 | Control::ProcessRule {
                     process_name: title,
                     ..
-                } => title.as_str(),
+                }
+                | Control::ShieldApp { title, .. } => title.as_str(),
                 Control::RadialOption(data) => data.title.as_str(),
                 _ => label.text(locale),
             };
@@ -174,6 +186,14 @@ fn build_normalized_index(
                     haystack.push_str(&label.text(locale).to_lowercase());
                     haystack.push(' ');
                     haystack.push_str(&action_summary.to_lowercase());
+                }
+                Control::ShieldApp {
+                    subtitle, exe_name, ..
+                } => {
+                    haystack.push(' ');
+                    haystack.push_str(&subtitle.to_lowercase());
+                    haystack.push(' ');
+                    haystack.push_str(&exe_name.to_lowercase());
                 }
                 _ => {}
             }

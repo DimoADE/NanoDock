@@ -209,3 +209,152 @@ fn cascading_submenu_layout_hit_test_hover_flash_and_layered_escape() {
     assert_eq!(fired.lock().unwrap().as_slice(), &["apple:installed_apps"]);
     let _ = sub_hit;
 }
+
+#[test]
+fn preallocated_submenu_canvas_keeps_parent_origin_and_renders_full_submenu_without_resize() {
+    let items = crate::i18n::build_apple_menu_items(UiLocale::ZhCn, true);
+    let tools_idx = items
+        .iter()
+        .position(|it| it.effective_id(false) == Some("apple:sub:system_tools"))
+        .expect("system tools submenu index");
+    let power_idx = items
+        .iter()
+        .position(|it| it.effective_id(false) == Some("apple:sub:power"))
+        .expect("power submenu index");
+    let content = PopoverContent::Menu { title: None, items };
+    let margin = POPOVER_SHADOW_MARGIN_DIP;
+
+    // 1. Both Right and Left modes keep `total_size` and `parent_rect` invariant across
+    //    collapsed -> System Tools -> Power -> collapsed, while blank reserved space is non-card.
+    for side in [MenuSubmenuSide::Right, MenuSubmenuSide::Left] {
+        let mut st = PopoverState::new(content.clone(), PopoverCallbacks::default());
+        st.set_shadow_margin_dip(margin);
+        st.set_submenu_side(side);
+        st.snap_open_settled();
+
+        let base = st.active_menu_layout_dip().expect("base layout");
+        assert!(base.has_reserved_submenu_space());
+        assert!(base.submenu_rect.is_none());
+
+        // Reserved blank area must NOT be treated as inside the visible card when collapsed.
+        let blank_x_dip = match side {
+            MenuSubmenuSide::Right => margin + base.parent_rect[2] + POPOVER_SUBMENU_GAP_DIP + 30.0,
+            MenuSubmenuSide::Left => margin + 20.0,
+        };
+        assert!(!st.is_point_in_card_dip(blank_x_dip, margin + 40.0));
+        assert!(st.hit_test_menu_item_at(blank_x_dip, margin + 40.0).is_none());
+
+        // Inside parent card MUST still hit-test cleanly in both Right and Left modes.
+        let parent_mid_x = margin + base.parent_rect[0] + base.parent_rect[2] * 0.5;
+        assert!(st.is_point_in_card_dip(parent_mid_x, margin + 20.0));
+        assert!(st.hit_test_menu_item_at(parent_mid_x, margin + 20.0).is_some());
+
+        for sub_idx in [tools_idx, power_idx] {
+            st.open_submenu(sub_idx);
+            let exp = st.active_menu_layout_dip().expect("expanded layout");
+            assert_eq!(exp.total_size, base.total_size);
+            assert_eq!(exp.parent_rect, base.parent_rect);
+            let sr = exp.submenu_rect.expect("submenu rect");
+            if side == MenuSubmenuSide::Left {
+                assert!(
+                    (sr[0] + sr[2] + POPOVER_SUBMENU_GAP_DIP - exp.parent_rect[0]).abs() < 0.01,
+                    "left submenu right edge must sit exactly one gap left of parent card"
+                );
+            } else {
+                assert!(
+                    (sr[0] - (exp.parent_rect[2] + POPOVER_SUBMENU_GAP_DIP)).abs() < 0.01
+                );
+            }
+        }
+        st.close_submenu();
+        assert_eq!(st.active_menu_layout_dip().unwrap().total_size, base.total_size);
+        assert_eq!(st.active_menu_layout_dip().unwrap().parent_rect, base.parent_rect);
+    }
+
+    // 2. Live Rune Runtime keeps its initial window size fixed (zero viewport resize!) while
+    //    hovering "系统工具" expands the submenu completely inside the existing viewport.
+    let mut st = PopoverState::new(content, PopoverCallbacks::default());
+    st.set_shadow_margin_dip(margin);
+    st.set_submenu_side(MenuSubmenuSide::Right);
+    st.snap_open_settled();
+    let initial_win_sz = st.window_size_dip();
+    let mut rt = Runtime::new(st, popover_view, initial_win_sz, Env::new(true, 1.5));
+    rt.frame(0.0);
+
+    let parent_before = rt.presented("popover-card-0").expect("parent card").0;
+    assert!(rt.find("popover-subitem-apple:installed_apps").is_none());
+
+    let (tx, ty) = rt
+        .find("popover-item-apple:sub:system_tools")
+        .expect("system tools trigger row");
+    rt.pointer_move(tx, ty);
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.open_submenu_index, Some(tools_idx));
+    let parent_after = rt.presented("popover-card-0").expect("parent card after").0;
+    assert_eq!(parent_before, parent_after, "parent card must stay pinned in place");
+
+    for sub_key in [
+        "popover-subitem-apple:installed_apps",
+        "popover-subitem-apple:power_options",
+        "popover-subitem-apple:computer_management",
+    ] {
+        let rect = rt
+            .presented(sub_key)
+            .unwrap_or_else(|| panic!("missing submenu item {sub_key}"))
+            .0;
+        assert!(
+            rect[0] + rect[2] <= initial_win_sz.0 - margin + 0.5,
+            "{sub_key} rect {rect:?} must fit completely inside pre-allocated viewport {initial_win_sz:?}"
+        );
+    }
+}
+
+#[test]
+fn tall_submenu_reserves_vertical_headroom_and_plain_menu_reserves_zero_extra_space() {
+    let tall_sub_items: Vec<PopoverMenuItem> = (0..12)
+        .map(|i| PopoverMenuItem::action(format!("sub:{i}"), format!("Item {i}")))
+        .collect();
+    let short_parent = PopoverContent::Menu {
+        title: None,
+        items: vec![
+            PopoverMenuItem::action("a", "Top"),
+            PopoverMenuItem::submenu("sub", "More", tall_sub_items),
+        ],
+    };
+    let collapsed =
+        compute_menu_submenu_layout_dip(&short_parent, None, MenuSubmenuSide::Right).unwrap();
+    let expanded =
+        compute_menu_submenu_layout_dip(&short_parent, Some(1), MenuSubmenuSide::Right).unwrap();
+    assert_eq!(collapsed.total_size, expanded.total_size);
+    assert!(collapsed.total_size.1 > collapsed.parent_rect[3]);
+
+    let mut tall_st = PopoverState::new(short_parent, PopoverCallbacks::default());
+    tall_st.set_shadow_margin_dip(POPOVER_SHADOW_MARGIN_DIP);
+    tall_st.snap_open_settled();
+    // Blank vertical headroom below the short parent card is NOT inside the card while collapsed.
+    assert!(!tall_st.is_point_in_card_dip(
+        POPOVER_SHADOW_MARGIN_DIP + 20.0,
+        POPOVER_SHADOW_MARGIN_DIP + collapsed.parent_rect[3] + 24.0,
+    ));
+
+    // Plain menu without enabled non-empty submenus wastes zero extra space.
+    let plain = PopoverContent::Menu {
+        title: None,
+        items: vec![
+            PopoverMenuItem::action("copy", "Copy"),
+            PopoverMenuItem::submenu("empty", "Empty", Vec::new()),
+            PopoverMenuItem::submenu(
+                "disabled",
+                "Disabled",
+                vec![PopoverMenuItem::action("x", "X")],
+            )
+            .enabled(false),
+        ],
+    };
+    let plain_layout =
+        compute_menu_submenu_layout_dip(&plain, None, MenuSubmenuSide::Left).unwrap();
+    assert!(!plain_layout.has_reserved_submenu_space());
+    assert_eq!(plain_layout.parent_rect[0], 0.0);
+    assert_eq!(plain_layout.total_size, compute_popover_size_dip(&plain));
+}

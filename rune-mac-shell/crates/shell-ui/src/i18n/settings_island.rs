@@ -4,7 +4,7 @@ use super::UiLocale;
 use super::settings::Label;
 
 #[rustfmt::skip]
-static ISLAND_TRANSLATIONS: [[&str; 4]; 96] = [
+static ISLAND_TRANSLATIONS: [[&str; 4]; 106] = [
     ["灵动岛", "靈動島", "靈動島", "NanoIsland"],
     ["通用", "一般", "通用", "General"],
     ["模块与插件", "模組與外掛", "模組與插件", "Modules & Plugins"],
@@ -101,6 +101,16 @@ static ISLAND_TRANSLATIONS: [[&str; 4]; 96] = [
     ["常驻灵动表情", "常駐靈動表情", "常駐靈動表情", "Resident Dynamic Face"],
     ["左下", "左下", "左下", "Bottom Left"],
     ["右下", "右下", "右下", "Bottom Right"],
+    ["灵动岛显示方式", "靈動島顯示方式", "靈動島顯示方式", "Island Display Mode"],
+    ["默认隐藏", "預設隱藏", "預設隱藏", "Hidden by Default"],
+    ["默认显示", "預設顯示", "預設顯示", "Shown by Default"],
+    ["仅应用全屏/游戏时隐藏", "僅應用程式全螢幕/遊戲時隱藏", "僅應用程式全螢幕/遊戲時隱藏", "Hide in Fullscreen / Games"],
+    ["全屏与最大化屏蔽", "全螢幕與最大化屏蔽", "全螢幕與最大化屏蔽", "Fullscreen & Maximized Shielding"],
+    ["在以下应用全屏/最大化时屏蔽灵动岛（不显示触发条）", "在以下應用程式全螢幕/最大化時屏蔽靈動島（不顯示觸發條）", "在以下應用程式全螢幕/最大化時屏蔽靈動島（不顯示觸發條）", "Shield Island for Listed Fullscreen / Maximized Apps (No Trigger Bar)"],
+    ["添加应用到屏蔽列表", "新增應用程式至屏蔽清單", "新增應用程式到屏蔽清單", "Add App to Shield List"],
+    ["自动识别游戏", "自動識別遊戲", "自動識別遊戲", "Auto-Detected Games"],
+    ["恢复已移除的自动识别游戏", "還原已移除的自動識別遊戲", "恢復已移除的自動識別遊戲", "Restore Dismissed Auto-Detected Games"],
+    ["已屏蔽应用", "已屏蔽應用程式", "已屏蔽應用程式", "Shielded App"],
 ];
 
 const fn island_label_index(label: Label) -> Option<usize> {
@@ -201,6 +211,16 @@ const fn island_label_index(label: Label) -> Option<usize> {
         Label::IslandShowResidentPet => 93,
         Label::IslandDockBottomLeft => 94,
         Label::IslandDockBottomRight => 95,
+        Label::IslandDisplayMode => 96,
+        Label::IslandDisplayAutoHide => 97,
+        Label::IslandDisplayAlwaysShow => 98,
+        Label::IslandDisplayHideInFullscreen => 99,
+        Label::IslandSectionShieldApps => 100,
+        Label::IslandShieldAppsEnabled => 101,
+        Label::IslandShieldAddApp => 102,
+        Label::IslandShieldAutoGameHint => 103,
+        Label::IslandShieldRestoreGames => 104,
+        Label::IslandShieldAppEntry => 105,
         _ => return None,
     };
     Some(idx)
@@ -313,6 +333,16 @@ mod tests {
             Label::IslandShowResidentPet,
             Label::IslandDockBottomLeft,
             Label::IslandDockBottomRight,
+            Label::IslandDisplayMode,
+            Label::IslandDisplayAutoHide,
+            Label::IslandDisplayAlwaysShow,
+            Label::IslandDisplayHideInFullscreen,
+            Label::IslandSectionShieldApps,
+            Label::IslandShieldAppsEnabled,
+            Label::IslandShieldAddApp,
+            Label::IslandShieldAutoGameHint,
+            Label::IslandShieldRestoreGames,
+            Label::IslandShieldAppEntry,
         ];
         assert_eq!(labels.len(), ISLAND_TRANSLATIONS.len());
         for lbl in labels {

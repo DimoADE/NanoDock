@@ -5,6 +5,7 @@
 
 pub mod antigravity_cli;
 pub mod api_billing;
+pub mod codex;
 pub mod local_clients;
 pub(crate) mod local_probe;
 pub mod relay;
@@ -16,6 +17,7 @@ pub use antigravity_cli::{
 pub use api_billing::{
     DeepSeekAdapter, GlmCodingPlanAdapter, MiniMaxCodingPlanAdapter, OpenCodeGoAdapter,
 };
+pub use codex::{find_codex_executable, parse_codex_cache_json};
 pub use local_clients::{
     AntigravityAdapter, ClaudeAdapter, CodexAdapter, DoubaoAdapter, GeminiAdapter, GrokBotAdapter,
     KimiAdapter, KiroAdapter, WorkBuddyAdapter,

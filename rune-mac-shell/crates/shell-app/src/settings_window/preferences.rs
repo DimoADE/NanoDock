@@ -298,7 +298,7 @@ impl ShellRuntime {
             Change::Command(Exclusions | DockBlock | NotificationBlock | CustomTray) => {
                 shell_win32::icons::pick_application_file(0).map(Some)
             }
-            Change::Command(RadialAddCustom) => {
+            Change::Command(RadialAddCustom | IslandShieldAddApp) => {
                 shell_win32::icons::pick_shortcut_or_exe_file(0).map(Some)
             }
             Change::Command(ShotChooseSaveDirectory | ShotChooseRecordSaveDirectory) => {
@@ -432,6 +432,25 @@ impl ShellRuntime {
                 cfg.preferences.nano_monitor.app_rules
                     .retain(|r| !r.process_name.eq_ignore_ascii_case(&name));
             }
+            Change::RemoveIslandShieldApp {
+                exe_name,
+                auto_detected,
+            } => {
+                if auto_detected {
+                    cfg.preferences
+                        .island
+                        .ignore_auto_detected_shield_game(&exe_name);
+                } else {
+                    cfg.preferences.island.remove_shield_app(&exe_name);
+                }
+                cfg.preferences.island.normalize();
+            }
+            Change::DropIslandShieldApps(paths) => {
+                super::settings_pages::island_pages::add_island_shield_paths(
+                    &mut cfg.preferences.island,
+                    &paths,
+                );
+            }
             Change::ArchiveEnableAndReplace => {
                 cfg.preferences.archive.enabled = true;
                 cfg.preferences.archive.register_file_associations = true;
@@ -468,6 +487,17 @@ impl ShellRuntime {
                 if let Some(path) = chosen.as_ref() {
                     let _ = cfg.preferences.shortcuts.radial.add_custom_path(path);
                 }
+            }
+            IslandShieldAddApp => {
+                if let Some(path) = chosen {
+                    super::settings_pages::island_pages::add_island_shield_paths(
+                        &mut cfg.preferences.island,
+                        &[path],
+                    );
+                }
+            }
+            IslandShieldRestoreGames => {
+                cfg.preferences.island.restore_ignored_shield_games();
             }
             ShotChooseSaveDirectory => {
                 if let Some(path) = chosen.as_ref() {
@@ -844,43 +874,14 @@ fn set_dock_and_module_value(cfg: &mut ShellSettings, label: Label, v: u32) {
                 other,
                 v,
             ) {
-                set_files_value(&mut cfg.preferences.files, other, v);
+                super::settings_pages::files_pages::set_files_value(
+                    &mut cfg.preferences.files,
+                    other,
+                    v,
+                );
                 set_monitor_value(&mut cfg.preferences.nano_monitor, other, v);
             }
         }
-    }
-}
-
-fn set_files_value(files: &mut shell_win32::NanoFilesPreferences, label: Label, v: u32) {
-    let on = v != 0;
-    match label {
-        FilesEnabled => files.enabled = on,
-        FilesStartupLocation => files.startup_location = v,
-        FilesDefaultView => files.default_view = v,
-        FilesDefaultSort => files.default_sort = v,
-        FilesFoldersFirst => files.folders_first = on,
-        FilesShowHidden => files.show_hidden_files = on,
-        FilesShowExtensions => files.show_extensions = on,
-        FilesShowDropShelf => files.show_drop_shelf = on,
-        FilesShowPathBar => files.show_path_bar = on,
-        FilesDoubleClickOpen => files.double_click_open = on,
-        FilesCompactRows => files.compact_rows = on,
-        FilesQuickLook => files.quick_look_enabled = on,
-        FilesBrowseArchives => files.browse_archives_as_folders = on,
-        FilesShowThumbnails => files.show_thumbnails = on,
-        FilesCalculateFolderSizes => files.calculate_folder_sizes = on,
-        FilesConfirmPermanentDelete => files.confirm_permanent_delete = on,
-        FilesDefaultTerminal => files.default_terminal = v,
-        FilesInterceptDockFinder => files.intercept_dock_finder = on,
-        FilesInterceptRadialExplorer => files.intercept_radial_explorer = on,
-        FilesInterceptWinE => files.intercept_win_e = on,
-        FilesDefaultHandler => files.default_file_manager = on,
-        FilesExternalFolders => files.intercept_external_folders = on,
-        FilesReveal => files.intercept_reveal = on,
-        FilesNewTab => files.open_in_new_tab = on,
-        FilesShiftBypass => files.shift_bypass = on,
-        FilesIndexForSpotlight => files.index_for_spotlight = on,
-        _ => {}
     }
 }
 

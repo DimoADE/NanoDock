@@ -628,3 +628,365 @@ fn landed_flight_locks_full_res_srv_and_rejects_miniature_post_restore_wgc_frame
     assert!(is_plausible_restored_frame_size(1280, 720, 1280, 720));
     assert!(is_plausible_restored_frame_size(160, 120, 160, 120));
 }
+
+// =========================================================================
+// Issue #20: Cross-thread screenshot yield exit race & narrowed fullscreen
+// game classification
+// =========================================================================
+
+#[test]
+fn issue20_screenshot_yield_exit_race_defers_then_restores_once_global_clears() {
+    use super::super::overlay_wnd::{
+        YieldExitZOrderDecision, YieldExitZOrderInput, resolve_overlay_yield_zorder_transition,
+    };
+
+    // Enter screenshot yield -> no restore, no pending flag.
+    let enter = resolve_overlay_yield_zorder_transition(YieldExitZOrderInput {
+        was_yielded: false,
+        next_yielded: true,
+        global_yielded: true,
+        pending_restore: false,
+        any_visible_sidebar_missing_topmost: false,
+    });
+    assert_eq!(
+        enter,
+        YieldExitZOrderDecision {
+            next_pending_restore: false,
+            should_restore_now: false,
+        }
+    );
+
+    // Event 1 (race): `status_poller` delivers `screenshot_yielded = false` before
+    // `autohide_poller` clears the global `OVERLAY_SCREENSHOT_YIELDED` flag.
+    // Must preserve `pending_zorder_restore_after_yield` instead of swallowing restoration.
+    let event1 = resolve_overlay_yield_zorder_transition(YieldExitZOrderInput {
+        was_yielded: true,
+        next_yielded: false,
+        global_yielded: true,
+        pending_restore: false,
+        any_visible_sidebar_missing_topmost: true,
+    });
+    assert_eq!(
+        event1,
+        YieldExitZOrderDecision {
+            next_pending_restore: true,
+            should_restore_now: false,
+        }
+    );
+
+    // Intermediate event while global yield is still active keeps the pending bit armed.
+    let intermediate = resolve_overlay_yield_zorder_transition(YieldExitZOrderInput {
+        was_yielded: false,
+        next_yielded: false,
+        global_yielded: true,
+        pending_restore: event1.next_pending_restore,
+        any_visible_sidebar_missing_topmost: true,
+    });
+    assert_eq!(
+        intermediate,
+        YieldExitZOrderDecision {
+            next_pending_restore: true,
+            should_restore_now: false,
+        }
+    );
+
+    // Event 2: `autohide_poller` clears the global yield flag and posts
+    // `OverlayYieldChanged { screenshot_yielded: false }`. Even though `was_yielded` is already
+    // `false`, pending restoration MUST fire and clear the pending bit.
+    let event2 = resolve_overlay_yield_zorder_transition(YieldExitZOrderInput {
+        was_yielded: false,
+        next_yielded: false,
+        global_yielded: false,
+        pending_restore: intermediate.next_pending_restore,
+        any_visible_sidebar_missing_topmost: true,
+    });
+    assert_eq!(
+        event2,
+        YieldExitZOrderDecision {
+            next_pending_restore: false,
+            should_restore_now: true,
+        }
+    );
+
+    // Subsequent steady-state event once topmost is healthy performs no redundant restore.
+    let steady = resolve_overlay_yield_zorder_transition(YieldExitZOrderInput {
+        was_yielded: false,
+        next_yielded: false,
+        global_yielded: false,
+        pending_restore: event2.next_pending_restore,
+        any_visible_sidebar_missing_topmost: false,
+    });
+    assert_eq!(
+        steady,
+        YieldExitZOrderDecision {
+            next_pending_restore: false,
+            should_restore_now: false,
+        }
+    );
+}
+
+#[test]
+fn issue20_yield_zorder_transition_self_heals_missing_topmost_and_resets_on_reentry() {
+    use super::super::overlay_wnd::{
+        YieldExitZOrderDecision, YieldExitZOrderInput, resolve_overlay_yield_zorder_transition,
+    };
+
+    // Unyielded visible sidebar whose `WS_EX_TOPMOST` was stripped externally self-heals.
+    assert_eq!(
+        resolve_overlay_yield_zorder_transition(YieldExitZOrderInput {
+            was_yielded: false,
+            next_yielded: false,
+            global_yielded: false,
+            pending_restore: false,
+            any_visible_sidebar_missing_topmost: true,
+        }),
+        YieldExitZOrderDecision {
+            next_pending_restore: false,
+            should_restore_now: true,
+        }
+    );
+
+    // Re-entering screenshot yield while a deferred restore is pending cleanly resets the flag.
+    assert_eq!(
+        resolve_overlay_yield_zorder_transition(YieldExitZOrderInput {
+            was_yielded: false,
+            next_yielded: true,
+            global_yielded: true,
+            pending_restore: true,
+            any_visible_sidebar_missing_topmost: true,
+        }),
+        YieldExitZOrderDecision {
+            next_pending_restore: false,
+            should_restore_now: false,
+        }
+    );
+
+    // Normal uncontested exit (global already cleared) restores immediately.
+    assert_eq!(
+        resolve_overlay_yield_zorder_transition(YieldExitZOrderInput {
+            was_yielded: true,
+            next_yielded: false,
+            global_yielded: false,
+            pending_restore: false,
+            any_visible_sidebar_missing_topmost: false,
+        }),
+        YieldExitZOrderDecision {
+            next_pending_restore: false,
+            should_restore_now: true,
+        }
+    );
+}
+
+#[test]
+fn issue20_fullscreen_game_probe_excludes_non_whitelist_borderless_apps_but_keeps_real_games() {
+    use super::super::filter::{FullscreenGameProbe, is_fullscreen_game_or_exclusive_probe};
+    use windows::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW;
+
+    // Non-whitelist borderless / WS_POPUP fullscreen desktop apps must NOT be misclassified
+    // as fullscreen games so Stage Manager keeps the 14px edge WakeStrip available.
+    for (class_name, exe_file_name) in [
+        ("WailsWebviewWindow", Some("Magpie.exe")),
+        ("Notepad++", Some("notepad++.exe")),
+        ("org.wezfurlong.wezterm", Some("wezterm-gui.exe")),
+        ("WezTerm", Some("wezterm-gui.exe")),
+        ("CustomBorderlessFullscreenWindow", Some("custom_editor.exe")),
+        ("Qt662QWindowIcon", Some("vlc.exe")),
+        ("Chrome_WidgetWin_1", Some("chrome.exe")),
+    ] {
+        assert!(
+            !is_fullscreen_game_or_exclusive_probe(&FullscreenGameProbe {
+                covers_monitor: true,
+                is_d3d_exclusive_fullscreen: false,
+                class_name,
+                exe_file_name,
+                ex_style: 0,
+            }),
+            "desktop app ({class_name}, {exe_file_name:?}) must not be classified as fullscreen game"
+        );
+    }
+
+    // Real game-engine window classes still classify as fullscreen games even when anti-cheat
+    // hides the executable path.
+    for game_class in [
+        "UnityWndClass",
+        "UnrealWindow",
+        "SDL_app",
+        "GLFW30",
+        "Valve001",
+        "Godot_Engine",
+        "Respawn001",
+        "W2ViewportClass",
+        "LWJGL",
+    ] {
+        assert!(
+            is_fullscreen_game_or_exclusive_probe(&FullscreenGameProbe {
+                covers_monitor: true,
+                is_d3d_exclusive_fullscreen: false,
+                class_name: game_class,
+                exe_file_name: None,
+                ex_style: 0,
+            }),
+            "game engine class {game_class} must classify as fullscreen game"
+        );
+    }
+
+    // Known game executables classify as fullscreen games regardless of custom window class.
+    for game_exe in [
+        "VALORANT-Win64-Shipping.exe",
+        "cs2.exe",
+        "GenshinImpact.exe",
+        "Cyberpunk2077.exe",
+    ] {
+        assert!(
+            is_fullscreen_game_or_exclusive_probe(&FullscreenGameProbe {
+                covers_monitor: true,
+                is_d3d_exclusive_fullscreen: false,
+                class_name: "CustomGameViewportClass",
+                exe_file_name: Some(game_exe),
+                ex_style: 0,
+            }),
+            "game exe {game_exe} must classify as fullscreen game"
+        );
+    }
+
+    // Exclusive D3D fullscreen (`QUNS_RUNNING_D3D_FULL_SCREEN`) always classifies as fullscreen game.
+    assert!(is_fullscreen_game_or_exclusive_probe(&FullscreenGameProbe {
+        covers_monitor: true,
+        is_d3d_exclusive_fullscreen: true,
+        class_name: "CustomDX12Window",
+        exe_file_name: Some("unlisted_game.exe"),
+        ex_style: 0,
+    }));
+
+    // Non-covering windows, protected system classes, and tool/transparent overlays never match.
+    assert!(!is_fullscreen_game_or_exclusive_probe(&FullscreenGameProbe {
+        covers_monitor: false,
+        is_d3d_exclusive_fullscreen: true,
+        class_name: "UnrealWindow",
+        exe_file_name: Some("cs2.exe"),
+        ex_style: 0,
+    }));
+    assert!(!is_fullscreen_game_or_exclusive_probe(&FullscreenGameProbe {
+        covers_monitor: true,
+        is_d3d_exclusive_fullscreen: true,
+        class_name: "Progman",
+        exe_file_name: Some("explorer.exe"),
+        ex_style: 0,
+    }));
+    assert!(!is_fullscreen_game_or_exclusive_probe(&FullscreenGameProbe {
+        covers_monitor: true,
+        is_d3d_exclusive_fullscreen: false,
+        class_name: "UnityWndClass",
+        exe_file_name: Some("cs2.exe"),
+        ex_style: WS_EX_TOOLWINDOW.0,
+    }));
+}
+
+#[test]
+fn alt_tab_external_foreground_defers_iconic_restore_only_for_activated_window() {
+    use super::super::cloak::should_defer_external_iconic_restore;
+
+    const APP_B: isize = 0x8201;
+    const APP_B_COMPANION: isize = 0x8202;
+
+    // External Alt+Tab activated APP_B while it is still IsIconic -> defer restore so Stage
+    // Manager does not race Windows' queued SC_RESTORE and unmaximize APP_B.
+    assert!(should_defer_external_iconic_restore(
+        APP_B,
+        Some(APP_B),
+        true
+    ));
+    // Companion window in the same stage group was NOT restored by Alt+Tab -> restore normally.
+    assert!(!should_defer_external_iconic_restore(
+        APP_B_COMPANION,
+        Some(APP_B),
+        true
+    ));
+    // Already non-iconic (e.g. LayeredAlpha or OS restore already finished) -> no deferral needed.
+    assert!(!should_defer_external_iconic_restore(
+        APP_B,
+        Some(APP_B),
+        false
+    ));
+    // Sidebar / Dock initiated switch (`external_activated_hwnd == None`) -> restore immediately.
+    assert!(!should_defer_external_iconic_restore(APP_B, None, true));
+}
+
+#[test]
+fn detect_was_maximized_ignores_stale_restore_to_max_flag_on_live_normal_or_f11_window() {
+    use super::super::cloak::detect_was_maximized_for_cloak;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL, WPF_RESTORETOMAXIMIZED,
+    };
+
+    // Live normal or borderless/F11 fullscreen window (`SW_SHOWNORMAL`, `!is_zoomed`) carrying a
+    // stale `WPF_RESTORETOMAXIMIZED` bit must NOT be misclassified as maximized.
+    assert!(!detect_was_maximized_for_cloak(
+        SW_SHOWNORMAL.0 as u32,
+        WPF_RESTORETOMAXIMIZED.0,
+        false,
+    ));
+    // Minimized window with `WPF_RESTORETOMAXIMIZED` and live maximized windows still match.
+    assert!(detect_was_maximized_for_cloak(
+        SW_SHOWMINIMIZED.0 as u32,
+        WPF_RESTORETOMAXIMIZED.0,
+        false,
+    ));
+    assert!(detect_was_maximized_for_cloak(
+        SW_SHOWMAXIMIZED.0 as u32,
+        0,
+        false,
+    ));
+    assert!(detect_was_maximized_for_cloak(
+        SW_SHOWNORMAL.0 as u32,
+        0,
+        true,
+    ));
+}
+
+#[test]
+fn fast_alt_tab_return_after_outgoing_guard_is_not_swallowed_by_950ms_start_guard() {
+    use crate::ui::{
+        STAGE_FLIGHT_INTERRUPT_GUARD_MS, STAGE_FLIGHT_START_GUARD_MS, StageEffect,
+        StageManagerConfig, StageManagerEngine, StageWindowRecord,
+    };
+
+    let mut eng = StageManagerEngine::new(StageManagerConfig {
+        enabled: true,
+        group_same_app_windows_together: false,
+        ..Default::default()
+    });
+    let r = Rect2D::from_xywh(0.0, 0.0, 1920.0, 1080.0);
+    let mk = |hwnd: isize, key: &str| StageWindowRecord {
+        hwnd,
+        owner_pid: hwnd as u32,
+        monitor_device: "MON1".into(),
+        app_key: key.into(),
+        desktop_rect_dip: r,
+        dpi_scale: 1.0,
+        is_minimized: false,
+        owned_popups: Vec::new(),
+        pre_drag_rect_dip: None,
+        origin_stage_id: None,
+    };
+    eng.upsert_window(mk(10, "app_a"));
+    eng.upsert_window(mk(20, "app_b"));
+    eng.on_flight_landing("MON1", &[20], 100);
+
+    // Alt+Tab from B (20) to A (10) at t = 1000: outgoing B gets only the 220ms interrupt guard.
+    let to_a = eng.on_external_foreground_with_cloak_hint(10, 1_000, true);
+    assert!(to_a.iter().any(|e| matches!(
+        e,
+        StageEffect::BeginFlightTransition { outgoing_hwnds, .. } if outgoing_hwnds == &vec![20]
+    )));
+    eng.mark_transition_started("MON1", 1_000);
+    eng.mark_self_mutation_for(&[20], 1_000, STAGE_FLIGHT_INTERRUPT_GUARD_MS);
+
+    // Quick Alt+Tab back to B at t = 1300 (well below 950ms start guard) must succeed cleanly.
+    const { assert!(300 < STAGE_FLIGHT_START_GUARD_MS) };
+    let back_to_b = eng.on_external_foreground_with_cloak_hint(20, 1_300, true);
+    assert!(back_to_b.iter().any(|e| matches!(
+        e,
+        StageEffect::ShowWindowGroup { hwnds, focus_hwnd: Some(20), .. } if hwnds == &vec![20]
+    )));
+}

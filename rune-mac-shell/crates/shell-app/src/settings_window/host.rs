@@ -531,19 +531,13 @@ const SETTINGS_SCENES: &[SettingsScene] = &[
         s.data.reduce_transparency = true;
     }),
     ("settings-island-light", |s: &mut SettingsState| {
-        s.page = settings_window::PAGE_ISLAND_GENERAL;
-        s.data.dark = false;
-        s.data.reduce_transparency = false;
+        seed_island_general_snap(s, false, false);
     }),
     ("settings-island-dark", |s: &mut SettingsState| {
-        s.page = settings_window::PAGE_ISLAND_GENERAL;
-        s.data.dark = true;
-        s.data.reduce_transparency = false;
+        seed_island_general_snap(s, true, false);
     }),
     ("settings-island-rt", |s: &mut SettingsState| {
-        s.page = settings_window::PAGE_ISLAND_GENERAL;
-        s.data.dark = true;
-        s.data.reduce_transparency = true;
+        seed_island_general_snap(s, true, true);
     }),
     ("settings-island-appearance-light", |s: &mut SettingsState| {
         s.page = settings_window::PAGE_ISLAND_APPEARANCE;
@@ -566,6 +560,37 @@ const SETTINGS_SCENES: &[SettingsScene] = &[
         s.data.reduce_transparency = false;
     }),
 ];
+
+fn seed_island_general_snap(s: &mut SettingsState, dark: bool, reduce_transparency: bool) {
+    let mut isl = shell_win32::NanoIslandPreferences {
+        enabled: true,
+        shield_apps_enabled: true,
+        ..shell_win32::NanoIslandPreferences::default()
+    };
+    isl.set_display_mode(shell_win32::IslandDisplayMode::HideInFullscreen);
+    isl.add_shield_app("vlc.exe");
+    let sample_games = [
+        shell_win32::DetectedGameApp {
+            display_name: "Counter-Strike 2".into(),
+            exe_name: "cs2.exe".into(),
+            source: "Steam",
+        },
+        shell_win32::DetectedGameApp {
+            display_name: "Genshin Impact".into(),
+            exe_name: "YuanShen.exe".into(),
+            source: "Installed",
+        },
+    ];
+    s.page = settings_window::PAGE_ISLAND_GENERAL;
+    s.data.dark = dark;
+    s.data.reduce_transparency = reduce_transparency;
+    s.data.pages[settings_window::PAGE_ISLAND_GENERAL] =
+        crate::state::settings_pages::island_pages::island_general_page(
+            &isl,
+            &sample_games,
+            s.data.locale,
+        );
+}
 
 pub fn window_spec(
     runtime: &Arc<ShellRuntime>,

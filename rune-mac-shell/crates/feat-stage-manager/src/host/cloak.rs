@@ -20,17 +20,23 @@ use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement,
     GetWindowThreadProcessId, GWL_STYLE, HWND_BOTTOM, HWND_TOP, IsIconic, IsWindow, IsZoomed,
-    LWA_ALPHA, PostMessageW, SC_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WM_SYSCOMMAND, WPF_RESTORETOMAXIMIZED,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_SYSMENU,
+    LWA_ALPHA, PostMessageW, SC_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WM_SYSCOMMAND,
+    WPF_RESTORETOMAXIMIZED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_SYSMENU,
 };
 
 #[cfg(test)]
 pub(super) use super::cloak_reveal::restore_styles_and_wal_with_ops;
+pub(super) use super::cloak_reveal::{
+    DeferredExternalRestore, restore_deferred_external_iconic_hwnd,
+    reveal_incoming_group_with_external_hint,
+};
 pub use super::cloak_reveal::{
     reveal_incoming_group_atomically, reveal_self_heal_window_with_ops,
     self_heal_cloaked_window_before_remove, should_apply_post_reveal_frame_changed,
+    should_defer_external_iconic_restore,
 };
 pub(super) use super::flight_ctrl::{ActiveFlightController, FlightLaunchStyle};
 
@@ -192,6 +198,9 @@ pub(super) const MIN_ANIMATE_ASYNC_OP_DELAY: Duration = Duration::from_millis(25
 /// Pure policy deciding whether a window being cloaked via minimize-fallback was maximized
 /// (handles both live `SW_SHOWMAXIMIZED` / `IsZoomed` windows and already-minimized windows
 /// whose maximized state is preserved inside `WINDOWPLACEMENT::flags & WPF_RESTORETOMAXIMIZED`).
+///
+/// Only consults `WPF_RESTORETOMAXIMIZED` when `show_cmd == SW_SHOWMINIMIZED` so a live normal
+/// or borderless/F11 fullscreen window carrying a stale flag is never misclassified as maximized.
 #[inline]
 pub const fn detect_was_maximized_for_cloak(
     show_cmd: u32,
@@ -200,7 +209,7 @@ pub const fn detect_was_maximized_for_cloak(
 ) -> bool {
     is_zoomed
         || show_cmd == SW_SHOWMAXIMIZED.0 as u32
-        || (wp_flags & WPF_RESTORETOMAXIMIZED.0) != 0
+        || (show_cmd == SW_SHOWMINIMIZED.0 as u32 && (wp_flags & WPF_RESTORETOMAXIMIZED.0) != 0)
 }
 
 /// Pure policy deciding whether `cloak_window_zero_flicker` may attempt `LayeredAlpha`/`DwmCloak`

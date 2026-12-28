@@ -200,6 +200,35 @@ pub fn plan_widget_backdrop_crop(
     }
 }
 
+/// Updates the registered `macos_optical` lens sub-rectangle when a desktop widgets `HWND` moves
+/// or resizes between `prev_rect` and `next_rect`, shifting its window-relative origin so the
+/// already-captured wallpaper crop stays aligned to screen pixels on the very first frame.
+pub(crate) fn reconcile_surface_rect_transition(
+    hwnd: isize,
+    prev_rect: Option<RectPx>,
+    next_rect: Option<RectPx>,
+) -> bool {
+    if prev_rect == next_rect {
+        return false;
+    }
+    if hwnd == 0 {
+        return true;
+    }
+    match (prev_rect, next_rect) {
+        (Some(prev), Some(next)) => {
+            if let Some(mut sub) = macos_optical::hwnd_lens_subrect_px(hwnd) {
+                sub.origin_px[0] = sub.origin_px[0].saturating_add(prev.left - next.left);
+                sub.origin_px[1] = sub.origin_px[1].saturating_add(prev.top - next.top);
+                macos_optical::set_hwnd_lens_subrect_px(hwnd, Some(sub));
+            }
+        }
+        _ => {
+            macos_optical::set_hwnd_lens_subrect_px(hwnd, None);
+        }
+    }
+    true
+}
+
 /// Synchronizes the wallpaper-only Liquid Glass backdrop capture for a desktop widgets surface.
 pub(crate) fn sync_widget_backdrop_capture(
     state: &DesktopWidgetsState,

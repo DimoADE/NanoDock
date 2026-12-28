@@ -127,7 +127,7 @@ pub(crate) fn handle_frame_drawn_park_state(
     wake: &DesktopWidgetsSurfaceWakeHandle,
     dpi_scale: f32,
 ) -> bool {
-    if !is_parked_canvas_dip(rt.state.canvas_size_dip, dpi_scale) {
+    if !is_parked_canvas_dip(rt.state.effective_canvas_size_dip(), dpi_scale) {
         return false;
     }
     if rt.state.occluded || wake.is_fullscreen_suspended() {
@@ -213,6 +213,7 @@ impl DesktopWidgetsController {
                 .copied()
                 .filter(|&mon| {
                     self.active_drag_monitor_id != Some(mon)
+                        && !self.settling_drag_monitors.contains(&mon)
                         && self.active_preview_monitor_id != Some(mon)
                 })
                 .collect()

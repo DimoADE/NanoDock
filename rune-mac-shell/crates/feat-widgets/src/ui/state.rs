@@ -6,6 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use rune::{ElementInfo, Pixels};
+use shell_compositor::DesktopWidgetsSurfaceWakeHandle;
 use shell_ui::i18n::UiLocale;
 use shell_ui::motion::AnalyticSpring1D;
 use shell_ui::state::load_straight_rgba;
@@ -106,6 +107,8 @@ pub const MAX_WIDGET_PHOTO_CACHE_ENTRIES: usize = 12;
 
 /// Callback emitted when a pointer drag begins on a desktop widget card (`card_id`).
 pub type WidgetCardDragStartCallback = Arc<dyn Fn(u64) + Send + Sync>;
+/// Callback emitted once a post-drag snap spring and cooldown settle so a tight surface may contract.
+pub type WidgetCardDragSettledCallback = Arc<dyn Fn() + Send + Sync>;
 /// Callback emitted when a pointer drag commits a snapped move or same-size merge.
 pub type WidgetMoveCommitCallback = Arc<dyn Fn(u64, f32, f32, Option<u64>) + Send + Sync>;
 /// Callback emitted during pointer drag move (`(card_id, screen_px) -> crossed_to_other_monitor`).
@@ -123,6 +126,7 @@ pub struct DesktopWidgetsCallbacks {
     pub on_node_action: Option<WidgetNodeActionCallback>,
     pub on_select_stack_page: Option<Arc<dyn Fn(u64, usize) + Send + Sync>>,
     pub on_card_drag_start: Option<WidgetCardDragStartCallback>,
+    pub on_card_drag_settled: Option<WidgetCardDragSettledCallback>,
     pub on_commit_card_move: Option<WidgetMoveCommitCallback>,
     pub on_card_drag_move: Option<WidgetCardDragMoveCallback>,
     pub on_card_drag_end: Option<WidgetCardDragEndCallback>,
@@ -185,6 +189,8 @@ pub struct DesktopWidgetsState {
     pub wireframe_on: bool,
     pub locale: UiLocale,
     pub work_area: [f32; 4],
+    /// Physical-pixel screen origin of this monitor's `work_area` for converting live HWND rects.
+    pub work_area_origin_px: (i32, i32),
     /// Top-left offset of the desktop widgets surface relative to monitor `work_area` in DIP.
     /// `[0.0, 0.0]` when expanded to full work area; non-zero when tightly cropped to visible cards.
     pub canvas_origin_dip: [f32; 2],
@@ -192,8 +198,14 @@ pub struct DesktopWidgetsState {
     pub canvas_size_dip: [f32; 2],
     /// Cached monitor DPI scale for screen-space drag stability across surface resizes.
     pub dpi_scale: f32,
+    /// Optional live Win32 surface handle exposing the exact applied `HWND` rect atomically so
+    /// Rune never renders a frame using a future `canvas_origin_dip` before `SetWindowPos` lands.
+    pub(crate) live_surface_wake: Option<DesktopWidgetsSurfaceWakeHandle>,
     pub(crate) drag_start_canvas_origin: [f32; 2],
     pub(crate) drag_start_screen_px: Option<(i32, i32)>,
+    pub(crate) drag_surface_expanded: bool,
+    pub(crate) drag_contract_pending: bool,
+    pub(crate) drag_contract_at: Option<f64>,
     pub now_s: f64,
     pub local_utc_offset_secs: i32,
     pub clock_live_enabled: bool,
@@ -241,11 +253,16 @@ impl DesktopWidgetsState {
             wireframe_on: false,
             locale: UiLocale::ZhCn,
             work_area,
+            work_area_origin_px: (0, 0),
             canvas_origin_dip: [0.0, 0.0],
             canvas_size_dip: [work_area[2].max(1.0), work_area[3].max(1.0)],
             dpi_scale: 1.0,
+            live_surface_wake: None,
             drag_start_canvas_origin: [0.0, 0.0],
             drag_start_screen_px: None,
+            drag_surface_expanded: false,
+            drag_contract_pending: false,
+            drag_contract_at: None,
             now_s: 0.0,
             local_utc_offset_secs: 0,
             clock_live_enabled: false,
@@ -410,16 +427,90 @@ impl DesktopWidgetsState {
         self.refresh_card_poll_cache();
     }
 
+    /// Binds a live Win32 [`DesktopWidgetsSurfaceWakeHandle`] so canvas origin/size always track
+    /// the actual applied `HWND` bounds rather than racing ahead of `SetWindowPos`.
+    pub fn bind_live_surface_wake(
+        &mut self,
+        wake: DesktopWidgetsSurfaceWakeHandle,
+        work_area_origin_px: (i32, i32),
+    ) {
+        self.live_surface_wake = Some(wake);
+        self.work_area_origin_px = work_area_origin_px;
+        let _ = self.sync_canvas_geometry_from_live_surface();
+    }
+
+    /// Returns `(canvas_origin_dip, canvas_size_dip)` derived from the actual applied Win32 `HWND`
+    /// rect when bound, falling back to the stored fields in headless/unit-test sessions.
+    #[inline]
+    pub fn effective_canvas_geometry_dip(&self) -> ([f32; 2], [f32; 2]) {
+        if let Some(wake) = &self.live_surface_wake
+            && let Some(rect_px) = wake.live_rect_px()
+            && rect_px.width() > 0
+            && rect_px.height() > 0
+        {
+            let scale = wake.cached_dpi_scale().max(0.5);
+            let origin = [
+                self.work_area[0] + (rect_px.left - self.work_area_origin_px.0) as f32 / scale,
+                self.work_area[1] + (rect_px.top - self.work_area_origin_px.1) as f32 / scale,
+            ];
+            let size = [
+                (rect_px.width() as f32 / scale).max(1.0),
+                (rect_px.height() as f32 / scale).max(1.0),
+            ];
+            return (origin, size);
+        }
+        (self.canvas_origin_dip, self.canvas_size_dip)
+    }
+
+    /// Returns the live surface-to-work-area origin offset in logical DIP.
+    #[inline]
+    pub fn effective_canvas_origin_dip(&self) -> [f32; 2] {
+        self.effective_canvas_geometry_dip().0
+    }
+
+    /// Returns the live surface dimensions in logical DIP.
+    #[inline]
+    pub fn effective_canvas_size_dip(&self) -> [f32; 2] {
+        self.effective_canvas_geometry_dip().1
+    }
+
+    /// Mirrors live `HWND` geometry into `canvas_origin_dip` / `canvas_size_dip`, returning `true`
+    /// when either changed so the current poll forces a clean redraw at the new origin.
+    pub(crate) fn sync_canvas_geometry_from_live_surface(&mut self) -> bool {
+        let (origin, size) = self.effective_canvas_geometry_dip();
+        let origin_changed = (self.canvas_origin_dip[0] - origin[0]).abs() > 1e-4
+            || (self.canvas_origin_dip[1] - origin[1]).abs() > 1e-4;
+        let size_changed = (self.canvas_size_dip[0] - size[0]).abs() > 1e-4
+            || (self.canvas_size_dip[1] - size[1]).abs() > 1e-4;
+        if origin_changed || size_changed {
+            self.canvas_origin_dip = origin;
+            self.canvas_size_dip = size;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True while any card's grid-snap position spring is still animating.
+    #[inline]
+    pub(crate) fn has_active_card_position_motion(&self) -> bool {
+        self.card_pos_springs
+            .values()
+            .any(|(sx, sy)| !sx.settled || !sy.settled)
+    }
+
     /// Converts monitor work-area logical DIP coordinates `(x, y)` into surface-local DIP.
     #[inline]
     pub fn work_to_surface_dip(&self, x: f32, y: f32) -> (f32, f32) {
-        (x - self.canvas_origin_dip[0], y - self.canvas_origin_dip[1])
+        let origin = self.effective_canvas_origin_dip();
+        (x - origin[0], y - origin[1])
     }
 
     /// Converts surface-local DIP coordinates `(lx, ly)` back into monitor work-area logical DIP.
     #[inline]
     pub fn surface_to_work_dip(&self, lx: f32, ly: f32) -> (f32, f32) {
-        (lx + self.canvas_origin_dip[0], ly + self.canvas_origin_dip[1])
+        let origin = self.effective_canvas_origin_dip();
+        (lx + origin[0], ly + origin[1])
     }
 
     /// Returns the live DIP rectangle for `card` in monitor work-area coordinates.

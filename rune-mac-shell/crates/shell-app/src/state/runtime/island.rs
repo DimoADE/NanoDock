@@ -309,9 +309,40 @@ impl ShellRuntime {
         island_bridge::on_external_foreground_changed();
     }
 
-    /// Propagates live fullscreen & maximized monitor lists to NanoIsland avoidance policy.
-    pub fn sync_island_ecology(&self, fullscreen_monitors: &[isize], maximized_monitors: &[isize]) {
-        island_bridge::sync_ecology(fullscreen_monitors, maximized_monitors);
+    /// Returns cached auto-detected installed PC games (empty in headless `--snap`/test mode).
+    pub fn detected_island_games(&self) -> Vec<shell_win32::DetectedGameApp> {
+        if self.is_headless {
+            return Vec::new();
+        }
+        static CACHE: std::sync::OnceLock<Vec<shell_win32::DetectedGameApp>> =
+            std::sync::OnceLock::new();
+        CACHE.get_or_init(shell_win32::discover_installed_games).clone()
+    }
+
+    /// Returns cached auto-detected installed game executable basenames for runtime shield matching.
+    pub fn discovered_island_game_exes(&self) -> Vec<String> {
+        self.detected_island_games()
+            .into_iter()
+            .map(|g| g.exe_name)
+            .collect()
+    }
+
+    /// Propagates live fullscreen, maximized, and covering-app ecology to NanoIsland policy.
+    pub fn sync_island_ecology(
+        &self,
+        fullscreen_monitors: &[isize],
+        maximized_monitors: &[isize],
+        covering_apps: &[shell_win32::MonitorCoveringApp],
+        foreground_monitor: Option<isize>,
+    ) {
+        let discovered_game_exes = self.discovered_island_game_exes();
+        island_bridge::sync_ecology(
+            fullscreen_monitors,
+            maximized_monitors,
+            covering_apps,
+            &discovered_game_exes,
+            foreground_monitor,
+        );
     }
 
     /// Reconciles live mounted/detached NanoIsland `.rn` plugin instances inside the widget

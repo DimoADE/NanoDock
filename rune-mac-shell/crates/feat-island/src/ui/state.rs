@@ -67,6 +67,8 @@ pub struct NanoIslandState {
     pub leave_delay_secs: Option<f32>,
     pub auto_hide_timer_secs: Option<f32>,
     pub wake_banner_timer_secs: Option<f32>,
+    /// True while a fullscreen app or game is active on the island's monitor (fed from ecology sync).
+    pub ecology_fullscreen_active: bool,
     pub expand_grace_secs: f32,
     pub pointer_inside: bool,
     /// True while an external OS file drag (`IDropTarget::DragEnter`..`DragLeave`/`Drop`) is
@@ -179,6 +181,7 @@ impl NanoIslandState {
             leave_delay_secs: None,
             auto_hide_timer_secs,
             wake_banner_timer_secs: None,
+            ecology_fullscreen_active: false,
             expand_grace_secs: 0.0,
             pointer_inside: false,
             file_drag_hovering: false,
@@ -242,24 +245,85 @@ impl NanoIslandState {
             || self.v2.enable_ai
     }
 
+    /// Returns `true` when NanoIsland should collapse to [`IslandPhase::HiddenEdge`] (edge
+    /// trigger strip) while idle in [`IslandPhase::Compact`].
+    #[inline]
+    pub fn should_auto_hide_now(&self) -> bool {
+        if self.config.auto_hide {
+            return true;
+        }
+        match self.config.display_mode {
+            nano_config::IslandDisplayMode::AutoHide => true,
+            nano_config::IslandDisplayMode::AlwaysShow => false,
+            nano_config::IslandDisplayMode::HideInFullscreen => self.ecology_fullscreen_active,
+        }
+    }
+
+    /// Updates live fullscreen / game presence on the island's monitor for
+    /// [`nano_config::IslandDisplayMode::HideInFullscreen`] and [`nano_config::IslandDisplayMode::AutoHide`].
+    pub fn set_ecology_fullscreen_active(&mut self, active: bool) -> bool {
+        if self.ecology_fullscreen_active == active {
+            return false;
+        }
+        self.ecology_fullscreen_active = active;
+        if active {
+            if self.should_auto_hide_now()
+                && !self.pointer_inside
+                && !self.keep_expanded
+                && !self.file_drag_hovering
+                && self.bridge_drag.is_none()
+                && self.wake_banner_timer_secs.is_none()
+                && self.hub.active_alert.is_none()
+            {
+                if self.phase == IslandPhase::Expanded && !self.has_focused_text_input() {
+                    self.collapse();
+                }
+                if self.phase == IslandPhase::Compact {
+                    self.auto_hide_timer_secs = None;
+                    self.set_phase(IslandPhase::HiddenEdge);
+                    self.apply_edge_reveal_target(0.0);
+                    return true;
+                }
+            }
+            return false;
+        }
+        if !self.should_auto_hide_now() {
+            self.auto_hide_timer_secs = None;
+            self.return_to_hidden_after_wake = false;
+            if self.phase == IslandPhase::HiddenEdge {
+                self.set_phase(IslandPhase::Compact);
+                self.apply_edge_reveal_target(1.0);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Hot-applies updated [`NanoIslandConfig`] while keeping `auto_hide` timers and
     /// `HiddenEdge` recovery immediately consistent at runtime.
     pub fn apply_config(&mut self, next: NanoIslandConfig) {
         self.reset_compact_idle_shrink();
-        let prev_auto_hide = self.config.auto_hide;
+        let prev_should_hide = self.should_auto_hide_now();
         let prev_delay = self.config.auto_hide_delay_secs;
         self.config = next;
+        let now_should_hide = self.should_auto_hide_now();
 
-        if self.config.auto_hide {
+        if now_should_hide {
             let delay_changed = prev_delay != self.config.auto_hide_delay_secs;
-            if (!prev_auto_hide || delay_changed)
+            if (!prev_should_hide || delay_changed)
                 && self.phase == IslandPhase::Compact
                 && !self.pointer_inside
                 && !self.keep_expanded
                 && self.wake_banner_timer_secs.is_none()
             {
-                self.auto_hide_timer_secs =
-                    Some(self.config.auto_hide_delay_secs.clamp(2, 30) as f32);
+                if self.ecology_fullscreen_active && !self.config.auto_hide {
+                    self.auto_hide_timer_secs = None;
+                    self.set_phase(IslandPhase::HiddenEdge);
+                    self.apply_edge_reveal_target(0.0);
+                } else {
+                    self.auto_hide_timer_secs =
+                        Some(self.config.auto_hide_delay_secs.clamp(2, 30) as f32);
+                }
             }
         } else {
             self.auto_hide_timer_secs = None;
@@ -292,6 +356,7 @@ impl NanoIslandState {
         self.leave_delay_secs = None;
         self.auto_hide_timer_secs = None;
         self.wake_banner_timer_secs = None;
+        self.ecology_fullscreen_active = false;
         self.expand_grace_secs = 0.0;
         self.pointer_inside = false;
         self.file_drag_hovering = false;
@@ -811,7 +876,7 @@ impl NanoIslandState {
     }
 
     pub(super) fn arm_auto_hide_if_enabled(&mut self) {
-        if self.config.auto_hide
+        if self.should_auto_hide_now()
             && self.phase == IslandPhase::Compact
             && !self.pointer_inside
             && !self.keep_expanded

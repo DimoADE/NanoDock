@@ -534,15 +534,71 @@ pub(super) fn is_rect_covering_monitor(hwnd: HWND, rect_px: (i32, i32, i32, i32)
     shell_win32::rect_covers_monitor_with_tolerance(rect_px, (m.left, m.top, m.right, m.bottom), 2)
 }
 
-/// Returns `true` when `hwnd` is a visible, non-shell fullscreen window or fullscreen game
-/// (exclusive D3D fullscreen, borderless fullscreen game, or `WS_POPUP` covering `rcMonitor`).
+/// Snapshot inputs for the pure fullscreen-game / exclusive-fullscreen classifier
+/// [`is_fullscreen_game_or_exclusive_probe`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FullscreenGameProbe<'a> {
+    pub(super) covers_monitor: bool,
+    pub(super) is_d3d_exclusive_fullscreen: bool,
+    pub(super) class_name: &'a str,
+    pub(super) exe_file_name: Option<&'a str>,
+    pub(super) ex_style: u32,
+}
+
+/// Additional dedicated 3D game-engine window classes beyond `shell_win32::is_game_engine_window_class`.
+#[inline]
+fn is_extra_game_engine_window_class(class_name: &str) -> bool {
+    const EXTRA_GAME_CLASSES: &[&str] = &[
+        "Godot_Engine",
+        "Respawn001",
+        "W2ViewportClass",
+        "LWJGL",
+    ];
+    EXTRA_GAME_CLASSES
+        .iter()
+        .any(|c| class_name.eq_ignore_ascii_case(c))
+}
+
+/// Pure classifier deciding whether a visible, non-shell top-level window has explicit
+/// fullscreen-game or exclusive D3D fullscreen evidence (warranting full Stage Manager
+/// sidebar hide with zero wake strip).
+///
+/// Ordinary borderless / `WS_POPUP` fullscreen apps (Wails/WebView2, Electron variants,
+/// terminals, editors, media players, custom UI frameworks) return `false` so they fall into
+/// the regular fullscreen path (14px `WakeStrip`, hover edge to summon the sidebar).
+pub(super) fn is_fullscreen_game_or_exclusive_probe(probe: &FullscreenGameProbe<'_>) -> bool {
+    if !probe.covers_monitor {
+        return false;
+    }
+    if PROTECTED_SYSTEM_CLASSES
+        .iter()
+        .any(|c| probe.class_name.eq_ignore_ascii_case(c))
+    {
+        return false;
+    }
+    if (probe.ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0)) != 0 {
+        return false;
+    }
+    if probe.is_d3d_exclusive_fullscreen {
+        return true;
+    }
+    if let Some(name) = probe.exe_file_name
+        && !name.is_empty()
+        && shell_win32::is_game_executable(name)
+    {
+        return true;
+    }
+    shell_win32::is_game_engine_window_class(probe.class_name)
+        || is_extra_game_engine_window_class(probe.class_name)
+}
+
+/// Returns `true` when `hwnd` is a visible, non-shell fullscreen game or exclusive D3D
+/// fullscreen window (`QUNS_RUNNING_D3D_FULL_SCREEN`, known game executable, or dedicated
+/// game-engine window class covering `rcMonitor`).
 pub(super) fn is_hwnd_fullscreen_game_or_exclusive(
     hwnd: HWND,
     own_hwnds: &HashSet<isize>,
 ) -> bool {
-    const WS_CAPTION_BIT: u32 = 0x00C0_0000;
-    const WS_POPUP_BIT: u32 = 0x8000_0000;
-
     let raw = hwnd.0 as isize;
     if raw == 0
         || own_hwnds.contains(&raw)
@@ -575,32 +631,24 @@ pub(super) fn is_hwnd_fullscreen_game_or_exclusive(
     if !covers_mon {
         return false;
     }
-    if unsafe { SHQueryUserNotificationState() }
-        .is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
-    {
-        return true;
-    }
-    if let Some(exe) = query_hwnd_exe_path(hwnd)
-        && let Some(name) = Path::new(&exe).file_name().and_then(|n| n.to_str())
-        && shell_win32::is_game_executable(name)
-    {
-        return true;
-    }
-    if shell_win32::is_game_engine_window_class(&cls) {
-        return true;
-    }
-    let is_desktop_productivity_class = cls.eq_ignore_ascii_case("Chrome_WidgetWin_1")
-        || cls.eq_ignore_ascii_case("Chrome_WidgetWin_0")
-        || cls.eq_ignore_ascii_case("MozillaWindowClass")
-        || cls.eq_ignore_ascii_case("ApplicationFrameWindow")
-        || cls.eq_ignore_ascii_case("CabinetWClass");
-    if is_desktop_productivity_class {
-        return false;
-    }
-    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
-    let is_borderless = (style & WS_CAPTION_BIT) == 0;
-    let is_popup = (style & WS_POPUP_BIT) != 0;
-    is_borderless || is_popup
+    let is_d3d_exclusive_fullscreen = unsafe { SHQueryUserNotificationState() }
+        .is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN);
+    let exe_path = if is_d3d_exclusive_fullscreen {
+        None
+    } else {
+        query_hwnd_exe_path(hwnd)
+    };
+    let exe_file_name = exe_path
+        .as_deref()
+        .and_then(|p| Path::new(p).file_name())
+        .and_then(|n| n.to_str());
+    is_fullscreen_game_or_exclusive_probe(&FullscreenGameProbe {
+        covers_monitor: covers_mon,
+        is_d3d_exclusive_fullscreen,
+        class_name: &cls,
+        exe_file_name,
+        ex_style,
+    })
 }
 
 /// Fast O(1) `T4`-local check returning the Win32 display device name(s) (e.g. `\\.\DISPLAY1`)

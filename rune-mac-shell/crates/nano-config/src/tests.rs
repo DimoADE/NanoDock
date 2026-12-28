@@ -148,6 +148,93 @@ fn shell_settings_schema_v5_v6_v7_v8_migrations_and_roundtrip() {
 }
 
 #[test]
+fn schema_v9_migrates_legacy_open_archive_alt_a_and_preserves_custom_and_v9() {
+    assert_eq!(SHELL_SETTINGS_SCHEMA_VERSION, 9);
+
+    // 1. Legacy v8 with persisted `"Alt+A"` migrates to `"Alt+Shift+A"` and upgrades to v9 on encode.
+    let v8_legacy = r#"{
+        "schema_version": 8,
+        "preferences": {
+            "shortcuts": {
+                "open_archive": { "enabled": true, "chord": "Alt+A" }
+            }
+        }
+    }"#;
+    let decoded_v8 = decode_settings_json(v8_legacy).expect("decode v8 Alt+A");
+    assert_eq!(
+        decoded_v8.preferences.shortcuts.open_archive.chord,
+        DEFAULT_CHORD_OPEN_ARCHIVE
+    );
+    let roundtrip_v8 =
+        decode_settings_json(&encode_settings_json(&decoded_v8)).expect("roundtrip migrated v8");
+    assert_eq!(roundtrip_v8.schema_version, 9);
+    assert_eq!(
+        roundtrip_v8.preferences.shortcuts.open_archive.chord,
+        "Alt+Shift+A"
+    );
+
+    // 2. Case/whitespace variant `" alt + a "` in v8 also canonicalizes and migrates cleanly.
+    let v8_variant = r#"{
+        "schema_version": 8,
+        "preferences": {
+            "shortcuts": {
+                "open_archive": { "enabled": true, "chord": " alt + a " }
+            }
+        }
+    }"#;
+    let decoded_variant = decode_settings_json(v8_variant).expect("decode v8 alt+a variant");
+    assert_eq!(
+        decoded_variant.preferences.shortcuts.open_archive.chord,
+        DEFAULT_CHORD_OPEN_ARCHIVE
+    );
+
+    // 3. Legacy v8 with custom `"Ctrl+Alt+A"` is preserved untouched.
+    let v8_custom = r#"{
+        "schema_version": 8,
+        "preferences": {
+            "shortcuts": {
+                "open_archive": { "enabled": true, "chord": "Ctrl+Alt+A" }
+            }
+        }
+    }"#;
+    let decoded_custom = decode_settings_json(v8_custom).expect("decode v8 custom chord");
+    assert_eq!(
+        decoded_custom.preferences.shortcuts.open_archive.chord,
+        "Ctrl+Alt+A"
+    );
+    let roundtrip_custom =
+        decode_settings_json(&encode_settings_json(&decoded_custom)).expect("roundtrip custom v8");
+    assert_eq!(roundtrip_custom.schema_version, 9);
+    assert_eq!(
+        roundtrip_custom.preferences.shortcuts.open_archive.chord,
+        "Ctrl+Alt+A"
+    );
+
+    // 4. Schema v9 with explicit `"Alt+A"` respects the user's deliberate override.
+    let v9_explicit = r#"{
+        "schema_version": 9,
+        "preferences": {
+            "shortcuts": {
+                "open_archive": { "enabled": true, "chord": "Alt+A" }
+            }
+        }
+    }"#;
+    let decoded_v9 = decode_settings_json(v9_explicit).expect("decode v9 explicit Alt+A");
+    assert_eq!(decoded_v9.schema_version, 9);
+    assert_eq!(
+        decoded_v9.preferences.shortcuts.open_archive.chord,
+        "Alt+A"
+    );
+    let roundtrip_v9 =
+        decode_settings_json(&encode_settings_json(&decoded_v9)).expect("roundtrip explicit v9");
+    assert_eq!(roundtrip_v9.schema_version, 9);
+    assert_eq!(
+        roundtrip_v9.preferences.shortcuts.open_archive.chord,
+        "Alt+A"
+    );
+}
+
+#[test]
 fn notification_filter_and_shot_effective_record_dir_helpers() {
     let prefs = Preferences {
         drive_alert: false,

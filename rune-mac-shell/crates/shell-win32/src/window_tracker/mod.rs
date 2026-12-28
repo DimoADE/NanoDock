@@ -63,19 +63,22 @@ pub use events::{
 pub(crate) use events::current_process_id_cached;
 
 pub use fullscreen::{
-    FullscreenMonitorWindow, ImmersiveHideInput, MonitorWindowMode, MonitorWindowProbe, MonitorWindowSnapshot, FullscreenWatch,
-    ScreenshotOverlayProbe, ScreenshotOverlayState, classify_monitor_window_modes,
-    detect_active_screenshot_overlay, evaluate_fullscreen_monitor_ids, evaluate_immersive_hide,
-    fullscreen_monitor_ids, fullscreen_monitor_ids_ignoring, is_bottom_aero_snap_rect,
+    DetectedGameApp, ForegroundWindowProbeDetail, FullscreenMonitorWindow, FullscreenWatch,
+    ImmersiveHideInput, MonitorCoveringApp, MonitorWindowMode, MonitorWindowProbe,
+    MonitorWindowSnapshot, ScreenshotOverlayProbe, ScreenshotOverlayState,
+    classify_monitor_window_modes, detect_active_screenshot_overlay, discover_installed_games,
+    evaluate_fullscreen_monitor_ids, evaluate_immersive_hide, fullscreen_monitor_ids,
+    fullscreen_monitor_ids_ignoring, is_auto_detected_game_window, is_bottom_aero_snap_rect,
     is_clip_rect_confined_to_window, is_foreground_maximized_on_primary,
     is_fullscreen_window_candidate, is_game_engine_window_class, is_game_executable,
-    is_known_screenshot_tool_exe, is_monitor_fullscreen,
+    is_game_install_path, is_known_screenshot_tool_exe, is_monitor_fullscreen,
     is_native_popup_menu_open, is_primary_monitor_fullscreen, is_screenshot_or_overlay_exe,
     is_screenshot_overlay_class, is_screenshot_overlay_hwnd_still_active,
     is_transient_unreserved_maximized_window, is_true_fullscreen_window_on_monitor,
-    probe_foreground_window_mode, probe_foreground_window_mode_with_maximized,
-    query_active_focus_monitor, query_active_screenshot_overlay, query_monitor_window_modes_with_maximized,
-    query_immersive_hide_snapshot, query_monitor_window_modes, query_monitor_window_snapshot, rect_covers_monitor,
+    probe_foreground_window_mode, probe_foreground_window_mode_detail,
+    probe_foreground_window_mode_with_maximized, query_active_focus_monitor,
+    query_active_screenshot_overlay, query_immersive_hide_snapshot, query_monitor_window_modes,
+    query_monitor_window_modes_with_maximized, query_monitor_window_snapshot, rect_covers_monitor,
     rect_covers_monitor_with_tolerance,
 };
 pub(crate) use fullscreen::is_wallpaper_engine_or_lively_exe;

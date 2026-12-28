@@ -320,6 +320,41 @@ pub(crate) fn compute_island_lens_rect_px(
     }
 }
 
+/// Snapshot of live per-monitor fullscreen / maximized window state and auto-detected game
+/// executables pushed from `shell-app` into NanoIsland's display & shield policy engine.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IslandEcologySnapshot {
+    pub fullscreen_monitors: Vec<isize>,
+    pub maximized_monitors: Vec<isize>,
+    pub covering_apps: Vec<shell_win32::MonitorCoveringApp>,
+    pub discovered_game_exes: Vec<String>,
+    /// Live foreground window monitor (`HMONITOR`) used to scope system-wide `QUNS` states
+    /// (`QUNS_RUNNING_D3D_FULL_SCREEN` / `QUNS_PRESENTATION_MODE`) to their actual monitor.
+    pub foreground_monitor: Option<isize>,
+}
+
+/// Returns `true` when system-wide `SHQueryUserNotificationState` (`QUNS`) applies to
+/// `target_monitor` rather than belonging exclusively to a different monitor on a multi-display
+/// desktop.
+#[inline]
+pub(crate) fn quns_applies_to_monitor(
+    target_monitor: isize,
+    ecology: &IslandEcologySnapshot,
+) -> bool {
+    if target_monitor == 0 {
+        return true;
+    }
+    if !ecology.fullscreen_monitors.is_empty() {
+        return ecology.fullscreen_monitors.contains(&target_monitor);
+    }
+    if let Some(fg_mon) = ecology.foreground_monitor
+        && fg_mon != 0
+    {
+        return fg_mon == target_monitor;
+    }
+    true
+}
+
 /// Returns `true` when Windows `SHQueryUserNotificationState` reports exclusive D3D fullscreen
 /// (`QUNS_RUNNING_D3D_FULL_SCREEN = 3`) or presentation mode (`QUNS_PRESENTATION_MODE = 4`).
 #[inline]
@@ -327,32 +362,84 @@ pub(crate) const fn is_quns_fullscreen_or_presentation(quns_state: i32) -> bool 
     matches!(quns_state, 3 | 4)
 }
 
-/// Pure policy check determining whether NanoIsland should temporarily yield/hide on
-/// `target_monitor` based on fullscreen, QUNS, and foreground maximized-window state.
+/// Pure policy check determining whether NanoIsland should be completely shielded (no edge
+/// trigger strip) on `target_monitor`.
+///
+/// Active only when `prefs.shield_apps_enabled` is `true` and a fullscreen or maximized window
+/// on `target_monitor` matches either a user-added app in `prefs.shield_apps` or an auto-detected
+/// game not dismissed in `prefs.shield_ignored_games` (or exclusive D3D fullscreen `QUNS == 3`).
 pub(crate) fn should_suppress_island_for_ecology(
     prefs: &NanoIslandPreferences,
     target_monitor: isize,
-    fullscreen_monitors: &[isize],
-    maximized_monitors: &[isize],
+    ecology: &IslandEcologySnapshot,
     quns_state: i32,
 ) -> bool {
     if !prefs.enabled {
         return true;
     }
-    if prefs.hide_in_fullscreen
-        && (is_quns_fullscreen_or_presentation(quns_state)
-            || (target_monitor != 0 && fullscreen_monitors.contains(&target_monitor))
-            || (target_monitor == 0 && !fullscreen_monitors.is_empty()))
-    {
-        return true;
+    if !prefs.shield_apps_enabled {
+        return false;
     }
-    if prefs.hide_when_maximized
-        && ((target_monitor != 0 && maximized_monitors.contains(&target_monitor))
-            || (target_monitor == 0 && !maximized_monitors.is_empty()))
-    {
-        return true;
+    let matches_monitor = |mon: isize| target_monitor == 0 || mon == target_monitor;
+    for app in &ecology.covering_apps {
+        if !matches_monitor(app.monitor_id) || !(app.is_fullscreen || app.is_maximized) {
+            continue;
+        }
+        if prefs.is_shield_app(&app.exe_name) {
+            return true;
+        }
+        let is_game = app.is_auto_detected_game
+            || (!app.exe_name.is_empty()
+                && ecology
+                    .discovered_game_exes
+                    .iter()
+                    .any(|g| g.eq_ignore_ascii_case(&app.exe_name)));
+        if is_game && !prefs.is_ignored_shield_game(&app.exe_name) {
+            return true;
+        }
+    }
+    if quns_state == 3 && quns_applies_to_monitor(target_monitor, ecology) {
+        let ignored_on_target = ecology
+            .covering_apps
+            .iter()
+            .filter(|app| matches_monitor(app.monitor_id) && app.is_fullscreen)
+            .any(|app| prefs.is_ignored_shield_game(&app.exe_name));
+        if !ignored_on_target {
+            return true;
+        }
     }
     false
+}
+
+/// Pure policy check determining whether a fullscreen application or game is currently occupying
+/// `target_monitor` for [`nano_config::IslandDisplayMode::HideInFullscreen`] (collapsing to the
+/// `HiddenEdge` trigger strip rather than completely shielding the island).
+pub(crate) fn should_edge_hide_island_for_ecology(
+    target_monitor: isize,
+    ecology: &IslandEcologySnapshot,
+    quns_state: i32,
+) -> bool {
+    if is_quns_fullscreen_or_presentation(quns_state)
+        && quns_applies_to_monitor(target_monitor, ecology)
+    {
+        return true;
+    }
+    if (target_monitor != 0 && ecology.fullscreen_monitors.contains(&target_monitor))
+        || (target_monitor == 0 && !ecology.fullscreen_monitors.is_empty())
+    {
+        return true;
+    }
+    let matches_monitor = |mon: isize| target_monitor == 0 || mon == target_monitor;
+    ecology.covering_apps.iter().any(|app| {
+        matches_monitor(app.monitor_id)
+            && (app.is_fullscreen
+                || app.is_auto_detected_game
+                || (!app.exe_name.is_empty()
+                    && ecology
+                        .discovered_game_exes
+                        .iter()
+                        .any(|g| g.eq_ignore_ascii_case(&app.exe_name))))
+    })
 }
 
 fn query_trigger_rects(monitor_id: isize, is_primary: bool, kind: MenuBarTriggerKind) -> Vec<[f32; 4]> {

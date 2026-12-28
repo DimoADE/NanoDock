@@ -6,8 +6,8 @@ use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
 use crate::ui::{
-    Rect2D, STAGE_FLIGHT_START_GUARD_MS, STAGE_SIDEBAR_WINDOW_WIDTH_DIP, StageEffect,
-    StageManagerConfig, StageWindowRecord,
+    Rect2D, STAGE_FLIGHT_INTERRUPT_GUARD_MS, STAGE_FLIGHT_START_GUARD_MS,
+    STAGE_SIDEBAR_WINDOW_WIDTH_DIP, StageEffect, StageManagerConfig, StageWindowRecord,
 };
 use shell_win32::read_apps_use_light_theme;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
@@ -21,8 +21,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::bus::{BusEvent, rect_phys_to_dip};
 use super::cloak::{
     FlightHandoffPolicy, cloak_window_zero_flicker, pre_warm_incoming_iconic_window,
-    reveal_incoming_group_atomically, self_heal_cloaked_window_before_remove,
-    should_promote_background_show,
+    reveal_incoming_group_atomically, reveal_incoming_group_with_external_hint,
+    self_heal_cloaked_window_before_remove, should_promote_background_show,
 };
 use super::drag_freeze::{
     handle_move_size_end, handle_move_size_start, should_defer_cloak_purge_during_drag,
@@ -33,6 +33,7 @@ use super::filter::{
 };
 use super::flight_launch::launch_routed_flights;
 use super::fullscreen_guard::{handle_display_topology_changed, refresh_live_fullscreen_state};
+use super::overlay_wnd::{YieldExitZOrderInput, resolve_overlay_yield_zorder_transition};
 use super::process_watch::is_managed_window_alive;
 use super::service::{
     OrchestratorState, now_epoch_ms, rebuild_topology_and_hosts, save_config_to_disk,
@@ -40,6 +41,7 @@ use super::service::{
 };
 use super::service_interop::{
     handle_own_app_join_active_stage, point_in_popover_or_exempt_window,
+    schedule_deferred_external_restores,
 };
 use super::service_render::{render_monitor_flight, render_monitor_sidebar};
 use super::service_sidebar_input::{
@@ -151,9 +153,16 @@ pub(super) fn handle_bus_event(st: &mut OrchestratorState, ev: BusEvent) {
                     st.flights.cancel_incoming_for_monitor(monitor);
                 }
             }
-            apply_effects(st, eff);
+            apply_effects_with_external_fg(st, eff, Some(hwnd));
             if st.cloaks.contains(hwnd) && st.engine.is_hwnd_in_active_stage(hwnd) {
-                reveal_incoming_group_atomically(&[hwnd], Some(hwnd), &mut st.cloaks, st.wal.as_ref());
+                let deferred = reveal_incoming_group_with_external_hint(
+                    &[hwnd],
+                    Some(hwnd),
+                    Some(hwnd),
+                    &mut st.cloaks,
+                    st.wal.as_ref(),
+                );
+                schedule_deferred_external_restores(st, deferred);
                 st.wgc.unfreeze_thumbnail(hwnd);
             }
             st.mark_all_monitors_dirty();
@@ -401,6 +410,7 @@ pub(super) fn release_window_external_resources(
         st.wgc.resume_after_drag(None);
     }
     st.post_drag_cloak_grace.remove(&hwnd);
+    st.pending_external_restore_verify.remove(&hwnd);
     self_heal_cloaked_window_before_remove(hwnd, &mut st.cloaks, st.wal.as_ref());
     st.cloaks.remove(hwnd);
     if let Some(ref shm) = st.wal {
@@ -522,6 +532,9 @@ pub(super) fn handle_win_show_with_focus(
     {
         let mon = rec.monitor_device.clone();
         let is_unminimized = !rec.is_minimized;
+        if is_unminimized {
+            st.pending_external_restore_verify.remove(&hwnd);
+        }
         let is_foreground = if force_foreground {
             true
         } else {
@@ -558,7 +571,7 @@ pub(super) fn handle_win_show_with_focus(
             let fg_eff = st
                 .engine
                 .on_external_foreground_with_cloak_hint(hwnd, now_ms, false);
-            apply_effects(st, fg_eff);
+            apply_effects_with_external_fg(st, fg_eff, Some(hwnd));
         }
         st.mark_monitor_dirty(&mon);
     }
@@ -605,6 +618,7 @@ fn apply_config_change(st: &mut OrchestratorState, new_cfg: StageManagerConfig, 
         st.wgc_resume_after = None;
         st.pending_post_drag_wgc_hwnd = None;
         st.post_drag_cloak_grace.clear();
+        st.pending_external_restore_verify.clear();
         shell_compositor::set_shell_overlay_topmost_drag_paused(false);
         st.bus.set_wgc_drag_paused(false);
         let eff = st.engine.disable_all();
@@ -624,6 +638,7 @@ fn apply_config_change(st: &mut OrchestratorState, new_cfg: StageManagerConfig, 
 }
 
 pub(super) fn cloak_and_freeze_if_minimized(st: &mut OrchestratorState, hwnd: isize) -> bool {
+    st.pending_external_restore_verify.remove(&hwnd);
     let cloaked = cloak_window_zero_flicker(hwnd, &mut st.cloaks, st.wal.as_ref());
     if cloaked {
         if st.cloaks.is_minimized_fallback(hwnd) {
@@ -636,6 +651,14 @@ pub(super) fn cloak_and_freeze_if_minimized(st: &mut OrchestratorState, hwnd: is
 }
 
 pub(super) fn apply_effects(st: &mut OrchestratorState, effects: Vec<StageEffect>) {
+    apply_effects_with_external_fg(st, effects, None);
+}
+
+fn apply_effects_with_external_fg(
+    st: &mut OrchestratorState,
+    effects: Vec<StageEffect>,
+    external_activated_hwnd: Option<isize>,
+) {
     let now_ms = now_epoch_ms();
     let reduce_motion = st.effective_reduce_motion();
     let dark = !read_apps_use_light_theme();
@@ -657,7 +680,17 @@ pub(super) fn apply_effects(st: &mut OrchestratorState, effects: Vec<StageEffect
                     pending.retain(|h| !hwnds.contains(h));
                 }
                 st.pending_cloak_after_frame0.retain(|(_, p, _)| !p.is_empty());
-                reveal_incoming_group_atomically(&hwnds, focus_hwnd, &mut st.cloaks, st.wal.as_ref());
+                for &h in &hwnds {
+                    st.flights.remove_hwnd(h);
+                }
+                let deferred = reveal_incoming_group_with_external_hint(
+                    &hwnds,
+                    focus_hwnd,
+                    external_activated_hwnd,
+                    &mut st.cloaks,
+                    st.wal.as_ref(),
+                );
+                schedule_deferred_external_restores(st, deferred);
                 for &h in &hwnds {
                     st.wgc.unfreeze_thumbnail(h);
                 }
@@ -732,11 +765,15 @@ fn execute_begin_flight(
     dark: bool,
     reduce_transparency: bool,
 ) {
-    let mut all_flight = incoming_hwnds.to_vec();
-    all_flight.extend_from_slice(outgoing_hwnds);
     st.engine.mark_transition_started(monitor, now_ms);
-    st.engine
-        .mark_self_mutation_for(&all_flight, now_ms, STAGE_FLIGHT_START_GUARD_MS);
+    if !incoming_hwnds.is_empty() {
+        st.engine
+            .mark_self_mutation_for(incoming_hwnds, now_ms, STAGE_FLIGHT_START_GUARD_MS);
+    }
+    if !outgoing_hwnds.is_empty() {
+        st.engine
+            .mark_self_mutation_for(outgoing_hwnds, now_ms, STAGE_FLIGHT_INTERRUPT_GUARD_MS);
+    }
 
     let mut policies = HashMap::new();
     for &h in incoming_hwnds {
@@ -875,6 +912,16 @@ fn handle_overlay_yield_changed(
     st.fullscreen_monitor_rects = fullscreen_monitor_rects;
     refresh_live_fullscreen_state(st, Instant::now());
 
+    let decision = resolve_overlay_yield_zorder_transition(YieldExitZOrderInput {
+        was_yielded,
+        next_yielded: screenshot_yielded,
+        global_yielded: shell_compositor::is_shell_overlay_screenshot_yielded(),
+        pending_restore: st.overlays.pending_zorder_restore_after_yield,
+        any_visible_sidebar_missing_topmost: !screenshot_yielded
+            && st.overlays.any_visible_sidebar_missing_topmost(),
+    });
+    st.overlays.pending_zorder_restore_after_yield = decision.next_pending_restore;
+
     if screenshot_yielded {
         let mons: Vec<String> = st.topo.iter().map(|t| t.device.clone()).collect();
         for mon in mons {
@@ -886,38 +933,13 @@ fn handle_overlay_yield_changed(
         if !was_yielded || fs_changed {
             st.mark_all_monitors_dirty();
         }
-    } else if was_yielded {
+    } else if decision.should_restore_now {
         let anchors = st.handle.shell_anchors();
         st.overlays.restore_all_zorder_below_shell(&anchors);
         st.mark_all_monitors_dirty();
     } else if fs_changed {
         st.mark_all_monitors_dirty();
     }
-}
-
-/// Fallback delay (`16 ms`, matching v0.2.6) when Frame 0 did not synchronously render during
-/// `execute_begin_flight` before cloaking outgoing real windows.
-const FRAME0_CLOAK_DELAY: Duration = Duration::from_millis(16);
-
-pub(super) fn drain_pending_cloaks_after_frame0(st: &mut OrchestratorState, now: Instant) {
-    if st.pending_cloak_after_frame0.is_empty() {
-        return;
-    }
-    let mut keep = Vec::new();
-    let items = std::mem::take(&mut st.pending_cloak_after_frame0);
-    for (mon, hwnds, armed_at) in items {
-        if now.saturating_duration_since(armed_at) >= FRAME0_CLOAK_DELAY {
-            for h in hwnds {
-                if !st.engine.is_hwnd_in_active_stage(h) {
-                    let _ = cloak_and_freeze_if_minimized(st, h);
-                }
-            }
-            st.mark_monitor_dirty(&mon);
-        } else {
-            keep.push((mon, hwnds, armed_at));
-        }
-    }
-    st.pending_cloak_after_frame0 = keep;
 }
 
 pub(super) fn process_wake_collapse_deadlines(st: &mut OrchestratorState, now: Instant) {
@@ -951,33 +973,4 @@ pub(super) fn process_wake_collapse_deadlines(st: &mut OrchestratorState, now: I
         st.wake_expanded.insert(mon.clone(), false);
         st.mark_monitor_dirty(&mon);
     }
-}
-
-/// Cleanly restores all cloaked windows, releases persistent `MinAnimate` suppression, and tears
-/// down overlays/WGC streams when the `T4` orchestrator thread exits.
-pub(super) fn teardown_orchestrator(st: &mut OrchestratorState) {
-    st.drag_visuals.external = None;
-    st.last_drag_sample_at = None;
-    st.wgc_resume_after = None;
-    st.pending_post_drag_wgc_hwnd = None;
-    st.post_drag_cloak_grace.clear();
-    st.pending_cloak_after_frame0.clear();
-    shell_compositor::set_shell_overlay_topmost_drag_paused(false);
-    st.bus.set_stage_enabled(false);
-    st.bus.set_wgc_drag_paused(false);
-    st.bus.set_screenshot_yielded(false);
-    let eff = st.engine.disable_all();
-    apply_effects(st, eff);
-    let lingering = st.cloaks.cloaked_hwnds();
-    if !lingering.is_empty() {
-        reveal_incoming_group_atomically(&lingering, None, &mut st.cloaks, st.wal.as_ref());
-    }
-    st.min_animate.release();
-    st.handle.publish_stage_animating(false);
-    st.proc_watch.clear_all();
-    if st.overlays.hide_all(&st.gpu) {
-        st.gpu.commit_dcomp();
-    }
-    st.thumb_backfill.clear();
-    st.wgc.close_all();
 }

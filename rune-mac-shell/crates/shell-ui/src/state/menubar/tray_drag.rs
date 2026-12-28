@@ -47,11 +47,7 @@ impl MenuBarState {
             !self.tray_expanded && expand_progress <= 0.0 && !peek_items.is_empty() && peek_progress > 0.0;
 
         let has_chevron = !self.tray_items.is_empty()
-            && (!collapsible.is_empty()
-                || self.tray_expanded
-                || expand_progress > 0.0
-                || auto_peek_active
-                || self.tray_zones_explicit);
+            && (!collapsible.is_empty() || auto_peek_active);
         let (base_geom, slot_rel_x) = if auto_peek_active {
             let geom = compute_dual_zone_tray_geometry_ex(
                 0.0,

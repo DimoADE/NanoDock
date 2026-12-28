@@ -80,8 +80,7 @@ pub fn compute_dual_zone_tray_geometry_avoiding_island(
         0.0
     };
     let p = if dragging && raw_p <= 0.0 { 1.0 } else { raw_p };
-    let expanded_or_dragging = dragging || p > 0.0;
-    let reserve_empty = allow_empty_drop_zones && expanded_or_dragging;
+    let reserve_empty = allow_empty_drop_zones && dragging;
 
     // 1. Lay out Pinned items right-to-left (index `pinned_count - 1` down to `0`).
     let mut pinned = vec![[0.0; 4]; pinned_count];
@@ -419,5 +418,109 @@ mod tests {
         let split = split_tray_for_icon_collection(400.0, 4, 0, false, 0.0, 1.0, true);
         assert!(!split.show_collection_btn);
         assert_eq!(split.total_overflow_count(), 0);
+    }
+
+    #[test]
+    fn skip_island_expanded_idle_omits_empty_drop_zones_and_orphan_divider() {
+        let island = [-300.0_f32, -120.0_f32];
+
+        // 1. Expanded at rest with empty collapsible zone: no 22 DIP placeholder, no orphan divider.
+        let collapsed = compute_dual_zone_tray_geometry_avoiding_island(
+            0.0,
+            4,
+            0,
+            false,
+            0.0,
+            1.0,
+            false,
+            true,
+            Some(island),
+        );
+        let expanded_empty_c = compute_dual_zone_tray_geometry_avoiding_island(
+            0.0,
+            4,
+            0,
+            false,
+            1.0,
+            1.0,
+            false,
+            true,
+            Some(island),
+        );
+        assert!(expanded_empty_c.empty_collapsible_zone.is_none());
+        assert!(expanded_empty_c.empty_pinned_zone.is_none());
+        assert!(expanded_empty_c.divider.is_none());
+        assert_eq!(expanded_empty_c.viewport_w, 0.0);
+        assert!((expanded_empty_c.total_w() - collapsed.total_w()).abs() < 1e-5);
+
+        // 2. Expanded at rest with empty pinned zone: no 22 DIP empty pinned box.
+        let expanded_empty_p = compute_dual_zone_tray_geometry_avoiding_island(
+            0.0,
+            0,
+            3,
+            true,
+            1.0,
+            1.0,
+            false,
+            true,
+            Some(island),
+        );
+        assert!(expanded_empty_p.empty_pinned_zone.is_none());
+        assert!(expanded_empty_p.empty_collapsible_zone.is_none());
+        assert!(expanded_empty_p.pinned_left_edge.abs() < 1e-5);
+        assert_eq!(expanded_empty_p.overflow.len(), 3);
+    }
+
+    #[test]
+    fn skip_island_dragging_reserves_22dip_empty_drop_zones_avoiding_island() {
+        let island = [-300.0_f32, -120.0_f32];
+
+        // 1. Dragging with empty collapsible zone reserves 22 DIP target + divider cleanly avoiding island.
+        for progress in [0.0_f32, 1.0_f32] {
+            let geom = compute_dual_zone_tray_geometry_avoiding_island(
+                0.0,
+                4,
+                0,
+                true,
+                progress,
+                1.0,
+                true,
+                true,
+                Some(island),
+            );
+            let empty_c = geom
+                .empty_collapsible_zone
+                .expect("dragging with 0 collapsible must reserve empty drop zone");
+            assert!((empty_c[2] - MENUBAR_TRAY_EMPTY_DROP_ZONE_W_DIP).abs() < 1e-5);
+            assert!(!rects_overlap_span(empty_c, island));
+            assert!(geom.empty_pinned_zone.is_none());
+            let div = geom.divider.expect("dragging must show divider");
+            assert!(!rects_overlap_span(div, island));
+            assert!(empty_c[0] + empty_c[2] <= div[0] + 1e-3);
+        }
+
+        // 2. Dragging with empty pinned zone reserves 22 DIP target + divider cleanly avoiding island.
+        for progress in [0.0_f32, 1.0_f32] {
+            let geom = compute_dual_zone_tray_geometry_avoiding_island(
+                0.0,
+                0,
+                3,
+                true,
+                progress,
+                1.0,
+                true,
+                true,
+                Some(island),
+            );
+            let empty_p = geom
+                .empty_pinned_zone
+                .expect("dragging with 0 pinned must reserve empty drop zone");
+            assert!((empty_p[2] - MENUBAR_TRAY_EMPTY_DROP_ZONE_W_DIP).abs() < 1e-5);
+            assert!(!rects_overlap_span(empty_p, island));
+            assert!(geom.empty_collapsible_zone.is_none());
+            let div = geom.divider.expect("dragging must show divider");
+            assert!(!rects_overlap_span(div, island));
+            assert!(div[0] + div[2] <= empty_p[0] + 1e-3);
+        }
     }
 }

@@ -21,7 +21,7 @@ pub(super) mod archive_pages;
 #[path = "files_pages.rs"]
 pub(super) mod files_pages;
 #[path = "island_pages.rs"]
-pub(super) mod island_pages;
+pub(crate) mod island_pages;
 #[path = "search_pages.rs"]
 pub(super) mod search_pages;
 #[path = "stage_pages.rs"]

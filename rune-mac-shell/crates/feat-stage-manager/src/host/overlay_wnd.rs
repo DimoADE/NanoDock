@@ -106,6 +106,54 @@ pub(super) fn should_refresh_sidebar_zorder_in_render_frame(check: SidebarZOrder
         && (check.next_mode == SidebarWindowMode::WakeStrip || check.prev_mode != check.next_mode)
 }
 
+/// Snapshot inputs for [`resolve_overlay_yield_zorder_transition`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct YieldExitZOrderInput {
+    pub(super) was_yielded: bool,
+    pub(super) next_yielded: bool,
+    pub(super) global_yielded: bool,
+    pub(super) pending_restore: bool,
+    pub(super) any_visible_sidebar_missing_topmost: bool,
+}
+
+/// Pure decision produced by [`resolve_overlay_yield_zorder_transition`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct YieldExitZOrderDecision {
+    pub(super) next_pending_restore: bool,
+    pub(super) should_restore_now: bool,
+}
+
+/// Resolves Z-order restoration across cross-thread `OverlayYieldChanged` races.
+///
+/// When `status_poller` delivers `screenshot_yielded = false` before `autohide_poller` clears
+/// the global `OVERLAY_SCREENSHOT_YIELDED` flag, restoration is deferred via
+/// `next_pending_restore = true` instead of being swallowed, then executed once the global
+/// flag clears (or whenever any visible sidebar is missing `WS_EX_TOPMOST`).
+#[inline]
+pub(super) fn resolve_overlay_yield_zorder_transition(
+    input: YieldExitZOrderInput,
+) -> YieldExitZOrderDecision {
+    if input.next_yielded {
+        return YieldExitZOrderDecision {
+            next_pending_restore: false,
+            should_restore_now: false,
+        };
+    }
+    let needs_restore =
+        input.was_yielded || input.pending_restore || input.any_visible_sidebar_missing_topmost;
+    if input.global_yielded {
+        YieldExitZOrderDecision {
+            next_pending_restore: needs_restore,
+            should_restore_now: false,
+        }
+    } else {
+        YieldExitZOrderDecision {
+            next_pending_restore: false,
+            should_restore_now: needs_restore,
+        }
+    }
+}
+
 /// Compact per-monitor Stage Manager sidebar window (`184 DIP` expanded or `14×160 DIP` strip).
 pub(super) struct StageSidebarWindow {
     pub(super) hwnd: HWND,
@@ -206,6 +254,11 @@ impl StageSidebarWindow {
     #[inline]
     pub(super) fn is_visible_expanded(&self) -> bool {
         self.visible && self.last_mode == SidebarWindowMode::Expanded
+    }
+
+    #[inline]
+    pub(super) fn is_visible_missing_topmost(&self) -> bool {
+        self.visible && !hwnd_has_topmost_ex_style(self.hwnd)
     }
 
     #[inline]
@@ -483,6 +536,7 @@ impl Drop for StageSidebarWindow {
 pub(super) struct OverlayHostSet {
     pub(super) sidebars: HashMap<String, StageSidebarWindow>,
     pub(super) flights: HashMap<String, StageFlightCanvasWindow>,
+    pub(super) pending_zorder_restore_after_yield: bool,
 }
 
 impl OverlayHostSet {
@@ -490,6 +544,7 @@ impl OverlayHostSet {
         Self {
             sidebars: HashMap::new(),
             flights: HashMap::new(),
+            pending_zorder_restore_after_yield: false,
         }
     }
 
@@ -501,6 +556,7 @@ impl OverlayHostSet {
     pub(super) fn clear_all(&mut self) {
         self.sidebars.clear();
         self.flights.clear();
+        self.pending_zorder_restore_after_yield = false;
     }
 
     pub(super) fn shrink_idle_flights(
@@ -539,7 +595,14 @@ impl OverlayHostSet {
                 dcomp_changed = true;
             }
         }
+        self.pending_zorder_restore_after_yield = false;
         dcomp_changed
+    }
+
+    pub(super) fn any_visible_sidebar_missing_topmost(&self) -> bool {
+        self.sidebars
+            .values()
+            .any(StageSidebarWindow::is_visible_missing_topmost)
     }
 
     pub(super) fn demote_all_below_screenshot(&self, non_topmost_target: Option<isize>) {

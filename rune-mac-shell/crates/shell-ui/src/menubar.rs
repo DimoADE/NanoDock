@@ -602,11 +602,8 @@ pub fn menubar_view(s: &MenuBarState, cx: &mut Cx<MenuBarState>) -> El {
     };
     let has_overflow_chevron = tray_len > 0
         && (!collapsible_items.is_empty()
-            || s.tray_expanded
-            || tray_progress > 0.0
             || auto_peek_active
-            || active_drag_session.is_some()
-            || s.tray_zones_explicit);
+            || active_drag_session.is_some());
     let status_cluster_w = (if s.battery_percent.is_some() {
         MENUBAR_STATUS_CLUSTER_WITH_BATTERY_W_DIP
     } else {

@@ -304,8 +304,18 @@ pub struct NanoIslandPreferences {
     pub auto_hide_delay_secs: u32,
     /// Hide the island when a fullscreen application covers its monitor (`true`).
     pub hide_in_fullscreen: bool,
-    /// Hide the island when a foreground window is maximized (`false`).
+    /// Legacy blanket maximized avoidance switch (retired; retained for serde compatibility).
     pub hide_when_maximized: bool,
+    /// Enable shielding NanoIsland completely (no trigger strip) when a matched app or
+    /// auto-detected game is fullscreen or maximized (`false` by default).
+    #[serde(default)]
+    pub shield_apps_enabled: bool,
+    /// User-added process names shielded when fullscreen or maximized (deduplicated, max 128).
+    #[serde(default)]
+    pub shield_apps: Vec<String>,
+    /// Auto-detected game process names explicitly dismissed from shielding (deduplicated, max 128).
+    #[serde(default)]
+    pub shield_ignored_games: Vec<String>,
     /// Enable the liquid metaball bridge animation between island capsules (`true`).
     pub enable_liquid_bridge: bool,
     // Built-in activities & plugins
@@ -497,6 +507,9 @@ impl Default for NanoIslandPreferences {
             auto_hide_delay_secs: 5,
             hide_in_fullscreen: true,
             hide_when_maximized: false,
+            shield_apps_enabled: false,
+            shield_apps: Vec::new(),
+            shield_ignored_games: Vec::new(),
             enable_liquid_bridge: true,
             show_media_lyrics: true,
             show_network_speed: true,
@@ -705,6 +718,14 @@ impl NanoIslandPreferences {
         self.auto_hide_delay_secs = self
             .auto_hide_delay_secs
             .clamp(MIN_ISLAND_AUTO_HIDE_DELAY_SECS, MAX_ISLAND_AUTO_HIDE_DELAY_SECS);
+        crate::island_policy::normalize_shield_exe_list(
+            &mut self.shield_apps,
+            crate::island_policy::MAX_ISLAND_SHIELD_APPS,
+        );
+        crate::island_policy::normalize_shield_exe_list(
+            &mut self.shield_ignored_games,
+            crate::island_policy::MAX_ISLAND_SHIELD_IGNORED_GAMES,
+        );
 
         let mut seen_mounted = HashSet::new();
         self.mounted_plugins.retain_mut(|id| {

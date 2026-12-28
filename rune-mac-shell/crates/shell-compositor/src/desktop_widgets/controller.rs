@@ -6,7 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
     DwmSetWindowAttribute,
@@ -16,15 +16,16 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT, IsWindow, LWA_ALPHA,
-    MA_NOACTIVATE, PostMessageW, SW_HIDE, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, IsWindow,
+    LWA_ALPHA, MA_NOACTIVATE, PostMessageW, SW_HIDE, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS,
     WM_CANCELMODE, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_WINDOWPOSCHANGING, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    WM_RBUTTONUP, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_BORDER, WS_CAPTION, WS_DLGFRAME,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WS_VISIBLE,
 };
 
 use crate::backdrop::{
@@ -491,6 +492,36 @@ unsafe fn desktop_widgets_subclass_proc_inner(
             // SAFETY: Forward to next subclass/default proc.
             unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) }
         }
+        WM_WINDOWPOSCHANGED => {
+            if dw_ref_data != 0 {
+                let wp = lparam.0 as *const WINDOWPOS;
+                if !wp.is_null() {
+                    // SAFETY: `lparam` points to a valid `WINDOWPOS` for the duration of `WM_WINDOWPOSCHANGED`.
+                    let pos = unsafe { *wp };
+                    let moved = (pos.flags.0 & SWP_NOMOVE.0) == 0;
+                    let sized = (pos.flags.0 & SWP_NOSIZE.0) == 0;
+                    if moved || sized {
+                        let live_rect = if moved && sized && pos.cx > 0 && pos.cy > 0 {
+                            Some(RectPx::new(pos.x, pos.y, pos.x + pos.cx, pos.y + pos.cy))
+                        } else {
+                            let mut rc = RECT::default();
+                            // SAFETY: `hwnd` is a live window receiving `WM_WINDOWPOSCHANGED`.
+                            (unsafe { GetWindowRect(hwnd, &raw mut rc).is_ok() }
+                                && rc.right > rc.left
+                                && rc.bottom > rc.top)
+                                .then_some(RectPx::new(rc.left, rc.top, rc.right, rc.bottom))
+                        };
+                        if let Some(r) = live_rect {
+                            // SAFETY: `dw_ref_data` holds a live `Arc::into_raw` pointer owned by this subclass.
+                            let st = unsafe { &*(dw_ref_data as *const DesktopWidgetsSubclassState) };
+                            st.wake.set_live_rect_px(Some(r));
+                        }
+                    }
+                }
+            }
+            // SAFETY: Forward to next subclass/winit proc so `WM_SIZE`/`WM_MOVE` run after `live_rect_px` is updated.
+            unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) }
+        }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_CANCELMODE
         | WM_CAPTURECHANGED => {
@@ -676,16 +707,38 @@ impl DesktopWidgetsSurfaceController {
                 || zorder_dirty
                 || !self.visible
                 || is_desktop_widgets_zorder_misplaced(self.hwnd);
-            if !self.visible || self.last_rect_px != Some(t.rect_px) || check_z {
+            let prev_rect = self.last_rect_px;
+            if !self.visible || prev_rect != Some(t.rect_px) || check_z {
                 let insert_after = if check_z {
                     resolve_zorder_insert_after(self.hwnd)
                 } else {
                     None
                 };
                 show_desktop_widgets_window(self.hwnd, t.rect_px, insert_after)?;
+                if self.visible
+                    && let Some(old_rect) = prev_rect
+                    && (old_rect.left != t.rect_px.left || old_rect.top != t.rect_px.top)
+                    && !self.reduce_transparency
+                    && !self.scratch_backdrop_regions.is_empty()
+                    && let Some(bd) = self.backdrop.as_mut()
+                {
+                    let scale = self.dpi_scale.max(0.5);
+                    let dx_dip = (old_rect.left - t.rect_px.left) as f32 / scale;
+                    let dy_dip = (old_rect.top - t.rect_px.top) as f32 / scale;
+                    for reg in &mut self.scratch_backdrop_regions {
+                        reg.x += dx_dip;
+                        reg.y += dy_dip;
+                    }
+                    let _ = bd.update_regions_with_smoothing(
+                        &self.scratch_backdrop_regions,
+                        scale,
+                        FIGMA_CORNER_SMOOTHING_DEFAULT,
+                    );
+                }
                 self.last_rect_px = Some(t.rect_px);
                 self.visible = true;
             }
+            self.subclass.state.wake.set_live_rect_px(Some(t.rect_px));
             self.subclass
                 .state
                 .wake
@@ -788,6 +841,7 @@ impl DesktopWidgetsSurfaceController {
             self.last_hit_rects_px.clear();
         }
         self.visible = false;
+        self.subclass.state.wake.set_live_rect_px(None);
         self.subclass.state.wake.set_surface_bounds_visible(false, 0, 0);
         self.subclass.state.wake.clear_pressed_buttons();
         self.subclass.state.wake.set_click_through_forced(true);

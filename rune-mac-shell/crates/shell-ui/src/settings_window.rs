@@ -26,6 +26,7 @@ mod search;
 mod shortcuts;
 
 pub use archive_prompt::ArchiveRecommendPrompt;
+pub use nav::{window_frame, window_frame_with_controls};
 pub use shortcuts::{
     RadialOptionData, ShortcutControlData, ShortcutStatus, handle_recording_key,
     key_event_to_chord, middle_hold_token_text, sector_direction_badge,
@@ -112,6 +113,11 @@ pub enum Change {
     DropRadialApps(Vec<std::path::PathBuf>),
     ToggleMonitorRule(String, bool),
     RemoveMonitorRule(String),
+    RemoveIslandShieldApp {
+        exe_name: String,
+        auto_detected: bool,
+    },
+    DropIslandShieldApps(Vec<std::path::PathBuf>),
     ArchiveEnableAndReplace,
     ArchiveDismissRecommendation,
     SaveComponents(crate::onboarding::OnboardingSelection),
@@ -154,6 +160,12 @@ pub enum Control {
         process_name: String,
         action_summary: String,
         enabled: bool,
+    },
+    ShieldApp {
+        title: String,
+        subtitle: String,
+        exe_name: String,
+        auto_detected: bool,
     },
 }
 
@@ -377,6 +389,12 @@ impl SettingsState {
                 }
             };
             row = row.subtitle(caption);
+        } else if label == Label::IslandShieldAppsEnabled {
+            row = row.subtitle(match locale {
+                UiLocale::ZhCn => "开启后生效；自动识别已安装与运行中的游戏，也可手动添加其他应用",
+                UiLocale::ZhTw | UiLocale::ZhHk => "開啟後生效；自動識別已安裝與執行中的遊戲，也可手動新增其他應用程式",
+                UiLocale::EnUs => "Active when enabled; auto-detects installed & running games, or add apps below",
+            });
         }
         match control {
             Control::Switch(on) => {
@@ -455,6 +473,14 @@ impl SettingsState {
             } => {
                 return self.process_rule_row(process_name, action_summary, *enabled, theme, key);
             }
+            Control::ShieldApp {
+                title,
+                subtitle,
+                exe_name,
+                auto_detected,
+            } => {
+                return self.shield_app_row(title, subtitle, exe_name, *auto_detected, theme, key);
+            }
             extra => return self.extra_row(label, extra, theme, key, layer),
         }
         row.key(key)
@@ -525,7 +551,8 @@ impl SettingsState {
             | Control::Stops(..)
             | Control::Command
             | Control::Detail(_)
-            | Control::ProcessRule { .. } => unreachable!(),
+            | Control::ProcessRule { .. }
+            | Control::ShieldApp { .. } => unreachable!(),
             Control::Stack(path, selected, labels) => {
                 let path = path.clone();
                 let options = labels.map(|item| item.text(locale));
@@ -673,6 +700,39 @@ impl SettingsState {
             .key(key)
     }
 
+    fn shield_app_row(
+        &self,
+        title: &str,
+        subtitle: &str,
+        exe_name: &str,
+        auto_detected: bool,
+        theme: &MacTheme,
+        key: String,
+    ) -> MacFormRow {
+        let remove_exe = exe_name.to_owned();
+        let remove_label = Remove.text(self.data.locale);
+        let trailing = rune::row()
+            .key(format!("{key}-remove"))
+            .role("button")
+            .label(format!("{remove_label} · {title}"))
+            .size(26., 26.)
+            .radius(7.)
+            .center()
+            .hover(theme.palette().label_primary.alpha(0.10))
+            .hit()
+            .on_press(move |s: &mut Self| {
+                s.send(Change::RemoveIslandShieldApp {
+                    exe_name: remove_exe.clone(),
+                    auto_detected,
+                })
+            })
+            .child(rune::icon(&MacIcon::TRASH, 13.).color(theme.palette().label_secondary));
+        MacFormRow::new(title.to_owned())
+            .subtitle(subtitle.to_owned())
+            .trailing(trailing)
+            .key(key)
+    }
+
     fn dock_menu_row(
         &self,
         entry: DockMenuEntry,
@@ -789,6 +849,10 @@ fn build_standard_page_content(
         viewport = viewport.on_drop_files(|s: &mut SettingsState, paths, _| {
             s.send(Change::DropRadialApps(paths.to_vec()))
         });
+    } else if page == PAGE_ISLAND_GENERAL {
+        viewport = viewport.on_drop_files(|s: &mut SettingsState, paths, _| {
+            s.send(Change::DropIslandShieldApps(paths.to_vec()))
+        });
     }
     // Keep the bottom inset inside the measured scroll content.
     let mut content = col().w_full().padding(22.).gap(16.);
@@ -903,51 +967,6 @@ pub fn view(s: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     }
     window_frame_with_controls(chrome, win_controls, layer, &theme)
         .on_key_preview(shortcuts::handle_recording_key)
-}
-
-fn window_outline(theme: &MacTheme) -> El {
-    use macos_kit::tokens::sizes::WINDOW_CORNER_RADIUS_DIP;
-    let ink = if theme.dark { rune::Color::WHITE } else { rune::Color::BLACK };
-    let opacity = if theme.high_contrast { 0.42 } else if theme.dark { 0.24 } else { 0.20 };
-    rune::el()
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .radius(WINDOW_CORNER_RADIUS_DIP)
-        .continuous_corners()
-        .border(1.0, ink.alpha(opacity))
-        .inert()
-        .a11y_hidden()
-}
-
-pub fn window_frame(chrome: El, layer: Vec<El>, theme: &MacTheme) -> El {
-    use macos_kit::tokens::sizes::WINDOW_CORNER_RADIUS_DIP;
-    rune::el()
-        .w_full()
-        .h_full()
-        .continuous_corners()
-        .clip_rounded(WINDOW_CORNER_RADIUS_DIP)
-        .child(chrome)
-        .children(layer)
-        .child(window_outline(theme))
-}
-
-pub fn window_frame_with_controls(
-    chrome: El,
-    controls: El,
-    layer: Vec<El>,
-    theme: &MacTheme,
-) -> El {
-    use macos_kit::tokens::sizes::WINDOW_CORNER_RADIUS_DIP;
-    rune::el()
-        .w_full()
-        .h_full()
-        .continuous_corners()
-        .clip_rounded(WINDOW_CORNER_RADIUS_DIP)
-        .child(chrome)
-        .child(controls)
-        .children(layer)
-        .child(window_outline(theme))
 }
 
 #[cfg(test)]

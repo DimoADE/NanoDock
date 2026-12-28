@@ -16,6 +16,7 @@ use crate::plugin_registry::{IslandPluginRegistry, IslandSnapshotCache};
 use crate::ui::{IslandMediaActivity, IslandSystemHudActivity, NanoIslandState};
 
 use super::bridge_api::{IslandHostBridge, IslandMediaSnapshot};
+use super::config::IslandEcologySnapshot;
 use super::controller::NanoIslandController;
 use super::cursor_hit::{CursorFastEval, IslandCursorHitCache};
 use super::module_hub::IslandModuleHub;
@@ -30,7 +31,7 @@ pub(super) fn coalesce_pending<T>(slot: &Mutex<Option<T>>, value: T) -> bool {
         .unwrap_or(false)
 }
 
-type PendingEcologyBatch = (Vec<isize>, Vec<isize>);
+type PendingEcologyBatch = IslandEcologySnapshot;
 type PendingCursorTick = (Option<(i32, i32)>, bool, u64);
 
 /// Strongly-typed Layer 3 host handle coordinating [`NanoIslandController`] and
@@ -297,9 +298,13 @@ impl IslandHostHandle {
         let ctrl_arc = Arc::clone(&self.controller);
         let host_ui = Arc::clone(&self.host);
         self.host.run_on_ui_thread(Box::new(move || {
-            if let Ok(mut ctrl) = ctrl_arc.lock() {
-                ctrl.on_display_topology_changed(&host_ui, &weak);
-            }
+            let (handle_opt, op) = if let Ok(mut ctrl) = ctrl_arc.lock() {
+                let op = ctrl.on_display_topology_changed(&host_ui, &weak);
+                (ctrl.app_handle_clone(), op)
+            } else {
+                (None, MainWindowOp::None)
+            };
+            op.apply(handle_opt.as_ref());
         }));
     }
 
@@ -308,9 +313,13 @@ impl IslandHostHandle {
         let ctrl_arc = Arc::clone(&self.controller);
         let host_ui = Arc::clone(&self.host);
         self.host.run_on_ui_thread(Box::new(move || {
-            if let Ok(mut ctrl) = ctrl_arc.lock() {
-                ctrl.on_cursor_monitor_changed(host_ui.as_ref());
-            }
+            let (handle_opt, op) = if let Ok(mut ctrl) = ctrl_arc.lock() {
+                let op = ctrl.on_cursor_monitor_changed(host_ui.as_ref());
+                (ctrl.app_handle_clone(), op)
+            } else {
+                (None, MainWindowOp::None)
+            };
+            op.apply(handle_opt.as_ref());
         }));
     }
 
@@ -420,20 +429,17 @@ impl IslandHostHandle {
         }));
     }
 
-    /// Propagates live fullscreen & maximized monitor lists to NanoIsland avoidance policy.
-    pub fn sync_ecology(&self, fullscreen_monitors: &[isize], maximized_monitors: &[isize]) {
-        if coalesce_pending(
-            &self.pending_ecology,
-            (fullscreen_monitors.to_vec(), maximized_monitors.to_vec()),
-        ) {
+    /// Propagates live fullscreen, maximized, and covering-app state to NanoIsland avoidance policy.
+    pub fn sync_ecology(&self, ecology: IslandEcologySnapshot) {
+        if coalesce_pending(&self.pending_ecology, ecology) {
             let ctrl_arc = Arc::clone(&self.controller);
             let pending_ecology = Arc::clone(&self.pending_ecology);
             let host_ui = Arc::clone(&self.host);
             self.host.run_on_ui_thread(Box::new(move || {
                 let latest = pending_ecology.lock().ok().and_then(|mut g| g.take());
-                if let Some((fs, mx)) = latest {
+                if let Some(ecology) = latest {
                     let (handle_opt, op) = if let Ok(mut ctrl) = ctrl_arc.lock() {
-                        let op = ctrl.sync_ecology_state(&fs, &mx, host_ui.as_ref());
+                        let op = ctrl.sync_ecology_state(ecology, host_ui.as_ref());
                         (ctrl.app_handle_clone(), op)
                     } else {
                         (None, MainWindowOp::None)

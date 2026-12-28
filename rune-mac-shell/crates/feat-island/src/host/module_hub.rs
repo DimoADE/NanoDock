@@ -637,6 +637,7 @@ impl IslandModuleHub {
     }
 
     /// Returns `true` when an unexpired alert should pierce fullscreen/maximized auto-avoidance.
+    #[cfg(test)]
     pub(crate) fn has_piercing_alert(&self) -> bool {
         self.expire_active_alert_if_due();
         self.collect_service_alerts();

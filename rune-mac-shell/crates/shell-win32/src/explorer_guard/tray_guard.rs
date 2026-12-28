@@ -80,6 +80,35 @@ pub(crate) fn with_native_tray_borrow<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+#[inline]
+const fn should_hide_overflow_flyout(
+    is_null: bool,
+    is_own_process: bool,
+    is_visible: bool,
+) -> bool {
+    !is_null && !is_own_process && is_visible
+}
+
+/// Dismisses Explorer's Win11 NotifyIcon overflow flyout (`TopLevelWindowForOverflowXamlIsland`)
+/// if visible. Does not cloak or register it in `RESTORE_REGISTRY` so exit/restore never pops the
+/// transient flyout open. Returns `true` when a visible overflow flyout was hidden.
+fn hide_native_tray_overflow_flyout_if_visible() -> bool {
+    unsafe {
+        let Ok(overflow) = FindWindowW(w!("TopLevelWindowForOverflowXamlIsland"), PCWSTR::null())
+        else {
+            return false;
+        };
+        let is_null = overflow.0.is_null();
+        let own_proc = !is_null && is_own_process_hwnd(overflow);
+        let visible = !is_null && !own_proc && IsWindowVisible(overflow).as_bool();
+        if !should_hide_overflow_flyout(is_null, own_proc, visible) {
+            return false;
+        }
+        let _ = ShowWindow(overflow, SW_HIDE);
+        true
+    }
+}
+
 /// Synchronously hides every native taskbar (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`) and the
 /// NotifyIcon overflow flyout, regardless of any active borrow. No-op while the guard is inactive.
 pub(crate) fn hide_native_trays_now() {
@@ -94,20 +123,13 @@ pub(crate) fn hide_native_trays_now() {
             cloak_tray_window(hwnd);
             if unsafe { IsWindowVisible(hwnd).as_bool() } {
                 let outcome = hide_tray_window_async(hwnd);
-                if outcome.still_visible {
+                if outcome.still_visible || outcome.zorder_demote_attempted {
                     log_rehide_outcome_throttled("borrow_release", outcome);
                 }
             }
         }
     }
-    unsafe {
-        if let Ok(overflow) = FindWindowW(w!("TopLevelWindowForOverflowXamlIsland"), PCWSTR::null())
-            && !overflow.0.is_null()
-            && IsWindowVisible(overflow).as_bool()
-        {
-            let _ = ShowWindow(overflow, SW_HIDE);
-        }
-    }
+    let _ = hide_native_tray_overflow_flyout_if_visible();
     crate::tray::promote_active_tray_proxy_zorder();
 }
 static AUTOHIDE_SETTLE_SYNC: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
@@ -210,7 +232,7 @@ pub(crate) fn suppress_discovered_tray_hwnd(raw: isize) -> bool {
     record_tracked_tray_hwnd(raw);
     register_hidden_hwnd(raw);
     let outcome = hide_tray_window_async(hwnd);
-    if outcome.still_visible {
+    if outcome.still_visible || outcome.zorder_demote_attempted {
         log_rehide_outcome_throttled("discover_suppress", outcome);
         schedule_tray_guard_followup();
     }
@@ -314,7 +336,9 @@ pub fn ensure_taskbars_hidden_if_guarded() {
 }
 
 /// Immediately re-hides and cloaks every native Windows taskbar (`Shell_TrayWnd` /
-/// `Shell_SecondaryTrayWnd`) while [`ExplorerGuard`] is actively suppressing the native taskbar.
+/// `Shell_SecondaryTrayWnd`) and any visible Win11 overflow flyout
+/// (`TopLevelWindowForOverflowXamlIsland`) while [`ExplorerGuard`] is actively suppressing the
+/// native taskbar.
 pub(crate) fn rehide_visible_taskbars() {
     if !HID_SHELL_WINDOWS.load(Ordering::Acquire) || is_native_tray_borrowed() {
         return;
@@ -350,6 +374,9 @@ pub(crate) fn rehide_visible_taskbars() {
                 rehid_any = true;
             }
         }
+    }
+    if hide_native_tray_overflow_flyout_if_visible() {
+        rehid_any = true;
     }
     if rehid_any {
         ensure_native_taskbar_autohide_if_lost();
@@ -961,6 +988,19 @@ impl TaskbarKeepHiddenGuard {
 impl Drop for TaskbarKeepHiddenGuard {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_hide_overflow_flyout;
+
+    #[test]
+    fn overflow_flyout_hide_predicate_guards_null_own_process_and_hidden() {
+        assert!(!should_hide_overflow_flyout(true, false, true));
+        assert!(!should_hide_overflow_flyout(false, true, true));
+        assert!(!should_hide_overflow_flyout(false, false, false));
+        assert!(should_hide_overflow_flyout(false, false, true));
     }
 }
 

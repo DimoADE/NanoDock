@@ -4,9 +4,9 @@
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use feat_island::{
-    ISLAND_FEATURE_ID, IslandFeature, IslandHostBridge, IslandHostHandle, IslandLaunchOptions,
-    IslandMediaSnapshot, IslandPluginRegistry, IslandSnapshotCache, NanoIslandController,
-    build_island_app as crate_build_island_app,
+    ISLAND_FEATURE_ID, IslandEcologySnapshot, IslandFeature, IslandHostBridge, IslandHostHandle,
+    IslandLaunchOptions, IslandMediaSnapshot, IslandPluginRegistry, IslandSnapshotCache,
+    NanoIslandController, build_island_app as crate_build_island_app,
     build_island_window_spec as crate_build_island_window_spec, register_gallery_island_ui,
     wire_callbacks_and_hooks as crate_wire_callbacks_and_hooks,
 };
@@ -279,9 +279,21 @@ pub fn on_external_foreground_changed() {
     }
 }
 
-pub fn sync_ecology(fullscreen_monitors: &[isize], maximized_monitors: &[isize]) {
+pub fn sync_ecology(
+    fullscreen_monitors: &[isize],
+    maximized_monitors: &[isize],
+    covering_apps: &[shell_win32::MonitorCoveringApp],
+    discovered_game_exes: &[String],
+    foreground_monitor: Option<isize>,
+) {
     if let Some(h) = active_island_handle() {
-        h.sync_ecology(fullscreen_monitors, maximized_monitors);
+        h.sync_ecology(IslandEcologySnapshot {
+            fullscreen_monitors: fullscreen_monitors.to_vec(),
+            maximized_monitors: maximized_monitors.to_vec(),
+            covering_apps: covering_apps.to_vec(),
+            discovered_game_exes: discovered_game_exes.to_vec(),
+            foreground_monitor,
+        });
     }
 }
 

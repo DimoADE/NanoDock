@@ -60,9 +60,15 @@ impl DesktopWidgetsController {
         snapped_y: f32,
         merge_target: Option<u64>,
     ) {
-        self.active_drag_monitor_id = None;
-        if let Some(mon_id) = self.card_monitor_id(card_id) {
+        let prev_drag_mon = self.active_drag_monitor_id.take();
+        let card_mon = self.card_monitor_id(card_id);
+        if let Some(mon_id) = card_mon {
             self.occlusion_park.clear_monitor(mon_id);
+            let has_live_surface =
+                self.app_handle.is_some() || self.secondary_surfaces.contains_key(&mon_id);
+            if !self.is_headless && has_live_surface && prev_drag_mon == Some(mon_id) {
+                self.settling_drag_monitors.insert(mon_id);
+            }
         }
         if let Some(target_id) = merge_target
             && target_id != card_id

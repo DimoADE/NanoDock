@@ -16,7 +16,7 @@ pub use controller::{
 };
 pub use wake::{
     DesktopWidgetsSurfaceTarget, DesktopWidgetsSurfaceWakeHandle, WM_APP_DESKTOP_WIDGETS_SYNC,
-    post_desktop_widgets_zorder_sync,
+    flush_desktop_widgets_paint_sync, post_desktop_widgets_zorder_sync,
 };
 pub use zorder::{
     DesktopWidgetsZOrderPlan, TopLevelZEntry, compute_desktop_widgets_zorder_plan,

@@ -231,6 +231,11 @@ pub fn init_desktop_widgets_surface(
             c.locale = bridge.locale();
             c.set_primary_monitor_id(bridge.primary_monitor_id());
             c.rebuild_views_from_layout();
+            let wake_bind = c.surface_wake();
+            let origin_bind = layout.monitor_origin_px;
+            handle.update(move |st, _| {
+                st.bind_live_surface_wake(wake_bind, origin_bind);
+            });
             c.set_app_handle(handle.clone());
             bridge.set_desktop_widgets_surface_wake(c.surface_wake());
             bridge.set_desktop_widgets_handle(handle.clone());

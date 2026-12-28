@@ -22,8 +22,9 @@ use super::bridge_api::{
     IslandHostBridge, IslandLaunchOptions, IslandMediaSnapshot, MockIslandHostBridge,
 };
 use super::config::{
-    apply_compact_oled_shift_px, is_quns_fullscreen_or_presentation, island_backdrop_style,
-    prefs_to_v2_config, should_enable_island_backdrop, should_suppress_island_for_ecology,
+    IslandEcologySnapshot, apply_compact_oled_shift_px, is_quns_fullscreen_or_presentation,
+    island_backdrop_style, prefs_to_v2_config, should_edge_hide_island_for_ecology,
+    should_enable_island_backdrop, should_suppress_island_for_ecology,
 };
 use super::controller::NanoIslandController;
 use super::detached_pool::clamp_detached_slots_for_topology;
@@ -172,27 +173,69 @@ fn backdrop_enabled_for_liquid_and_frosted_glass_without_reduce_transparency() {
 }
 
 #[test]
-fn fullscreen_maximized_quns_and_hud_dedup_policies() {
+fn fullscreen_shield_list_auto_games_and_edge_hide_policies() {
+    use nano_config::IslandDisplayMode;
+    use shell_win32::MonitorCoveringApp;
+
     let mut prefs = NanoIslandPreferences::default();
+    let empty = IslandEcologySnapshot::default();
     assert!(!should_suppress_legacy_volume_hud(&prefs));
-    assert!(should_suppress_island_for_ecology(&prefs, 1, &[], &[], 5));
+    assert!(should_suppress_island_for_ecology(&prefs, 1, &empty, 5));
 
     prefs.enabled = true;
-    prefs.hide_in_fullscreen = true;
-    prefs.hide_when_maximized = false;
+    prefs.set_display_mode(IslandDisplayMode::HideInFullscreen);
     prefs.show_system_hud = true;
     assert!(should_suppress_legacy_volume_hud(&prefs));
-    assert!(!should_suppress_island_for_ecology(&prefs, 1, &[], &[1], 5));
-    assert!(should_suppress_island_for_ecology(&prefs, 1, &[1], &[], 5));
-    assert!(!should_suppress_island_for_ecology(&prefs, 1, &[2], &[], 5));
+
+    // Shield switch OFF: neither fullscreen apps, games, nor maximized apps suppress trigger bar.
+    let fs_game = IslandEcologySnapshot {
+        fullscreen_monitors: vec![1],
+        covering_apps: vec![MonitorCoveringApp {
+            monitor_id: 1,
+            exe_name: "cs2.exe".into(),
+            class_name: "SDL_app".into(),
+            is_fullscreen: true,
+            is_maximized: false,
+            is_auto_detected_game: true,
+        }],
+        ..Default::default()
+    };
+    assert!(!should_suppress_island_for_ecology(&prefs, 1, &fs_game, 5));
+    assert!(!should_suppress_island_for_ecology(&prefs, 1, &fs_game, 3));
+    assert!(should_edge_hide_island_for_ecology(1, &fs_game, 5));
+    assert!(!should_edge_hide_island_for_ecology(2, &fs_game, 5));
+
+    // Shield switch ON: auto-detected games & user-added apps completely shield (no trigger bar)
+    // on both fullscreen and maximized windows.
+    prefs.shield_apps_enabled = true;
+    assert!(should_suppress_island_for_ecology(&prefs, 1, &fs_game, 5));
+    assert!(!should_suppress_island_for_ecology(&prefs, 2, &fs_game, 5));
+
+    // Dismissing an auto-detected game lifts shielding for that game.
+    prefs.ignore_auto_detected_shield_game("cs2.exe");
+    assert!(!should_suppress_island_for_ecology(&prefs, 1, &fs_game, 5));
+    assert!(!should_suppress_island_for_ecology(&prefs, 1, &fs_game, 3));
+
+    // User-added app shields when maximized or fullscreen, while unlisted maximized app does not.
+    let max_vlc = IslandEcologySnapshot {
+        maximized_monitors: vec![1],
+        covering_apps: vec![MonitorCoveringApp {
+            monitor_id: 1,
+            exe_name: "vlc.exe".into(),
+            class_name: "Qt5QWindowIcon".into(),
+            is_fullscreen: false,
+            is_maximized: true,
+            is_auto_detected_game: false,
+        }],
+        ..Default::default()
+    };
+    assert!(!should_suppress_island_for_ecology(&prefs, 1, &max_vlc, 5));
+    assert!(prefs.add_shield_app(r"C:\Program Files\VideoLAN\VLC\vlc.exe"));
+    assert!(should_suppress_island_for_ecology(&prefs, 1, &max_vlc, 5));
+
     assert!(is_quns_fullscreen_or_presentation(3));
     assert!(is_quns_fullscreen_or_presentation(4));
     assert!(!is_quns_fullscreen_or_presentation(5));
-    assert!(should_suppress_island_for_ecology(&prefs, 1, &[], &[], 3));
-    assert!(should_suppress_island_for_ecology(&prefs, 1, &[], &[], 4));
-
-    prefs.hide_when_maximized = true;
-    assert!(should_suppress_island_for_ecology(&prefs, 1, &[], &[1], 5));
 
     prefs.show_system_hud = false;
     assert!(!should_suppress_legacy_volume_hud(&prefs));
@@ -580,52 +623,65 @@ fn module_hub_cached_snapshot_never_blocks_and_tracks_updates() {
 }
 
 #[test]
-fn fullscreen_avoidance_wakes_immediately_on_newly_arrived_piercing_service_alert() {
+fn shield_app_suppresses_completely_while_hide_in_fullscreen_keeps_trigger_bar() {
+    use nano_config::IslandDisplayMode;
+    use shell_win32::MonitorCoveringApp;
+
     let host = build_test_host();
     let mut ctrl = NanoIslandController::new(true);
-    let prefs = NanoIslandPreferences {
+    let mut prefs = NanoIslandPreferences {
         enabled: true,
-        hide_in_fullscreen: true,
+        shield_apps_enabled: true,
         enable_mail: true,
         ..NanoIslandPreferences::default()
     };
+    prefs.set_display_mode(IslandDisplayMode::HideInFullscreen);
+    prefs.add_shield_app("vlc.exe");
     ctrl.set_test_prefs(prefs.clone());
     ctrl.active_monitor_hmon = 1;
     ctrl.module_hub().sync_preferences(&prefs);
 
-    // Suppress under fullscreen on monitor 1.
-    let _ = ctrl.sync_ecology_state(&[1], &[], host.as_ref());
-    assert!(
-        !ctrl.should_be_visible(),
-        "island must be suppressed while monitor 1 is fullscreen"
-    );
-
-    // Deliver a fresh OTP mail alert directly to MailService WITHOUT calling snapshot() first.
-    let otp_mail = concat!(
-        "From: security@github.com\r\n",
-        "Subject: GitHub verification code\r\n",
-        "\r\n",
-        "Your verification code is 654321.\r\n"
-    );
-    let _ = ctrl
-        .module_hub()
-        .mail_service()
-        .ingest_raw_message("acc1", "GitHub", 42, true, otp_mail.as_bytes());
-
-    // Piercing check + ecology re-sync must drain service alerts and immediately lift avoidance.
-    let _ = ctrl.sync_ecology_state(&[1], &[], host.as_ref());
-    assert!(
-        ctrl.module_hub().has_active_compact_alert(),
-        "newly arrived OTP mail must be collected into active_alert"
-    );
-    assert!(
-        ctrl.module_hub().has_piercing_alert(),
-        "OTP alert must pierce fullscreen avoidance"
-    );
+    // Non-shielded fullscreen browser: NOT suppressed (trigger bar remains available for HideInFullscreen).
+    let browser_fs = IslandEcologySnapshot {
+        fullscreen_monitors: vec![1],
+        covering_apps: vec![MonitorCoveringApp {
+            monitor_id: 1,
+            exe_name: "chrome.exe".into(),
+            class_name: "Chrome_WidgetWin_1".into(),
+            is_fullscreen: true,
+            is_maximized: false,
+            is_auto_detected_game: false,
+        }],
+        ..Default::default()
+    };
+    let _ = ctrl.sync_ecology_state(browser_fs, host.as_ref());
     assert!(
         ctrl.should_be_visible(),
-        "fullscreen avoidance must wake up immediately when a piercing service alert arrives"
+        "unshielded fullscreen app must collapse to trigger bar instead of suppressing surface"
     );
+
+    // Shielded app maximized on monitor 1: completely suppressed (no trigger bar).
+    let vlc_max = IslandEcologySnapshot {
+        maximized_monitors: vec![1],
+        covering_apps: vec![MonitorCoveringApp {
+            monitor_id: 1,
+            exe_name: "vlc.exe".into(),
+            class_name: "Qt5QWindowIcon".into(),
+            is_fullscreen: false,
+            is_maximized: true,
+            is_auto_detected_game: false,
+        }],
+        ..Default::default()
+    };
+    let _ = ctrl.sync_ecology_state(vlc_max, host.as_ref());
+    assert!(
+        !ctrl.should_be_visible(),
+        "shielded app must completely suppress island when maximized"
+    );
+
+    // Leaving the shielded app restores visibility immediately.
+    let _ = ctrl.sync_ecology_state(IslandEcologySnapshot::default(), host.as_ref());
+    assert!(ctrl.should_be_visible());
     ctrl.module_hub().shutdown();
 }
 
@@ -786,4 +842,167 @@ fn controller_compact_idle_shrink_reduces_hwnd_and_unshrinks_before_hover_or_exp
     ctrl.on_phase_changed(IslandPhase::Expanded, host.as_ref());
     assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
     assert_eq!(ctrl.last_window_rect_px(), Some(fixed_rect));
+}
+
+#[test]
+fn display_mode_hide_in_fullscreen_and_always_show_state_transitions() {
+    use nano_config::IslandDisplayMode;
+    use crate::ui::NanoIslandConfig;
+
+    let mut cfg = NanoIslandConfig {
+        display_mode: IslandDisplayMode::HideInFullscreen,
+        auto_hide: false,
+        auto_hide_delay_secs: 4,
+        ..NanoIslandConfig::default()
+    };
+
+    let mut st = NanoIslandState::new(cfg.clone());
+    st.reduce_motion = true;
+    assert_eq!(st.phase, IslandPhase::Compact);
+    assert!(!st.should_auto_hide_now());
+
+    // Entering fullscreen immediately collapses to HiddenEdge (edge trigger strip).
+    assert!(st.set_ecology_fullscreen_active(true));
+    assert_eq!(st.phase, IslandPhase::HiddenEdge);
+    assert!(st.should_auto_hide_now());
+
+    // Hovering trigger strip wakes to Compact; leaving re-hides after delay while still fullscreen.
+    assert!(st.wake_from_edge_proximity());
+    assert_eq!(st.phase, IslandPhase::Compact);
+    st.on_pointer_leave();
+    assert!(st.auto_hide_timer_secs.is_some());
+    let _ = st.step(4.5);
+    assert_eq!(st.phase, IslandPhase::HiddenEdge);
+
+    // Exiting fullscreen wakes back to Compact automatically.
+    assert!(st.set_ecology_fullscreen_active(false));
+    assert_eq!(st.phase, IslandPhase::Compact);
+    assert!(!st.should_auto_hide_now());
+
+    // AlwaysShow stays visible even while fullscreen is active.
+    cfg.display_mode = IslandDisplayMode::AlwaysShow;
+    cfg.hide_in_fullscreen = false;
+    st.apply_config(cfg);
+    assert!(!st.set_ecology_fullscreen_active(true));
+    assert_eq!(st.phase, IslandPhase::Compact);
+    assert!(!st.should_auto_hide_now());
+}
+
+#[test]
+fn dual_monitor_fullscreen_or_quns_on_one_display_never_hides_other_display() {
+    use nano_config::IslandDisplayMode;
+    use shell_win32::MonitorCoveringApp;
+
+    let mut prefs = NanoIslandPreferences {
+        enabled: true,
+        shield_apps_enabled: true,
+        ..NanoIslandPreferences::default()
+    };
+    prefs.set_display_mode(IslandDisplayMode::HideInFullscreen);
+    prefs.add_shield_app("vlc.exe");
+
+    // Monitor 1 has an exclusive D3D fullscreen game (quns == 3); Monitor 2 is normal desktop.
+    let eco_fs_mon1 = IslandEcologySnapshot {
+        fullscreen_monitors: vec![1],
+        covering_apps: vec![MonitorCoveringApp {
+            monitor_id: 1,
+            exe_name: "cs2.exe".into(),
+            class_name: "SDL_app".into(),
+            is_fullscreen: true,
+            is_maximized: false,
+            is_auto_detected_game: true,
+        }],
+        foreground_monitor: Some(1),
+        ..Default::default()
+    };
+    // Monitor 1 IS suppressed and edge-hidden; Monitor 2 MUST NOT be suppressed or edge-hidden,
+    // even when system-wide QUNS reports D3D fullscreen (3) or presentation mode (4).
+    assert!(should_suppress_island_for_ecology(&prefs, 1, &eco_fs_mon1, 3));
+    assert!(should_edge_hide_island_for_ecology(1, &eco_fs_mon1, 3));
+    assert!(!should_suppress_island_for_ecology(&prefs, 2, &eco_fs_mon1, 3));
+    assert!(!should_edge_hide_island_for_ecology(2, &eco_fs_mon1, 3));
+    assert!(!should_edge_hide_island_for_ecology(2, &eco_fs_mon1, 4));
+
+    // Even if fullscreen_monitors is empty (exclusive D3D missed by EnumWindows), foreground_monitor
+    // scopes QUNS strictly to Monitor 1, leaving Monitor 2 visible.
+    let eco_quns_only_mon1 = IslandEcologySnapshot {
+        foreground_monitor: Some(1),
+        ..Default::default()
+    };
+    assert!(should_suppress_island_for_ecology(&prefs, 1, &eco_quns_only_mon1, 3));
+    assert!(should_edge_hide_island_for_ecology(1, &eco_quns_only_mon1, 3));
+    assert!(!should_suppress_island_for_ecology(&prefs, 2, &eco_quns_only_mon1, 3));
+    assert!(!should_edge_hide_island_for_ecology(2, &eco_quns_only_mon1, 3));
+
+    // Controller-level Follow-Cursor transition on a real 2-monitor topology:
+    // suppressed on Monitor 1 -> cursor moves to Monitor 2 must lift suppression immediately
+    // even though should_be_visible() was false on Monitor 1!
+    let dual_topo = MonitorTopology::from_descriptors(vec![
+        DisplayDescriptor {
+            hmonitor: 1,
+            is_primary: true,
+            metrics: MonitorMetrics::from_raw(0, 0, 1920, 1080, 96),
+        },
+        DisplayDescriptor {
+            hmonitor: 2,
+            is_primary: false,
+            metrics: MonitorMetrics::from_raw(1920, 0, 3840, 1080, 96),
+        },
+    ]);
+    let mock = MockIslandHostBridge::new();
+    mock.set_topology(dual_topo);
+    let host: Arc<dyn IslandHostBridge> = Arc::new(mock);
+    let mut ctrl = NanoIslandController::new(true);
+    prefs.monitor_policy = 1;
+    ctrl.set_test_prefs(prefs.clone());
+    ctrl.active_monitor_hmon = 1;
+    let _ = ctrl.sync_ecology_state(eco_fs_mon1.clone(), host.as_ref());
+    assert!(
+        !ctrl.should_be_visible(),
+        "monitor 1 must be suppressed while shielded fullscreen game is on monitor 1"
+    );
+
+    // Simulate switching target monitor to Monitor 2 (non-fullscreen) and re-applying ecology.
+    ctrl.active_monitor_hmon = 2;
+    let _ = ctrl.apply_ecology_for_active_monitor(host.as_ref(), true);
+    assert!(
+        ctrl.should_be_visible(),
+        "moving to monitor 2 must immediately lift suppression and show island"
+    );
+    assert!(
+        !ctrl.ecology_fullscreen_active,
+        "monitor 2 has no fullscreen app so edge-hide must also clear"
+    );
+
+    // Moving back to Monitor 1 re-suppresses immediately.
+    ctrl.active_monitor_hmon = 1;
+    let _ = ctrl.apply_ecology_for_active_monitor(host.as_ref(), true);
+    assert!(!ctrl.should_be_visible());
+
+    // Primary Display Only (monitor_policy == 0): Secondary Monitor 2 fullscreen never suppresses
+    // Primary Monitor 1, even when active_monitor_hmon starts uninitialized (0).
+    let mut primary_prefs = prefs.clone();
+    primary_prefs.monitor_policy = 0;
+    ctrl.set_test_prefs(primary_prefs);
+    ctrl.active_monitor_hmon = 0;
+    let eco_fs_mon2 = IslandEcologySnapshot {
+        fullscreen_monitors: vec![2],
+        covering_apps: vec![MonitorCoveringApp {
+            monitor_id: 2,
+            exe_name: "cs2.exe".into(),
+            class_name: "SDL_app".into(),
+            is_fullscreen: true,
+            is_maximized: false,
+            is_auto_detected_game: true,
+        }],
+        foreground_monitor: Some(2),
+        ..Default::default()
+    };
+    let _ = ctrl.sync_ecology_state(eco_fs_mon2, host.as_ref());
+    assert_eq!(ctrl.active_monitor_hmon, 1);
+    assert!(
+        ctrl.should_be_visible(),
+        "fullscreen on secondary monitor 2 must never hide island on primary monitor 1"
+    );
+    ctrl.module_hub().shutdown();
 }

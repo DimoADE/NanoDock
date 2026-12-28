@@ -588,7 +588,7 @@ impl PendingDpiSlot {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct AtomicOptionalRectPx {
+pub(crate) struct AtomicOptionalRectPx {
     writer: AtomicBool,
     seq: AtomicU64,
     valid: AtomicBool,
@@ -599,7 +599,7 @@ pub(super) struct AtomicOptionalRectPx {
 }
 
 impl AtomicOptionalRectPx {
-    pub(super) const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             writer: AtomicBool::new(false),
             seq: AtomicU64::new(0),
@@ -611,7 +611,7 @@ impl AtomicOptionalRectPx {
         }
     }
 
-    pub(super) fn store(&self, rect: Option<RectPx>) {
+    pub(crate) fn store(&self, rect: Option<RectPx>) {
         while self
             .writer
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -639,7 +639,7 @@ impl AtomicOptionalRectPx {
     }
 
     #[inline]
-    pub(super) fn load(&self) -> Option<RectPx> {
+    pub(crate) fn load(&self) -> Option<RectPx> {
         let mut spins = 0u32;
         loop {
             let s1 = self.seq.load(Ordering::Acquire);

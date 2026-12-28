@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use super::filter::query_live_fullscreen_monitor_devices;
+use super::overlay_wnd::{YieldExitZOrderInput, resolve_overlay_yield_zorder_transition};
 use super::service::{
     OrchestratorState, rebuild_topology_and_hosts, snapshot_own_hwnds, sync_all_windows_initial,
 };
@@ -129,6 +130,23 @@ pub(super) fn tick_liveness_and_fullscreen(
             prune_dead_windows(st);
         } else {
             st.last_liveness_sweep_at = now;
+        }
+        if !st.screenshot_yielded {
+            let decision = resolve_overlay_yield_zorder_transition(YieldExitZOrderInput {
+                was_yielded: false,
+                next_yielded: false,
+                global_yielded: shell_compositor::is_shell_overlay_screenshot_yielded(),
+                pending_restore: st.overlays.pending_zorder_restore_after_yield,
+                any_visible_sidebar_missing_topmost: st
+                    .overlays
+                    .any_visible_sidebar_missing_topmost(),
+            });
+            st.overlays.pending_zorder_restore_after_yield = decision.next_pending_restore;
+            if decision.should_restore_now {
+                let anchors = st.handle.shell_anchors();
+                st.overlays.restore_all_zorder_below_shell(&anchors);
+                st.mark_all_monitors_dirty();
+            }
         }
         let topo_snap = st.topo.clone();
         for m in &topo_snap {

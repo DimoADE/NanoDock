@@ -253,8 +253,9 @@ fn read_tail_utf8(path: &Path, max_bytes: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Strictly read-only probe of `~/.codex/sessions/**/rollout-*.jsonl` for real `rate_limits`
-/// quota windows. Returns `None` when only session counts, token totals, or model configs exist.
+/// Strictly read-only probe of `~/.codex` (`quota.json`/`usage.json`/`rate_limits.json` and
+/// recent `sessions/**/rollout-*.jsonl` files) for real `rate_limits` quota windows.
+/// Returns `None` when only session counts, token totals, or model configs exist.
 pub(crate) fn probe_codex_local_dir(
     codex_dir: &Path,
     now_unix_secs: i64,
@@ -262,16 +263,38 @@ pub(crate) fn probe_codex_local_dir(
     if !codex_dir.is_dir() {
         return None;
     }
+    for file_name in ["quota.json", "usage.json", "rate_limits.json"] {
+        let path = codex_dir.join(file_name);
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read(&path) else {
+            continue;
+        };
+        let stripped = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+        let Ok(val) = serde_json::from_slice::<Value>(stripped) else {
+            continue;
+        };
+        if let Ok(parsed) = parse_codex_cache_json(&val, now_unix_secs)
+            && parsed.primary_remaining_01.is_some()
+        {
+            return Some(parsed);
+        }
+    }
+
     let mut rollout_files = Vec::new();
     collect_recent_jsonl_files(&codex_dir.join("sessions"), 4, &mut rollout_files);
     rollout_files.sort_by_key(|a| std::cmp::Reverse(a.0));
 
-    for (_, path) in rollout_files.iter().take(3) {
+    for (_, path) in rollout_files.iter().take(12) {
         let Some(tail) = read_tail_utf8(path, MAX_JSONL_TAIL_BYTES) else {
             continue;
         };
         for line in tail.lines().rev() {
-            if !line.contains("rate_limits") {
+            if !line.contains("rate_limits")
+                && !line.contains("rateLimits")
+                && !line.contains("rate_limit")
+            {
                 continue;
             }
             let Ok(val) = serde_json::from_str::<Value>(line) else {

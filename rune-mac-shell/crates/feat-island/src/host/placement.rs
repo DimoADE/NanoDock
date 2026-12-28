@@ -21,8 +21,9 @@ use crate::ui::{
 use super::bridge_api::IslandHostBridge;
 use super::config::{
     align_to_compositor_align, apply_compact_oled_shift_for_edge_px, compute_island_lens_rect_px,
-    compute_menubar_safe_center_gap_px, dock_edge_to_island_edge, dock_mode_to_compositor_edge,
-    island_backdrop_style, prefs_to_ui_config, prefs_to_v2_config, should_enable_island_backdrop,
+    compute_island_menubar_avoidance_dip, compute_menubar_safe_center_gap_px,
+    dock_edge_to_island_edge, dock_mode_to_compositor_edge, island_backdrop_style,
+    prefs_to_ui_config, prefs_to_v2_config, should_enable_island_backdrop,
     should_hide_island_host_backdrop_for_optical_lens, should_use_island_optical_lens,
 };
 use super::controller::NanoIslandController;
@@ -618,6 +619,51 @@ impl NanoIslandController {
         self.sync_menubar_avoidance(host);
     }
 
+    /// Synchronizes the live top-edge NanoIsland horizontal footprint into `MenuBarState` so tray
+    /// icons, quick launchers, and status capsules skip or collect around the island in BOTH
+    /// `Compact` and `Expanded` phases (and immediately clear when hidden/disabled).
+    pub(super) fn sync_menubar_avoidance(&self, host: &dyn IslandHostBridge) {
+        let cap_px = match self.phase {
+            IslandPhase::Expanded => {
+                let target = self.main_capsule_screen_rect_px(IslandPhase::Expanded);
+                let live = self.live_capsule_screen_rect_px();
+                match (live, target) {
+                    (Some(a), Some(b)) => Some(RectPx::new(
+                        a.left.min(b.left),
+                        a.top.min(b.top),
+                        a.right.max(b.right),
+                        a.bottom.max(b.bottom),
+                    )),
+                    (a, b) => a.or(b),
+                }
+            }
+            IslandPhase::Compact => {
+                let target = self.main_capsule_screen_rect_px(IslandPhase::Compact);
+                let live = self.live_capsule_screen_rect_px();
+                match (live, target) {
+                    (Some(l), Some(t)) if l.height() <= t.height() + 24 => Some(l),
+                    (_, Some(t)) => Some(t),
+                    (l, None) => l,
+                }
+            }
+            _ => self.main_capsule_screen_rect_px(IslandPhase::Compact),
+        };
+        let span = compute_island_menubar_avoidance_dip(
+            self.prefs.enabled,
+            self.should_be_visible(),
+            self.screenshot_yielded,
+            self.phase,
+            self.prefs.dock_mode,
+            self.prefs.shape_style == 1 && self.last_actually_flush,
+            self.active_monitor_hmon,
+            self.active_monitor_bounds_px,
+            self.active_dpi_scale,
+            cap_px,
+            self.im_wing_screen_rect_px(),
+        );
+        host.sync_menubar_avoidance(span);
+    }
+
     pub(super) fn reposition_main_window(&mut self, host: &dyn IslandHostBridge, show: bool) {
         let (base_rect_px, safe_width_dip, actually_flush) =
             self.compute_main_rect_px(host, self.phase);
@@ -750,11 +796,22 @@ impl NanoIslandController {
         host: &dyn IslandHostBridge,
     ) -> Option<DisplayDescriptor> {
         let topo = host.current_monitor_topology();
-        if self.prefs.monitor_policy == 1
-            && let Some((cx, cy)) = get_cursor_pos_px()
-            && let Some(&desc) = topo.monitor_at_point(cx, cy)
-        {
-            return Some(desc);
+        if self.prefs.monitor_policy == 1 {
+            if !self.is_headless
+                && let Some((cx, cy)) = get_cursor_pos_px()
+                && let Some(&desc) = topo.monitor_at_point(cx, cy)
+            {
+                return Some(desc);
+            }
+            if self.active_monitor_hmon != 0
+                && let Some(desc) = topo
+                    .monitors()
+                    .iter()
+                    .copied()
+                    .find(|m| m.hmonitor == self.active_monitor_hmon)
+            {
+                return Some(desc);
+            }
         }
         topo.primary()
             .copied()

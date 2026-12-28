@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use rune::WindowHandle;
 use shell_compositor::{
     CenterMistStyle, HostBackdropController, MenuSurfaceSubclass, MonitorBoundsPx,
-    PopoverDismissTarget, RectPx, compute_popover_rect_px, expand_card_rect_with_shadow_margin_px,
+    PopoverDismissTarget, RectPx, expand_card_rect_with_shadow_margin_px,
     get_hwnd_dpi_scale, get_primary_monitor_bounds_px, set_popover_click_through_layered,
     show_popover_window_with_margin, sync_window_dpi_scale,
 };
@@ -266,6 +266,7 @@ pub(super) struct PresentSnapshot {
     pub(super) surface_subclass: Option<Arc<Mutex<MenuSurfaceSubclass>>>,
     pub(super) window_handle: Option<WindowHandle>,
     pub(super) backdrop: Option<HostBackdropController>,
+    pub(super) menu_content_with_submenus: Option<shell_ui::PopoverContent>,
     pub(super) is_window_fan: bool,
     pub(super) floating_regions: Option<Vec<FloatingPanelRegion>>,
     pub(super) has_center_mist: bool,
@@ -358,9 +359,18 @@ pub(super) fn execute_present_unlocked(
         trigger_menubar_hwnd,
         trigger_monitor_id,
     ) = resolve_present_monitor_context_unlocked(snap.hwnd, pending, runtime);
-    let card_rect_px = compute_popover_rect_px(pending.anchor, pending.size_dip, monitor, scale);
-    let (outer_rect_px, inner_card_client_rect_px) =
-        expand_card_rect_with_shadow_margin_px(card_rect_px, snap.shadow_margin, scale);
+    let placement = super::submenu::compute_initial_popover_placement(
+        pending.anchor,
+        snap.menu_content_with_submenus.as_ref(),
+        pending.size_dip,
+        Some(pending.submenu_side),
+        monitor,
+        scale,
+        snap.shadow_margin,
+    );
+    let (card_rect_px, outer_rect_px) = (placement.card_rect_px, placement.outer_rect_px);
+    let inner_card_client_rect_px = placement.inner_card_client_rect_px;
+    let card_offset_dip = placement.card_offset_dip;
 
     if let Some(ref sub_arc) = snap.surface_subclass
         && let Ok(sub) = sub_arc.lock()
@@ -387,10 +397,6 @@ pub(super) fn execute_present_unlocked(
     let os_scale = (scale / (shell_ui::tokens::shell_scale() as f32).max(0.5)).max(0.5);
     let outer_w_dip = (outer_rect_px.width() as f32) / os_scale;
     let outer_h_dip = (outer_rect_px.height() as f32) / os_scale;
-    let card_offset_dip = (
-        (inner_card_client_rect_px.left as f32) / scale,
-        (inner_card_client_rect_px.top as f32) / scale,
-    );
 
     let _ = set_popover_click_through_layered(snap.hwnd, pending.source.is_tooltip());
     if let Some(wh) = &snap.window_handle {
@@ -398,19 +404,11 @@ pub(super) fn execute_present_unlocked(
         wh.set_position((outer_rect_px.left, outer_rect_px.top));
     }
     log_info(format!(
-        "popover show gen={expected_gen} source={:?} card_rect=({}, {}, {}, {}) outer_rect=({}, {}, {}, {}) card_dip=({:.1}, {:.1}) scale={}",
+        "popover show gen={expected_gen} source={:?} card_rect=({}, {}, {}, {}) outer_rect=({}, {}, {}, {}) card_dip=({:.1}, {:.1}) scale={scale}",
         pending.source,
-        card_rect_px.left,
-        card_rect_px.top,
-        card_rect_px.right,
-        card_rect_px.bottom,
-        outer_rect_px.left,
-        outer_rect_px.top,
-        outer_rect_px.right,
-        outer_rect_px.bottom,
-        pending.size_dip.0,
-        pending.size_dip.1,
-        scale
+        card_rect_px.left, card_rect_px.top, card_rect_px.right, card_rect_px.bottom,
+        outer_rect_px.left, outer_rect_px.top, outer_rect_px.right, outer_rect_px.bottom,
+        pending.size_dip.0, pending.size_dip.1,
     ));
     let wants_keyboard_focus = matches!(
         pending.source,
@@ -563,6 +561,11 @@ impl PopoverController {
             surface_subclass: self.surface_subclass.clone(),
             window_handle: self.window_handle.clone(),
             backdrop: self.backdrop.take(),
+            menu_content_with_submenus: self
+                .active_content
+                .as_ref()
+                .filter(|c| shell_ui::compute_max_submenu_width_dip(c) > 0.0)
+                .cloned(),
             is_window_fan: self.is_window_fan_open(),
             floating_regions: self
                 .active_content
@@ -586,6 +589,7 @@ impl PopoverController {
     ) -> CommitPresentCleanup {
         self.dpi_scale = outcome.scale;
         self.active_card_rect_px = Some(outcome.card_rect_px);
+        self.active_outer_rect_px = Some(outcome.outer_rect_px);
         self.active_parent_card_rect_px = Some(outcome.card_rect_px);
         self.active_submenu_card_rect_px = None;
         self.active_open_submenu = None;
@@ -1007,7 +1011,7 @@ mod tests {
         assert_eq!(resolve_mist_lens_backdrop_tint(true, true, None), [0.0; 4]);
     }
 
-    use shell_compositor::PopoverAnchor;
+    use shell_compositor::{PopoverAnchor, compute_popover_rect_px};
     use shell_ui::{PopoverContent, compute_popover_size_dip};
 
     fn top_right_crop(bounds: MonitorBoundsPx, scale: f32, content: PopoverContent) -> RectPx {

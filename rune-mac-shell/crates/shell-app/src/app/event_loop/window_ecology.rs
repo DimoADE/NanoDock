@@ -12,7 +12,8 @@ use shell_win32::{
     take_external_foreground_zorder_dirty, take_foreground_location_dirty,
 };
 use shell_win32::window_tracker::{
-    FullscreenWatch, probe_foreground_window_mode_with_maximized, query_monitor_window_snapshot,
+    FullscreenWatch, MonitorCoveringApp, probe_foreground_window_mode_detail,
+    query_monitor_window_snapshot,
 };
 
 use crate::multi_monitor::{
@@ -39,6 +40,8 @@ pub(super) struct WindowEcologyState {
     pub(super) cached_dock_fs: bool,
     pub(super) cached_fs_vec: Vec<isize>,
     pub(super) cached_fs_monitors: HashSet<isize>,
+    pub(super) cached_covering_apps: Vec<MonitorCoveringApp>,
+    pub(super) cached_focus_monitor: Option<isize>,
     pub(super) cached_menubar_mode: MenuBarBackdropMode,
     pub(super) game_monitor: Option<isize>,
     fullscreen_watch: FullscreenWatch,
@@ -60,6 +63,8 @@ impl WindowEcologyState {
             cached_dock_fs: false,
             cached_fs_vec: Vec::new(),
             cached_fs_monitors: HashSet::new(),
+            cached_covering_apps: Vec::new(),
+            cached_focus_monitor: None,
             cached_menubar_mode: MenuBarBackdropMode::TahoeTransparent,
             game_monitor: None,
             fullscreen_watch: FullscreenWatch::default(),
@@ -91,6 +96,7 @@ impl WindowEcologyState {
             self.query_and_cache_all_modes(runtime, &own_hwnds);
             let focus_hmon = query_active_focus_monitor(&own_hwnds, cursor_opt);
             if focus_hmon != 0 {
+                self.cached_focus_monitor = Some(focus_hmon);
                 runtime.set_active_focus_monitor(focus_hmon);
             }
             self.fg_location_tracker.seed_focus_monitor(focus_hmon);
@@ -120,7 +126,12 @@ impl WindowEcologyState {
                     (mode == MonitorWindowMode::Win11MaximizedOrBottomSnap).then_some(hmon)
                 })
                 .collect();
-            runtime.sync_island_ecology(&self.cached_fs_vec, &maximized_monitors);
+            runtime.sync_island_ecology(
+                &self.cached_fs_vec,
+                &maximized_monitors,
+                &self.cached_covering_apps,
+                self.cached_focus_monitor,
+            );
             #[cfg(feature = "feat-widgets")]
             for (_key, wake, _) in runtime.desktop_widgets_surfaces_snapshot() {
                 let dw_hwnd = wake.hwnd();
@@ -139,6 +150,7 @@ impl WindowEcologyState {
         let snapshot = query_monitor_window_snapshot(own_hwnds);
         self.game_monitor = snapshot.game_monitor;
         self.fullscreen_watch = snapshot.fullscreen_watch;
+        self.cached_covering_apps = snapshot.covering_apps;
         runtime.set_tray_covering_windows(snapshot.tray_covering_windows);
         let mode_map = snapshot.modes;
         let fs_vec: Vec<isize> = mode_map
@@ -155,13 +167,19 @@ impl WindowEcologyState {
     fn probe_foreground_location_mode(&mut self, runtime: &ShellRuntime, now_ms: u64) -> bool {
         self.last_fg_location_probe_ms = Some(now_ms);
         let own_hwnds = runtime.own_hwnds_vec();
-        let Some((fg_hwnd, fg_hmon, next_mode, maximized)) =
-            probe_foreground_window_mode_with_maximized(&own_hwnds)
-        else {
+        let Some(detail) = probe_foreground_window_mode_detail(&own_hwnds) else {
             return false;
         };
+        let fg_hwnd = detail.hwnd;
+        let fg_hmon = detail.hmonitor;
+        let next_mode = detail.mode;
+        let maximized = detail.maximized;
+        let next_covering_app = detail.covering_app;
         if runtime.island_hwnd() != 0 {
             self.note_observed_foreground_hwnd(runtime, fg_hwnd, true);
+        }
+        if fg_hmon != 0 {
+            self.cached_focus_monitor = Some(fg_hmon);
         }
         runtime.set_active_focus_monitor(fg_hmon);
         match self
@@ -179,9 +197,22 @@ impl WindowEcologyState {
                     self.query_and_cache_all_modes(runtime, &own_hwnds);
                     return true;
                 }
+                let prev_app = self
+                    .cached_covering_apps
+                    .iter()
+                    .find(|a| a.monitor_id == hmonitor)
+                    .cloned();
+                let covering_changed = prev_app != next_covering_app;
+                if covering_changed {
+                    self.cached_covering_apps
+                        .retain(|a| a.monitor_id != hmonitor);
+                    if let Some(app) = next_covering_app {
+                        self.cached_covering_apps.push(app);
+                    }
+                }
                 let coverage_changed = runtime.update_tray_covering_window(fg_hwnd, hmonitor, maximized);
                 if self.cached_monitor_modes.get(&hmonitor).copied() == Some(mode) {
-                    return coverage_changed;
+                    return coverage_changed || covering_changed;
                 }
                 self.cached_monitor_modes.insert(hmonitor, mode);
                 runtime.update_single_monitor_window_mode(hmonitor, mode);

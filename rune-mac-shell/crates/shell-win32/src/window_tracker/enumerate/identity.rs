@@ -373,6 +373,7 @@ fn is_generic_container_dir(dir_name: &str) -> bool {
             | "appdata"
             | "local"
             | "roaming"
+            | "program"
             | "programs"
             | "windowsapps"
             | "microsoft"
@@ -381,18 +382,184 @@ fn is_generic_container_dir(dir_name: &str) -> bool {
             | "adobe"
             | "jetbrains"
             | "bin"
+            | "bin32"
+            | "bin64"
+            | "binaries"
             | "app"
+            | "apps"
+            | "application"
+            | "applications"
             | "resources"
+            | "cef"
+            | "x64"
+            | "x86"
+            | "x86_64"
+            | "win64"
+            | "win32"
+            | "amd64"
+            | "arm64"
+            | "lib"
+            | "libexec"
+            | "libexec64"
+            | "runtime"
             | "desktop"
             | "downloads"
+            | "documents"
+            | "onedrive"
             | "temp"
             | "tmp"
             | "public"
-            | "apps"
             | "tools"
+            | "utilities"
+            | "utils"
             | "games"
             | "software"
+            | "softwares"
+            | "soft"
+            | "portable"
+            | "portableapps"
+            | "green"
+            | "greenapps"
+            | "install"
+            | "installed"
+            | "installs"
+            | "dev"
+            | "work"
+            | "workspace"
+            | "myapps"
+            | "my_apps"
+            | "opt"
+            | "scoop"
+            | "chocolatey"
+            | "winget"
+            | "packages"
+            | "steamapps"
+            | "common"
     )
+}
+
+fn is_version_dir_name(dir_name: &str) -> bool {
+    if dir_name.starts_with("app-") && dir_name.len() > 4 {
+        return true;
+    }
+    if let Some(rest) = dir_name.strip_prefix('v')
+        && let Some(first) = rest.as_bytes().first()
+        && first.is_ascii_digit()
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return true;
+    }
+    dir_name.contains('.')
+        && dir_name
+            .split('.')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_app_internal_subdir(dir_name: &str) -> bool {
+    if is_version_dir_name(dir_name)
+        || dir_name.starts_with("cef.")
+        || dir_name.starts_with("cef-")
+        || dir_name.starts_with("cef_")
+    {
+        return true;
+    }
+    matches!(
+        dir_name,
+        "bin"
+            | "bin32"
+            | "bin64"
+            | "binaries"
+            | "app"
+            | "apps"
+            | "application"
+            | "resources"
+            | "res"
+            | "cef"
+            | "x64"
+            | "x86"
+            | "x86_64"
+            | "win64"
+            | "win32"
+            | "amd64"
+            | "arm64"
+            | "current"
+            | "latest"
+            | "release"
+            | "dist"
+            | "client"
+            | "runtime"
+            | "lib"
+            | "libs"
+            | "libexec"
+            | "libexec64"
+            | "engine"
+            | "core"
+            | "service"
+            | "services"
+            | "daemon"
+            | "sysdiag"
+            | "helper"
+            | "helpers"
+            | "tools"
+            | "updater"
+            | "update"
+            | "tray"
+            | "system_tray"
+            | "popblock"
+            | "plugins"
+            | "plugin"
+            | "modules"
+            | "module"
+            | "components"
+            | "component"
+    )
+}
+
+fn is_user_home_dir(dir: &Path) -> bool {
+    dir.parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|p| p.eq_ignore_ascii_case("users"))
+}
+
+fn compact_alnum(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn dir_strongly_matches_exe_stem(
+    dir_name: &str,
+    exe_stem: &str,
+    helper_base: Option<&str>,
+) -> bool {
+    let dir_clean = compact_alnum(dir_name);
+    let dir_len = dir_clean.chars().count();
+    if dir_len < 3 {
+        return false;
+    }
+    let stem_clean = compact_alnum(exe_stem);
+    if stem_clean.chars().count() >= 3 && dir_clean == stem_clean {
+        return true;
+    }
+    if let Some(base) = helper_base {
+        let base_clean = compact_alnum(base);
+        if base_clean.chars().count() >= 3 && dir_clean == base_clean {
+            return true;
+        }
+    }
+    if dir_len >= 4
+        && let Some(first_tok) = exe_stem.split(['_', '-', '.', ' ']).next()
+    {
+        let tok_clean = compact_alnum(first_tok);
+        if tok_clean.chars().count() >= 4 && tok_clean == dir_clean {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn is_generic_wrapper_stem(stem: &str) -> bool {
@@ -403,24 +570,82 @@ pub(super) fn is_generic_wrapper_stem(stem: &str) -> bool {
 }
 
 pub fn extract_app_install_dirs(norm_path: &str) -> Vec<String> {
-    let p = Path::new(norm_path);
-    let mut dirs = Vec::new();
-    for anc in p.ancestors().skip(1).take(3) {
-        let Some(leaf) = anc.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if is_generic_container_dir(leaf) {
-            continue;
-        }
-        // Require at least `<drive>\<dir>` depth so bare drive roots never match.
-        if anc.parent().is_none() {
-            continue;
-        }
-        let key = normalize_path_key(anc);
-        if !key.is_empty() && !dirs.contains(&key) {
-            dirs.push(key);
-        }
+    let normalized = normalize_path_key(Path::new(norm_path));
+    if normalized.is_empty() {
+        return Vec::new();
     }
+    let p = Path::new(&normalized);
+    let exe_stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let helper_base = helper_base_stem(p);
+
+    let ancestors: Vec<&Path> = p.ancestors().skip(1).take(5).collect();
+    let mut dirs = Vec::new();
+    let mut idx = 0usize;
+
+    while let Some(&anc) = ancestors.get(idx) {
+        // Require at least `<drive>\<dir>` depth and never treat a user profile root as a
+        // dedicated single-application install directory.
+        if anc.parent().is_none() || is_user_home_dir(anc) {
+            break;
+        }
+        let Some(leaf) = anc.file_name().and_then(|n| n.to_str()) else {
+            break;
+        };
+        let leaf_lower = leaf.to_ascii_lowercase();
+        let is_generic = is_generic_container_dir(&leaf_lower);
+        let is_internal = is_app_internal_subdir(&leaf_lower);
+
+        if !is_generic {
+            let key = normalize_path_key(anc);
+            if !key.is_empty() && !dirs.contains(&key) {
+                dirs.push(key);
+            }
+            if dir_strongly_matches_exe_stem(&leaf_lower, &exe_stem, helper_base.as_deref()) {
+                break;
+            }
+        }
+
+        if is_internal {
+            idx += 1;
+            continue;
+        }
+
+        // Never climb out of a non-internal generic container (e.g. `D:\soft\tool.exe` or
+        // `C:\Users\alice\Downloads\tool.exe`).
+        if is_generic {
+            break;
+        }
+
+        // Only ascend past a non-internal folder when a higher non-generic ancestor strongly
+        // matches the executable stem (e.g. `LGHUB\agent\lghub_agent.exe` -> `LGHUB`).
+        let mut matched_higher = None;
+        for (j, &higher) in ancestors.iter().enumerate().skip(idx + 1).take(2) {
+            if higher.parent().is_none() || is_user_home_dir(higher) {
+                break;
+            }
+            let Some(h_leaf) = higher.file_name().and_then(|n| n.to_str()) else {
+                break;
+            };
+            let h_lower = h_leaf.to_ascii_lowercase();
+            if is_generic_container_dir(&h_lower) {
+                break;
+            }
+            if dir_strongly_matches_exe_stem(&h_lower, &exe_stem, helper_base.as_deref()) {
+                matched_higher = Some(j);
+                break;
+            }
+        }
+        if let Some(target_j) = matched_higher {
+            idx = target_j;
+            continue;
+        }
+        break;
+    }
+
     dirs
 }
 

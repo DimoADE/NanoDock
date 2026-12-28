@@ -967,7 +967,7 @@ fn v4_dock_values_survive_migration_and_round_trip() {
 #[test]
 fn dock_preferences_ignore_legacy_recents_and_validate_preview_and_indicator() {
     let settings = decode_settings_json(
-        r#"{"schema_version":8,"show_recents":true,"dock_separate_minimized":true,"dock_preview_size":42,
+        r#"{"schema_version":9,"show_recents":true,"dock_separate_minimized":true,"dock_preview_size":42,
             "dock_preview_fullscreen":true,"indicator_length":8,"indicator_thickness":100}"#,
     ).unwrap();
     assert!(!settings.show_recents);

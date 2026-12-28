@@ -21,8 +21,8 @@ use super::super::enumerate::{
 };
 use super::super::events::current_process_id_cached;
 use super::monitor_modes::{
-    MonitorWindowMode, query_monitor_window_modes, query_window_frame_and_raw_rects,
-    read_process_exe_name,
+    MonitorCoveringApp, MonitorWindowMode, query_monitor_window_modes,
+    query_window_frame_and_raw_rects, read_process_exe_name_and_path,
 };
 use super::predicates::{
     is_bottom_aero_snap_rect, is_fullscreen_window_candidate, is_screenshot_or_overlay_exe,
@@ -76,10 +76,28 @@ pub fn probe_foreground_window_mode(
         .map(|(hwnd, hmon, mode, _)| (hwnd, hmon, mode))
 }
 
+/// Detailed single-window foreground probe returned by [`probe_foreground_window_mode_detail`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForegroundWindowProbeDetail {
+    pub hwnd: isize,
+    pub hmonitor: isize,
+    pub mode: MonitorWindowMode,
+    pub maximized: bool,
+    pub covering_app: Option<MonitorCoveringApp>,
+}
+
 /// Includes the maximize bit so a snapped window can be distinguished without rescanning.
 pub fn probe_foreground_window_mode_with_maximized(
     ignore_hwnds: &[isize],
 ) -> Option<(isize, isize, MonitorWindowMode, bool)> {
+    let detail = probe_foreground_window_mode_detail(ignore_hwnds)?;
+    Some((detail.hwnd, detail.hmonitor, detail.mode, detail.maximized))
+}
+
+/// Single-window foreground probe returning mode, maximize flag, and covering application identity.
+pub fn probe_foreground_window_mode_detail(
+    ignore_hwnds: &[isize],
+) -> Option<ForegroundWindowProbeDetail> {
     let _dpi_guard = crate::dpi::ThreadDpiAwarenessGuard::enter_per_monitor_v2();
     let fg = unsafe { GetForegroundWindow() };
     if fg.is_invalid() || !unsafe { IsWindow(Some(fg)) }.as_bool() {
@@ -114,7 +132,7 @@ pub fn probe_foreground_window_mode_with_maximized(
     if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0)) != 0 {
         return None;
     }
-    let exe_name = read_process_exe_name(pid);
+    let (exe_name, exe_path) = read_process_exe_name_and_path(pid);
     if is_screenshot_or_overlay_exe(&exe_name)
         || is_wallpaper_engine_or_lively_exe(&exe_name)
         || is_screenshot_overlay_window(&class_name, &exe_name, style, ex_style)
@@ -180,7 +198,31 @@ pub fn probe_foreground_window_mode_with_maximized(
             MonitorWindowMode::NormalFloating
         }
     };
-    Some((fg_raw, hmon.0 as isize, mode, is_zoomed && !mode.is_fullscreen()))
+    let maximized = is_zoomed && !mode.is_fullscreen();
+    let hmonitor = hmon.0 as isize;
+    let covering_app = (mode.is_fullscreen() || maximized).then(|| {
+        let is_auto_detected_game = super::game_discovery::is_auto_detected_game_window(
+            &exe_name,
+            exe_path.as_deref(),
+            &class_name,
+            exclusive_d3d,
+        );
+        MonitorCoveringApp {
+            monitor_id: hmonitor,
+            exe_name,
+            class_name,
+            is_fullscreen: mode.is_fullscreen(),
+            is_maximized: maximized,
+            is_auto_detected_game,
+        }
+    });
+    Some(ForegroundWindowProbeDetail {
+        hwnd: fg_raw,
+        hmonitor,
+        mode,
+        maximized,
+        covering_app,
+    })
 }
 
 /// Returns `true` when a true fullscreen app, borderless/D3D game, presentation, or F11 browser

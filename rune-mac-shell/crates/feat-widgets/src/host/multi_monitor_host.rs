@@ -14,6 +14,7 @@ use shell_win32::{DisplayDescriptor, MonitorMetrics, enumerate_all_monitor_metri
 
 use crate::ui::DesktopWidgetsState;
 
+use super::backdrop_crop::reconcile_surface_rect_transition;
 use super::bridge::{WidgetUiStage, WidgetsHostBridge};
 use super::controller::DesktopWidgetsController;
 use super::layout_store::monitor_key_for_descriptor;
@@ -243,13 +244,16 @@ impl SecondaryDesktopWidgetsHost {
                 Some(lens_surface.clone()),
                 bridge.as_ref(),
             );
+        let surface_wake = DesktopWidgetsSurfaceWakeHandle::new(scale);
         let cbs = build_desktop_widgets_callbacks_for_monitor(
             Some(hmon),
             Arc::clone(bridge),
             Arc::clone(controller),
         );
+        let wake_bind = surface_wake.clone();
         sec_handle.update(move |st, _| {
             st.callbacks = cbs;
+            st.bind_live_surface_wake(wake_bind, origin_px);
         });
 
         let surface_slot: Arc<Mutex<Option<DesktopWidgetsSurfaceController>>> =
@@ -259,7 +263,6 @@ impl SecondaryDesktopWidgetsHost {
             lens_surface,
             Arc::new(move || wake_handle.wake()),
         )));
-        let surface_wake = DesktopWidgetsSurfaceWakeHandle::new(scale);
 
         let bridge_drawn = Arc::clone(bridge);
         let ctrl_drawn = Arc::clone(controller);
@@ -393,19 +396,32 @@ impl DesktopWidgetsController {
             if target.is_none() && !zorder_dirty {
                 return;
             }
-            match slot_sync.try_lock() {
+            let sync_outcome = match slot_sync.try_lock() {
                 Ok(mut guard) => {
                     if let Some(surf) = guard.as_mut() {
                         let prev_rect = surf.last_rect_px();
                         let _ = surf.apply_pending_on_ui_thread(target, zorder_dirty);
-                        if surf.last_rect_px() != prev_rect {
-                            macos_optical::set_hwnd_lens_subrect_px(surf.hwnd(), None);
-                            app_sync.wake();
-                        }
+                        let next_rect = surf.last_rect_px();
+                        let rect_changed =
+                            reconcile_surface_rect_transition(surf.hwnd(), prev_rect, next_rect);
+                        let flush_hwnd =
+                            (rect_changed && surf.is_visible()).then_some(surf.hwnd());
+                        Some((rect_changed, flush_hwnd))
+                    } else {
+                        None
                     }
                 }
                 Err(_) => {
                     wake_sync.requeue_pending(target, zorder_dirty);
+                    None
+                }
+            };
+            if let Some((rect_changed, flush_hwnd)) = sync_outcome {
+                if let Some(hwnd) = flush_hwnd {
+                    let _ = shell_compositor::flush_desktop_widgets_paint_sync(hwnd);
+                }
+                if rect_changed {
+                    app_sync.wake();
                 }
             }
         });

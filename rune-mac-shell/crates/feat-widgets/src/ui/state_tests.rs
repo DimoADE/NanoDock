@@ -305,3 +305,104 @@ fn coordinate_roundtrip_and_hit_backdrop_regions_respect_canvas_origin_dip() {
     assert!((backdrops[0].0[0] - 40.0).abs() < 1e-4);
     assert!((backdrops[0].0[1] - 40.0).abs() < 1e-4);
 }
+
+#[test]
+fn live_surface_wake_pins_canvas_origin_to_actual_hwnd_rect_without_drift() {
+    let mut card = make_clock_card(false, 600.0);
+    card.y_dip = 300.0;
+
+    let wake = shell_compositor::DesktopWidgetsSurfaceWakeHandle::new(1.5);
+    let tight_rect = shell_compositor::RectPx::new(840, 390, 1206, 756); // (560, 260) @ 1.5x
+    wake.set_live_rect_px(Some(tight_rect));
+
+    let mut st = DesktopWidgetsState::new([0.0, 0.0, 1920.0, 1080.0], true, false);
+    st.bind_live_surface_wake(wake.clone(), (0, 0));
+    st.sync_cards_preserving_motion(vec![card]);
+
+    // Even if stored `canvas_origin_dip` is stale (`[0, 0]`), live HWND rect keeps card pinned at (40, 40).
+    st.canvas_origin_dip = [0.0, 0.0];
+    assert_eq!(st.effective_canvas_origin_dip(), [560.0, 260.0]);
+    let (sx, sy) = st.work_to_surface_dip(600.0, 300.0);
+    assert!((sx - 40.0).abs() < 1e-4);
+    assert!((sy - 40.0).abs() < 1e-4);
+
+    let mut rt = Runtime::new(
+        st,
+        desktop_widgets_view,
+        (244.0, 244.0),
+        Env::new(true, 1.5),
+    );
+    rt.poll = Some(desktop_widgets_poll);
+    rt.frame(0.016);
+    assert_eq!(rt.state.canvas_origin_dip, [560.0, 260.0]);
+
+    // Once `SetWindowPos` expands the HWND to full work area (`WM_WINDOWPOSCHANGED`),
+    // coordinates immediately track `(0, 0)` and `poll` marks the frame dirty.
+    wake.set_live_rect_px(Some(shell_compositor::RectPx::new(0, 0, 2880, 1620)));
+    assert_eq!(rt.state.effective_canvas_origin_dip(), [0.0, 0.0]);
+    let (ex, ey) = rt.state.work_to_surface_dip(600.0, 300.0);
+    assert!((ex - 600.0).abs() < 1e-4);
+    assert!((ey - 300.0).abs() < 1e-4);
+    rt.frame(0.016);
+    assert_eq!(rt.state.canvas_origin_dip, [0.0, 0.0]);
+    assert_eq!(rt.state.canvas_size_dip, [1920.0, 1080.0]);
+
+    // Shrinking back to tight bounds immediately realigns to `(40, 40)`.
+    wake.set_live_rect_px(Some(tight_rect));
+    rt.frame(0.016);
+    assert_eq!(rt.state.canvas_origin_dip, [560.0, 260.0]);
+    assert_eq!(rt.state.canvas_size_dip, [244.0, 244.0]);
+}
+
+#[test]
+fn drag_settle_waits_for_position_spring_and_cooldown_before_contracting() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let settled_calls = Arc::new(AtomicUsize::new(0));
+    let settled_calls_cb = Arc::clone(&settled_calls);
+
+    let mut st = DesktopWidgetsState::new([0.0, 0.0, 1280.0, 800.0], true, false);
+    st.callbacks.on_card_drag_settled = Some(Arc::new(move || {
+        settled_calls_cb.fetch_add(1, Ordering::AcqRel);
+    }));
+    st.sync_cards_preserving_motion(vec![make_clock_card(false, 40.0)]);
+    st.sync_cards_preserving_motion(vec![make_clock_card(false, 220.0)]);
+    st.drag_contract_pending = true;
+
+    let mut rt = Runtime::new(
+        st,
+        desktop_widgets_view,
+        (1280.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(desktop_widgets_poll);
+
+    // While grid-snap spring is actively moving, surface must stay expanded (0 settle calls).
+    rt.frame(0.016);
+    assert!(rt.state.has_active_card_position_motion());
+    assert_eq!(settled_calls.load(Ordering::Acquire), 0);
+
+    // Advance until spring finishes settling; cooldown timer should be armed, not yet fired.
+    for _ in 0..90 {
+        rt.frame(1.0 / 60.0);
+        if !rt.state.has_active_card_position_motion() {
+            break;
+        }
+    }
+    assert!(!rt.state.has_active_card_position_motion());
+    assert_eq!(settled_calls.load(Ordering::Acquire), 0);
+    assert!(
+        rt.wake_deadline().is_some(),
+        "post-drag cooldown must schedule an exact wake deadline"
+    );
+
+    // Advance past the 0.45s grace window -> settle callback fires exactly once.
+    rt.frame(0.5);
+    assert_eq!(settled_calls.load(Ordering::Acquire), 1);
+    assert!(!rt.state.drag_contract_pending);
+
+    // Extra ticks never re-fire.
+    rt.frame(1.0);
+    assert_eq!(settled_calls.load(Ordering::Acquire), 1);
+}

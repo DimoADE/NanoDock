@@ -1452,6 +1452,8 @@ fn tray_hide_outcome_diagnostics_and_ensure_hidden_if_guarded() {
         set_pos_ok: true,
         sync_hide_attempted: false,
         sync_hide_ok: false,
+        zorder_demote_attempted: false,
+        zorder_demote_ok: false,
         still_visible: false,
         last_error: 0,
     };
@@ -1468,6 +1470,8 @@ fn tray_hide_outcome_diagnostics_and_ensure_hidden_if_guarded() {
         set_pos_ok: false,
         sync_hide_attempted: true,
         sync_hide_ok: false,
+        zorder_demote_attempted: false,
+        zorder_demote_ok: false,
         still_visible: true,
         last_error: 5,
     };

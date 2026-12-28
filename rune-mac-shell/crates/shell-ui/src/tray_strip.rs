@@ -124,9 +124,9 @@ pub struct TrayStripGeometry {
     pub divider: Option<[f32; 4]>,
     /// Full `9.0 DIP` horizontal divider slot rect (`4 + 1 + 4 DIP`) when visible.
     pub divider_slot: Option<[f32; 4]>,
-    /// Guaranteed `22.0 DIP` empty drop-target rect on the left of `│` when collapsible has `0` items.
+    /// Guaranteed `22.0 DIP` empty drop-target rect on the left of `│` while dragging when collapsible has `0` items.
     pub empty_collapsible_zone: Option<[f32; 4]>,
-    /// Guaranteed `22.0 DIP` empty drop-target rect on the right of `│` when pinned has `0` items.
+    /// Guaranteed `22.0 DIP` empty drop-target rect on the right of `│` while dragging when pinned has `0` items.
     pub empty_pinned_zone: Option<[f32; 4]>,
     /// Optional `[ ⊞ ]` Icon Collection button rect when `TrayIslandAvoidanceMode::IconCollection`
     /// collects overflowing tray icons near NanoIsland.
@@ -191,8 +191,10 @@ pub fn should_activate_tray_drag(down_x_dip: f32, cursor_x_dip: f32) -> bool {
 
 /// Computes right-anchored dual-zone System Tray strip geometry (`[ › ] [ LeftZone ] │ [ Pinned ]`)
 /// with explicit control over empty drop-target reservation:
-/// - `allow_empty_drop_zones == true`: normal expanded / drag layout — reserves a `22.0 DIP`
-///   empty drop-target zone on whichever side of `│` has `0` items while expanded or dragging.
+/// - `allow_empty_drop_zones == true`: reserves a `22.0 DIP` empty drop-target zone on whichever
+///   side of `│` has `0` items only while actively dragging (`dragging == true`). When expanded at
+///   rest (`dragging == false`), empty zones occupy `0.0 DIP` without placeholder boxes or an
+///   orphan divider.
 /// - `allow_empty_drop_zones == false`: collapsed Auto-Peek projection — temporarily reveals
 ///   blinking `Collapsible` icons left of `│` with zero horizontal drift on `Pinned` and no
 ///   empty drop-target boxes.
@@ -223,8 +225,7 @@ pub fn compute_dual_zone_tray_geometry_ex(
         0.0
     };
     let p = if dragging && raw_p <= 0.0 { 1.0 } else { raw_p };
-    let expanded_or_dragging = dragging || p > 0.0;
-    let reserve_empty = allow_empty_drop_zones && expanded_or_dragging;
+    let reserve_empty = allow_empty_drop_zones && dragging;
 
     let mut pinned = Vec::with_capacity(pinned_count);
     for i in 0..pinned_count {
@@ -324,7 +325,8 @@ pub fn compute_dual_zone_tray_geometry_ex(
 ///   zero extra width and pins `pinned[0..N]` flush against `tray_right_edge`.
 /// - Expanded (`progress > 0.0`) or dragging (`dragging == true`): expands `[ Collapsible ] │`
 ///   smoothly leftward from `pinned_left_edge` with zero horizontal displacement on `pinned[0..N]`,
-///   and reserves a `22.0 DIP` drop-target zone on whichever side of `│` has `0` items.
+///   and reserves a `22.0 DIP` drop-target zone on whichever side of `│` has `0` items while
+///   actively dragging (`dragging == true`).
 pub fn compute_dual_zone_tray_geometry(
     tray_right_edge: f32,
     pinned_count: usize,
@@ -487,7 +489,7 @@ pub fn compute_tray_drag_preview_layout(
             has_chevron,
             progress,
             px_scale,
-            false,
+            true,
         )
     };
 

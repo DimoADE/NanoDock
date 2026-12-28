@@ -90,37 +90,55 @@ fn pinned_zero_variance_and_overflow_clipped_left_of_divider_and_pinned() {
 }
 
 #[test]
-fn empty_collapsible_and_empty_pinned_zones_reserve_22dip_drop_targets() {
+fn empty_collapsible_and_empty_pinned_zones_only_reserve_22dip_while_dragging() {
     let right = 1200.0_f32;
 
-    // 1. Empty collapsible zone when expanded (progress = 1.0) and when dragging (progress = 0.0).
-    for (progress, dragging) in [(1.0, false), (0.0, true)] {
-        let g = compute_dual_zone_tray_geometry(right, 3, 0, true, progress, 1.0, dragging);
+    // 1. Expanded at rest (dragging = false) with 0 collapsible icons -> NO empty drop zone,
+    //    NO orphan divider, and total width matches collapsed baseline (zero 22 DIP placeholder).
+    let collapsed_no_c = compute_dual_zone_tray_geometry(right, 3, 0, false, 0.0, 1.0, false);
+    let expanded_no_c = compute_dual_zone_tray_geometry(right, 3, 0, false, 1.0, 1.0, false);
+    assert!(expanded_no_c.empty_collapsible_zone.is_none());
+    assert!(expanded_no_c.empty_pinned_zone.is_none());
+    assert!(expanded_no_c.divider.is_none());
+    assert_eq!(expanded_no_c.viewport_w, 0.0);
+    assert!((expanded_no_c.total_w() - collapsed_no_c.total_w()).abs() < 1e-5);
+
+    // 2. Expanded at rest (dragging = false) with 0 pinned icons -> NO empty pinned box.
+    let expanded_no_p = compute_dual_zone_tray_geometry(right, 0, 3, true, 1.0, 1.0, false);
+    assert!(expanded_no_p.empty_pinned_zone.is_none());
+    assert!(expanded_no_p.empty_collapsible_zone.is_none());
+    assert_eq!(expanded_no_p.pinned_left_edge, right);
+    assert_eq!(expanded_no_p.overflow.len(), 3);
+
+    // 3. Dragging (dragging = true) with empty collapsible zone -> reserves 22 DIP drop target + divider.
+    for progress in [0.0_f32, 1.0_f32] {
+        let g = compute_dual_zone_tray_geometry(right, 3, 0, true, progress, 1.0, true);
         let empty_c = g
             .empty_collapsible_zone
-            .expect("empty collapsible zone must exist");
+            .expect("empty collapsible zone must exist while dragging");
         assert!((empty_c[2] - MENUBAR_TRAY_EMPTY_DROP_ZONE_W_DIP).abs() < 1e-5);
         assert!(g.empty_pinned_zone.is_none());
-        let div = g.divider.expect("divider must exist");
+        let div = g.divider.expect("divider must exist while dragging");
         assert!(empty_c[0] + empty_c[2] < div[0]);
         assert!(div[0] + div[2] < g.pinned[0][0]);
     }
 
-    // 2. Empty pinned zone when expanded (progress = 1.0) and when dragging (progress = 0.0).
-    for (progress, dragging) in [(1.0, false), (0.0, true)] {
-        let g = compute_dual_zone_tray_geometry(right, 0, 3, true, progress, 1.0, dragging);
-        let empty_p = g.empty_pinned_zone.expect("empty pinned zone must exist");
+    // 4. Dragging (dragging = true) with empty pinned zone -> reserves 22 DIP drop target + divider.
+    for progress in [0.0_f32, 1.0_f32] {
+        let g = compute_dual_zone_tray_geometry(right, 0, 3, true, progress, 1.0, true);
+        let empty_p = g
+            .empty_pinned_zone
+            .expect("empty pinned zone must exist while dragging");
         assert!((empty_p[2] - MENUBAR_TRAY_EMPTY_DROP_ZONE_W_DIP).abs() < 1e-5);
         assert!((empty_p[0] + empty_p[2] - right).abs() < 1e-5);
         assert!(g.empty_collapsible_zone.is_none());
-        let div = g.divider.expect("divider must exist");
+        let div = g.divider.expect("divider must exist while dragging");
         assert!(div[0] + div[2] < empty_p[0]);
         let last_c = g.overflow.last().unwrap();
         assert!(last_c[0] + last_c[2] < div[0]);
     }
 
-    // 3. Collapsed with 0 collapsible OR 0 pinned -> zero extra drop zone width occupied!
-    let collapsed_no_c = compute_dual_zone_tray_geometry(right, 3, 0, true, 0.0, 1.0, false);
+    // 5. Collapsed at rest with 0 collapsible OR 0 pinned -> zero extra drop zone width occupied.
     assert!(collapsed_no_c.empty_collapsible_zone.is_none());
     assert!(collapsed_no_c.divider.is_none());
     assert_eq!(collapsed_no_c.viewport_w, 0.0);
@@ -130,6 +148,64 @@ fn empty_collapsible_and_empty_pinned_zones_reserve_22dip_drop_targets() {
     assert!(collapsed_no_p.divider.is_none());
     assert_eq!(collapsed_no_p.viewport_w, 0.0);
     assert_eq!(collapsed_no_p.pinned_left_edge, right);
+}
+
+#[test]
+fn drag_preview_layout_preserves_empty_drop_zones_during_expand_transition() {
+    let right = 1200.0_f32;
+
+    // A. Dragging a pinned icon while collapsible is empty and auto-expand is mid-transition (progress < 1.0).
+    let session_empty_c = TrayDragSession {
+        id: "p0".into(),
+        origin_zone: TrayZone::Pinned,
+        origin_index: 0,
+        target_zone: TrayZone::Pinned,
+        target_index: 0,
+        down_x_dip: right - 60.0,
+        down_y_dip: 11.0,
+        tray_right_edge_dip: right,
+        cursor_x_dip: right - 66.0,
+        cursor_y_dip: 11.0,
+        auto_expanded_for_drag: true,
+        rest_collapsible_ids: Vec::new(),
+        rest_pinned_ids: vec!["p1".into(), "p2".into()],
+    };
+    for progress in [0.0_f32, 0.5_f32, 0.8_f32] {
+        let preview = compute_tray_drag_preview_layout(0.0, &session_empty_c, true, progress, 1.0);
+        let empty_c = preview
+            .geometry
+            .empty_collapsible_zone
+            .unwrap_or_else(|| {
+                panic!("empty collapsible drop target must stay present at progress={progress}")
+            });
+        assert!(empty_c[2] > 0.0 && empty_c[2] <= MENUBAR_TRAY_EMPTY_DROP_ZONE_W_DIP + 1e-5);
+        assert!(preview.geometry.divider.is_some());
+        assert!(preview.divider_target_x.is_some());
+    }
+
+    // B. Dragging a collapsible icon while pinned is empty during expand transition (progress < 1.0).
+    let session_empty_p = TrayDragSession {
+        id: "c0".into(),
+        origin_zone: TrayZone::Collapsible,
+        origin_index: 0,
+        target_zone: TrayZone::Collapsible,
+        target_index: 0,
+        down_x_dip: right - 50.0,
+        down_y_dip: 11.0,
+        tray_right_edge_dip: right,
+        cursor_x_dip: right - 56.0,
+        cursor_y_dip: 11.0,
+        auto_expanded_for_drag: true,
+        rest_collapsible_ids: vec!["c1".into()],
+        rest_pinned_ids: Vec::new(),
+    };
+    let preview_p = compute_tray_drag_preview_layout(0.0, &session_empty_p, true, 0.5, 1.0);
+    let empty_p = preview_p
+        .geometry
+        .empty_pinned_zone
+        .expect("empty pinned drop target must stay present during mid-expand drag");
+    assert!((empty_p[2] - MENUBAR_TRAY_EMPTY_DROP_ZONE_W_DIP * 0.5).abs() <= 1.0);
+    assert!(preview_p.geometry.divider.is_some());
 }
 
 #[test]

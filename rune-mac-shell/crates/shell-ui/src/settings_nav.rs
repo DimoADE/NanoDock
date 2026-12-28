@@ -190,3 +190,48 @@ pub(super) fn navigation(s: &SettingsState, theme: &MacTheme) -> El {
     let island = crate::win_controls::settings_floating_sidebar_surface(panel, theme, 14.);
     sidebar.padding(8.).child(island)
 }
+
+fn window_outline(theme: &MacTheme) -> El {
+    use macos_kit::tokens::sizes::WINDOW_CORNER_RADIUS_DIP;
+    let ink = if theme.dark { rune::Color::WHITE } else { rune::Color::BLACK };
+    let opacity = if theme.high_contrast { 0.42 } else if theme.dark { 0.24 } else { 0.20 };
+    rune::el()
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .radius(WINDOW_CORNER_RADIUS_DIP)
+        .continuous_corners()
+        .border(1.0, ink.alpha(opacity))
+        .inert()
+        .a11y_hidden()
+}
+
+pub fn window_frame(chrome: El, layer: Vec<El>, theme: &MacTheme) -> El {
+    use macos_kit::tokens::sizes::WINDOW_CORNER_RADIUS_DIP;
+    rune::el()
+        .w_full()
+        .h_full()
+        .continuous_corners()
+        .clip_rounded(WINDOW_CORNER_RADIUS_DIP)
+        .child(chrome)
+        .children(layer)
+        .child(window_outline(theme))
+}
+
+pub fn window_frame_with_controls(
+    chrome: El,
+    controls: El,
+    layer: Vec<El>,
+    theme: &MacTheme,
+) -> El {
+    use macos_kit::tokens::sizes::WINDOW_CORNER_RADIUS_DIP;
+    rune::el()
+        .w_full()
+        .h_full()
+        .continuous_corners()
+        .clip_rounded(WINDOW_CORNER_RADIUS_DIP)
+        .child(chrome)
+        .child(controls)
+        .children(layer)
+        .child(window_outline(theme))
+}

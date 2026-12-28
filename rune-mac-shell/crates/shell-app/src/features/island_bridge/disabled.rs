@@ -90,7 +90,14 @@ pub fn on_cursor_poller_tick(
 ) {
 }
 pub fn on_external_foreground_changed() {}
-pub fn sync_ecology(_fullscreen_monitors: &[isize], _maximized_monitors: &[isize]) {}
+pub fn sync_ecology(
+    _fullscreen_monitors: &[isize],
+    _maximized_monitors: &[isize],
+    _covering_apps: &[shell_win32::MonitorCoveringApp],
+    _discovered_game_exes: &[String],
+    _foreground_monitor: Option<isize>,
+) {
+}
 pub fn sync_widget_trees() {}
 pub fn push_live_activity(_entry: LiveActivityEntry) {}
 pub fn finish_live_activity(_task_id: &str) {}
