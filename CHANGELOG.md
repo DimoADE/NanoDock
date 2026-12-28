@@ -4,6 +4,62 @@ All notable changes to **NanoDock (`rune-mac-shell`)** are documented in this fi
 
 ---
 
+## [v0.3.3] - 2026-12-28
+
+# NanoDock v0.3.3 发布公告
+
+## 重点特性与问题修复
+
+- **NanoIsland 灵动岛显示方式重构、应用/游戏屏蔽列表与双屏隔离**：
+  - **灵动岛显示方式三态整合**：将原「无活动时自动隐藏」与「全屏应用或游戏时隐藏」整合为「灵动岛显示方式」（默认隐藏 / 默认显示 / 仅应用全屏或游戏时隐藏），在常驻展示与边缘触发条收起之间自由切换。
+  - **应用全屏/最大化屏蔽列表（不显示触发条）**：移除原「前台窗口最大化时自动避让」，改为带独立总开关的「在以下应用全屏/最大化时屏蔽灵动岛（不显示触发条）」。开启后自动扫描 Steam、Epic、系统卸载列表及桌面/开始菜单快捷方式中的已安装游戏，并结合运行时游戏进程、3D 游戏引擎窗口类与独占 D3D 状态自动识别；支持用户选择或拖入 `.exe`/`.lnk` 手动添加应用、移除任意条目以及一键恢复已移除的自动识别游戏。
+  - **双屏全屏隔离修复**：修复双屏场景下某块屏幕存在全屏/最大化应用或全局 QUNS 全屏状态时，另一块屏幕灵动岛被误隐藏/误屏蔽的问题；修复「跟随鼠标所在屏幕」策略下从全屏显示器切回正常显示器时未能即时解除屏蔽的问题。
+  - **AI 额度看板增强**：新增 Codex 本地只读限额窗口探测（读取 `~/.codex` 限额文件与近期会话 `rate_limits`）。
+- **台前调度（Stage Manager）与窗口切换体验修复**：
+  - 修复截图让位退出竞态及覆盖层 Z-order 置顶自愈问题。
+  - 精细化无边框非白名单全屏应用与真实游戏判定，修复快速 `Alt+Tab` 切回时被过渡保护吞掉及陈旧最大化标志误判的问题。
+- **菜单栏级联子菜单、托盘交互与 Dock 栏归并修复**：
+  - **级联子菜单零闪烁展开**：预分配子菜单透明画布包络并保持空白区域点击穿透，展开/切换/收起子菜单不再触发 HWND 与 SwapChain 重建。
+  - **托盘拖拽与任务栏守护**：优化托盘图标拖拽排序期间空折叠/固定区占位与展开过渡；隐藏系统原生任务栏时记录托盘窗口原置顶状态并在退出、热切换及 `--restore` 时完整恢复。
+  - **Dock 栏应用归并精准化**：隔离共享父目录（如公共软件安装根目录）下互不相关的同级应用，避免误绑定到同一 Dock 固定图标，同时保留合法嵌套子目录应用的正确归并。
+- **桌面小组件画布定位与拖拽平滑度优化**：
+  - 修复桌面小组件从遮挡休眠唤醒时的画布原点漂移问题，拖拽结束后等待位置弹簧与冷却完成再收缩画布，消除收尾跳变。
+
+## 下载与校验
+
+- **Windows 安装版（推荐）**：`NanoDock-v0.3.3-x64-Setup.exe`
+- **绿色便携版**：`NanoDock-v0.3.3-x64-portable.zip`
+- **完整性校验**：`SHA256SUMS.txt` / `latest.json`
+
+---
+
+# NanoDock v0.3.3 Release Notes
+
+## Highlights & Bug Fixes
+
+- **NanoIsland Display Mode Overhaul, App/Game Shield List & Multi-Monitor Isolation**:
+  - **Unified 3-Mode Display Policy**: Replaced the separate "Auto-Hide When Idle" and "Hide in Fullscreen" toggles with a single **Island Display Mode** selector (**Hidden by Default** / **Shown by Default** / **Hide in Fullscreen / Games**).
+  - **Per-App Fullscreen & Maximized Shielding (No Trigger Bar)**: Replaced blanket maximized avoidance with an opt-in **Shield Island for Listed Fullscreen / Maximized Apps (No Trigger Bar)** section. Automatically discovers installed games (Steam, Epic, Uninstall registry, and shortcuts) alongside live game executables, 3D game-engine window classes, and exclusive D3D fullscreen; users can add `.exe`/`.lnk` apps via picker or drag-and-drop, dismiss individual items, or restore dismissed auto-detected games.
+  - **Dual-Monitor Fullscreen Isolation Fix**: Scoped system-wide `SHQueryUserNotificationState` (`QUNS`) strictly to the active fullscreen/foreground monitor and fixed Follow-Cursor monitor switches out of a shielded display so a fullscreen app on one display never hides NanoIsland on another display.
+  - **AI Quota Enhancement**: Added read-only local Codex quota window probing from `~/.codex` limit files and recent session `rate_limits`.
+- **Stage Manager & Window Switching Stability**:
+  - Fixed screenshot-yield exit races and topmost overlay Z-order self-healing.
+  - Refined borderless fullscreen game vs. non-game detection and fixed fast `Alt+Tab` return suppression and stale maximize flag inheritance.
+- **MenuBar Submenus, Tray Dragging, Taskbar Guard & Dock App Matching**:
+  - **Zero-Resize Cascading Submenus**: Pre-allocated transparent submenu envelopes with click-through margins so expanding, switching, and collapsing submenus requires zero HWND or SwapChain rebuilds.
+  - **Tray Drag & Taskbar Z-Order Restore**: Improved empty drop-zone spacing during tray icon drag reordering and recorded pre-demotion `WS_EX_TOPMOST` state when cloaking native tray windows for clean restoration on exit or `--restore`.
+  - **Accurate Dock Slot Binding**: Prevented unrelated sibling apps under shared parent directories from binding to the same pinned Dock slot while preserving nested helper/version directory matching.
+- **Desktop Widget Canvas Origin & Drag Settle Polish**:
+  - Pinned live wake canvas origin to actual HWND bounds without drift and waited for position spring settle + cooldown before contracting widget canvases after drag.
+
+## Artifacts
+
+- **Windows Installer (Recommended)**: `NanoDock-v0.3.3-x64-Setup.exe`
+- **Portable Archive**: `NanoDock-v0.3.3-x64-portable.zip`
+- **Checksums & Update Manifest**: `SHA256SUMS.txt`, `latest.json`
+
+---
+
 ## [v0.3.2] - 2026-12-27
 
 # NanoDock v0.3.2 发布公告
