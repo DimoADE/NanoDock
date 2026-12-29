@@ -11,8 +11,9 @@ use shell_island_core::{
 };
 
 use super::state::{
-    ISLAND_COMPACT_IDLE_SHRINK_SECS, ISLAND_COMPACT_PARK_PAD_DIP, ISLAND_PAGE_CALENDAR,
-    IslandAlign, IslandDockMode, IslandHudKind, IslandPhase, IslandShapeStyle,
+    ISLAND_COMPACT_IDLE_SHRINK_SECS, ISLAND_COMPACT_PARK_PAD_DIP, ISLAND_DETACHED_H_DIP,
+    ISLAND_DETACHED_W_DIP, ISLAND_PAGE_CALENDAR, IslandAlign, IslandBridgeDragState,
+    IslandDockMode, IslandHudKind, IslandNetworkActivity, IslandPhase, IslandShapeStyle,
     IslandSystemHudActivity, NanoIslandConfig, NanoIslandState, NanoIslandV2Config,
 };
 
@@ -313,4 +314,71 @@ fn compact_idle_shrink_preserves_exact_screen_space_capsule_rect_across_all_dock
             }
         }
     }
+}
+
+#[test]
+fn liquid_bridge_detach_and_merge_keep_main_capsule_x_invariant() {
+    let mut s = NanoIslandState::new(NanoIslandConfig {
+        dock_mode: IslandDockMode::TopMenubarFusion,
+        enable_liquid_bridge: true,
+        ..Default::default()
+    });
+    let (cw, ch) = (1212.5_f32, 460.0_f32);
+    s.canvas_size_dip = (cw, ch);
+    s.network = Some(IslandNetworkActivity {
+        down_kbps: 1024.0,
+        up_kbps: 128.0,
+    });
+    s.v2.show_resident_performance = true;
+    s.config.show_network_speed = true;
+    s.sync_compact_width_target(true);
+    let baseline = s.settled_compact_rect_dip(cw, ch);
+
+    s.phase = IslandPhase::Expanded;
+    s.expand_progress.snap(1.0);
+    s.expand_height_progress.snap(1.0);
+    s.hover_swell.snap(0.75);
+    s.start_animated_detach_anchored(
+        "__mail__".into(),
+        None,
+        [baseline[0] - 80.0, baseline[1] + 140.0],
+        (ISLAND_DETACHED_W_DIP, ISLAND_DETACHED_H_DIP),
+    );
+    assert_eq!(s.current_capsule_rect_dip(cw, ch), baseline);
+    for _ in 0..120 {
+        let _ = s.step(1.0 / 60.0);
+        let cur = s.current_capsule_rect_dip(cw, ch);
+        assert!(
+            (cur[0] - baseline[0]).abs() < 1e-4 && (cur[2] - baseline[2]).abs() < 1e-4,
+            "detach frame shifted main capsule horizontally: cur={cur:?}, baseline={baseline:?}"
+        );
+        if s.bridge_drag
+            .as_ref()
+            .is_some_and(IslandBridgeDragState::is_awaiting_handoff)
+        {
+            break;
+        }
+    }
+    assert!(s.complete_detached_handoff("__mail__"));
+    assert_eq!(s.current_capsule_rect_dip(cw, ch), baseline);
+
+    s.hover_swell.snap(0.5);
+    s.begin_detach_drag_anchored(
+        "__mail__".into(),
+        [baseline[0] - 60.0, baseline[1] + 72.0, 460.0, 268.0],
+        None,
+    );
+    s.update_bridge_proximity([baseline[0] - 40.0, baseline[1] + 50.0, 460.0, 268.0], 24.0);
+    assert_eq!(s.current_capsule_rect_dip(cw, ch), baseline);
+    assert!(s.start_animated_merge());
+    for _ in 0..120 {
+        let _ = s.step(1.0 / 60.0);
+        let cur = s.current_capsule_rect_dip(cw, ch);
+        assert!(
+            (cur[0] - baseline[0]).abs() < 1e-4 && (cur[2] - baseline[2]).abs() < 1e-4,
+            "merge frame shifted main capsule horizontally: cur={cur:?}, baseline={baseline:?}"
+        );
+    }
+    assert_eq!(s.phase, IslandPhase::Compact);
+    assert_eq!(s.current_capsule_rect_dip(cw, ch), baseline);
 }

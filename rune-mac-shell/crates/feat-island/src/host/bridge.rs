@@ -129,11 +129,13 @@ impl NanoIslandController {
         };
         let active_bridging = bridge_canvas.is_some();
 
+        let prev_window_rect_px = self.last_window_rect_px;
         let target_canvas_px = if let Some(canvas_px) = bridge_canvas {
             self.activate_bridge_canvas(
                 widget_id,
                 canvas_px,
-                main_capsule_px,
+                prev_window_rect_px,
+                canvas_expanded,
                 detached_rect_px,
                 gap_dip,
                 dpi,
@@ -192,13 +194,24 @@ impl NanoIslandController {
     }
 
     #[inline]
-    fn anchored_main_capsule_dip(main_capsule_px: RectPx, canvas_px: RectPx, dpi: f32) -> [f32; 4] {
-        [
-            (main_capsule_px.left - canvas_px.left) as f32 / dpi,
-            (main_capsule_px.top - canvas_px.top) as f32 / dpi,
-            main_capsule_px.width() as f32 / dpi,
-            main_capsule_px.height() as f32 / dpi,
-        ]
+    fn bridge_canvas_shift_dip(
+        prev_window_rect_px: Option<RectPx>,
+        canvas_px: RectPx,
+        canvas_expanded: bool,
+        dpi: f32,
+    ) -> Option<(f32, f32, (f32, f32))> {
+        if !canvas_expanded {
+            return None;
+        }
+        let prev = prev_window_rect_px?;
+        if prev == canvas_px {
+            return None;
+        }
+        Some((
+            (prev.left - canvas_px.left) as f32 / dpi,
+            (prev.top - canvas_px.top) as f32 / dpi,
+            (prev.width() as f32 / dpi, prev.height() as f32 / dpi),
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -206,7 +219,8 @@ impl NanoIslandController {
         &mut self,
         widget_id: &str,
         canvas_px: RectPx,
-        main_capsule_px: RectPx,
+        prev_window_rect_px: Option<RectPx>,
+        canvas_expanded: bool,
         detached_rect_px: RectPx,
         gap_dip: f32,
         dpi: f32,
@@ -221,7 +235,8 @@ impl NanoIslandController {
         if self.last_window_rect_px != Some(canvas_px) {
             self.apply_main_bounds_px(canvas_px, true);
         }
-        let local_main_dip = Self::anchored_main_capsule_dip(main_capsule_px, canvas_px, dpi);
+        let anchor_shift_dip =
+            Self::bridge_canvas_shift_dip(prev_window_rect_px, canvas_px, canvas_expanded, dpi);
         let local_det_dip = [
             (detached_rect_px.left - canvas_px.left) as f32 / dpi,
             (detached_rect_px.top - canvas_px.top) as f32 / dpi,
@@ -236,10 +251,14 @@ impl NanoIslandController {
         if let Some(h_app) = &self.island_handle {
             h_app.update(move |st, tx| {
                 st.canvas_size_dip = canvas_dip;
+                let main_anchor = anchor_shift_dip.map(|(dx, dy, prev_dip)| {
+                    let base = st.settled_compact_rect_dip(prev_dip.0, prev_dip.1);
+                    [base[0] + dx, base[1] + dy, base[2], base[3]]
+                });
                 if st.bridge_drag.is_none() {
-                    st.begin_detach_drag_anchored(wid, local_det_dip, Some(local_main_dip));
+                    st.begin_detach_drag_anchored(wid, local_det_dip, main_anchor);
                 } else {
-                    st.set_bridge_main_rect(Some(local_main_dip));
+                    st.set_bridge_main_rect(main_anchor);
                 }
                 st.update_bridge_proximity(local_det_dip, gap_dip);
                 tx.wake_after(std::time::Duration::ZERO);
@@ -283,11 +302,19 @@ impl NanoIslandController {
         if !self.prefs.enabled {
             return;
         }
-        let (fixed_rect_px, _, actually_flush) =
-            self.compute_main_rect_px(host.as_ref(), IslandPhase::Compact);
-        self.last_actually_flush = actually_flush;
-        self.last_window_rect_px = Some(fixed_rect_px);
-        self.last_compact_rect_px = Some(fixed_rect_px);
+        let _ = self.unshrink_compact_canvas(host.as_ref());
+        let fixed_rect_px = match self.last_window_rect_px {
+            Some(rect) => rect,
+            None => {
+                let (rect, safe_w, actually_flush) =
+                    self.compute_main_rect_px(host.as_ref(), IslandPhase::Compact);
+                self.last_actually_flush = actually_flush;
+                self.last_safe_width_dip = safe_w;
+                self.last_window_rect_px = Some(rect);
+                self.last_compact_rect_px = Some(rect);
+                rect
+            }
+        };
         let main_capsule_px = self
             .main_capsule_screen_rect_px(IslandPhase::Compact)
             .unwrap_or(fixed_rect_px);
@@ -330,7 +357,8 @@ impl NanoIslandController {
             if expanded {
                 self.apply_main_bounds_px(canvas_px, true);
             }
-            let local_main_dip = Self::anchored_main_capsule_dip(main_capsule_px, canvas_px, dpi);
+            let anchor_shift_dip =
+                Self::bridge_canvas_shift_dip(Some(fixed_rect_px), canvas_px, expanded, dpi);
             let target_local_xy = [
                 (target_rect_px.left - canvas_px.left) as f32 / dpi,
                 (target_rect_px.top - canvas_px.top) as f32 / dpi,
@@ -356,7 +384,16 @@ impl NanoIslandController {
             if let Some(h) = &self.island_handle {
                 h.update(move |st, tx_wake| {
                     st.canvas_size_dip = canvas_dip;
-                    st.start_animated_detach(wid, local_main_dip, target_local_xy, det_size_dip);
+                    let main_anchor = anchor_shift_dip.map(|(dx, dy, prev_dip)| {
+                        let base = st.settled_compact_rect_dip(prev_dip.0, prev_dip.1);
+                        [base[0] + dx, base[1] + dy, base[2], base[3]]
+                    });
+                    st.start_animated_detach_anchored(
+                        wid,
+                        main_anchor,
+                        target_local_xy,
+                        det_size_dip,
+                    );
                     tx_wake.wake_after(std::time::Duration::ZERO);
                 });
             }

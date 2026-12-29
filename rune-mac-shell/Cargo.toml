@@ -125,8 +125,11 @@ debug = false
 
 [profile.release]
 opt-level = "s"
-lto = "fat"
-codegen-units = 1
+# ThinLTO + 4 codegen units parallelizes cross-crate LTO across all CI runner cores
+# (~3-4x faster release links than fat LTO + cgu=1) while keeping compact binaries
+# and preserving targeted `opt-level = 3` overrides on hot rendering/capture/search crates.
+lto = "thin"
+codegen-units = 4
 strip = true
 incremental = false
 

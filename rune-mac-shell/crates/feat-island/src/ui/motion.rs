@@ -637,6 +637,27 @@ impl NanoIslandState {
         target_xy_dip: [f32; 2],
         detached_size_dip: (f32, f32),
     ) {
+        self.start_animated_detach_anchored(
+            widget_id,
+            Some(main_rect_dip),
+            target_xy_dip,
+            detached_size_dip,
+        );
+    }
+
+    /// Launches a spring-choreographed Liquid Bridge detachment, using `anchor_main_rect_dip` only
+    /// when the host expanded/moved the main HWND for the bridge; when `None`, anchors directly to
+    /// the live [`Self::settled_compact_rect_dip`] so the main capsule experiences 0.0 DIP drift.
+    pub(crate) fn start_animated_detach_anchored(
+        &mut self,
+        widget_id: String,
+        anchor_main_rect_dip: Option<[f32; 4]>,
+        target_xy_dip: [f32; 2],
+        detached_size_dip: (f32, f32),
+    ) {
+        let main_rect_dip = anchor_main_rect_dip.unwrap_or_else(|| {
+            self.settled_compact_rect_dip(self.canvas_size_dip.0, self.canvas_size_dip.1)
+        });
         let start_rect =
             Self::nested_capsule_rect(main_rect_dip, detached_size_dip.0, detached_size_dip.1);
         let target_rect = [
@@ -645,9 +666,7 @@ impl NanoIslandState {
             detached_size_dip.0,
             detached_size_dip.1,
         ];
-        self.begin_detach_drag_anchored(widget_id, start_rect, Some(main_rect_dip));
-        self.expand_progress.snap(0.0);
-        self.expand_height_progress.snap(0.0);
+        self.begin_detach_drag_anchored(widget_id, start_rect, anchor_main_rect_dip);
         if self.reduce_motion || !self.config.enable_liquid_bridge {
             let gap = rect_edge_gap_dip_f32(main_rect_dip, target_rect)
                 .max(ISLAND_BRIDGE_RELEASE_GAP_DIP + 1.0);
@@ -832,10 +851,12 @@ impl NanoIslandState {
         self.auto_hide_timer_secs = None;
         self.return_to_hidden_after_wake = false;
         self.wake_banner_timer_secs = None;
-        self.apply_hover_swell_target(0.0);
+        self.hover_swell.snap(0.0);
         self.fx.page_turn.clear();
-        self.apply_expand_target(0.0);
-        self.apply_edge_reveal_target(1.0);
+        self.fx.drag_physics.set_dragging(false, true);
+        self.expand_progress.snap(0.0);
+        self.expand_height_progress.snap(0.0);
+        self.edge_reveal.snap(1.0);
         let spring = Spring2D::from_apple(
             [start_rect_dip[0], start_rect_dip[1]],
             ISLAND_DETACH_SPRING_RESPONSE_S,

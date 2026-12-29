@@ -353,7 +353,7 @@ fn render_expanded_header_actions(
                 if let Some(cb) = &state.callbacks.on_request_detach_module {
                     cb(widget_id);
                 } else {
-                    let main_rect = state.current_capsule_rect_dip(
+                    let main_rect = state.settled_compact_rect_dip(
                         state.canvas_size_dip.0,
                         state.canvas_size_dip.1,
                     );

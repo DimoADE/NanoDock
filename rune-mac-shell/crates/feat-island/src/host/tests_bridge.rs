@@ -848,3 +848,67 @@ fn build_network_proxy_summary_populates_network_name_and_geo_with_tun_and_direc
     assert_eq!(direct_summary.public_ip, "203.0.113.42");
     assert_eq!(direct_summary.ip_location, "日本 · 东京");
 }
+
+#[test]
+fn liquid_bridge_preserves_live_hwnd_and_zero_center_drift_across_dpi_and_oled_shift() {
+    let host = build_test_host();
+    let ctrl_arc = std::sync::Arc::new(std::sync::Mutex::new(NanoIslandController::new(true)));
+    let weak = std::sync::Arc::downgrade(&ctrl_arc);
+    let app = rune::App::new(rune::AppSpec::new(
+        "test-bridge-zero-drift",
+        (644.0, 340.0),
+        NanoIslandState::default,
+        |_, _| rune::el(),
+    ));
+    let mut ctrl = ctrl_arc.lock().expect("test controller lock");
+    ctrl.bind_handle(app.handle());
+    ctrl.set_test_prefs(NanoIslandPreferences {
+        enabled: true,
+        enable_liquid_bridge: true,
+        dock_mode: 0,
+        horizontal_align: 0,
+        ..Default::default()
+    });
+
+    // 1. Across all fractional and integer DPI scales, Center-aligned fixed and parked canvases
+    //    must share the exact same physical monitor center (`left + right == mon.left + mon.right`)
+    //    so unshrinking on detached-drag start never shifts the capsule left/right by 1 px.
+    let mon = RectPx::new(0, 0, 1920, 1080);
+    for dpi in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+        ctrl.set_test_monitor_bounds(mon, dpi);
+        ctrl.compact_idle.shrunk = false;
+        let (fixed_rect, _, _) = ctrl.compute_main_rect_px(host.as_ref(), IslandPhase::Compact);
+        ctrl.compact_idle.shrunk = true;
+        let (parked_rect, _, _) = ctrl.compute_main_rect_px(host.as_ref(), IslandPhase::Compact);
+        ctrl.compact_idle.shrunk = false;
+        assert_eq!(
+            fixed_rect.left + fixed_rect.right,
+            mon.left + mon.right,
+            "fixed canvas center drifted at dpi={dpi}: {fixed_rect:?}"
+        );
+        assert_eq!(
+            parked_rect.left + parked_rect.right,
+            mon.left + mon.right,
+            "parked canvas center drifted at dpi={dpi}: {parked_rect:?}"
+        );
+    }
+
+    // 2. `request_animated_detach_from_main` must keep an already-positioned live HWND rect
+    //    (e.g. OLED-shifted by +3 px) intact instead of overwriting `last_window_rect_px` with an
+    //    unshifted rect and causing a horizontal jump on detach/handoff.
+    ctrl.set_test_monitor_bounds(mon, 1.0);
+    ctrl.reposition_main_window(host.as_ref(), true);
+    let base_rect = ctrl.last_window_rect_px().expect("live main window rect");
+    let oled_shifted = RectPx::new(
+        base_rect.left + 3,
+        base_rect.top,
+        base_rect.right + 3,
+        base_rect.bottom,
+    );
+    ctrl.last_window_rect_px = Some(oled_shifted);
+    ctrl.request_animated_detach_from_main("__mail__", &host, &weak);
+    let sess = ctrl.bridge_session().expect("bridge session active");
+    assert!(!sess.canvas_expanded_for_bridge);
+    assert_eq!(sess.canvas_rect_px, Some(oled_shifted));
+    assert_eq!(ctrl.last_window_rect_px(), Some(oled_shifted));
+}

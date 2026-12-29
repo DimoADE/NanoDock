@@ -55,7 +55,7 @@ pub struct NanoIslandController {
     pub(super) blur_percent: u32,
     pub(super) glass_tinted: bool,
     pub(super) allow_screenshots: bool,
-    locale: UiLocale,
+    pub(super) locale: UiLocale,
     pub(super) phase: IslandPhase,
     pub(super) user_toggled_hidden: bool,
     pub(super) ecology_suppressed: bool,

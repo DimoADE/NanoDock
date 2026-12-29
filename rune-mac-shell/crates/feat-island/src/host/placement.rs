@@ -6,8 +6,8 @@ use std::sync::{Arc, RwLock};
 
 use rune::AppHandle;
 use shell_compositor::island_surface::{
-    IslandDockEdge, IslandPlacementInput, IslandSurfaceController, compute_auto_hide_wake_zone_px,
-    compute_island_window_rect_px, compute_symmetric_safe_width_px,
+    IslandDockEdge, IslandHorizontalAlign, IslandPlacementInput, IslandSurfaceController,
+    compute_auto_hide_wake_zone_px, compute_island_window_rect_px, compute_symmetric_safe_width_px,
     is_island_rect_flush_to_anchor_edge,
 };
 use shell_compositor::{BackdropRegion, RectPx};
@@ -427,10 +427,15 @@ impl NanoIslandController {
         probe.config.scale_percent = self.effective_scale_percent();
         probe.menubar_safe_width_dip = self.last_safe_width_dip;
         probe.actually_flush = self.last_actually_flush;
+        probe.locale = self.locale;
         if phase == IslandPhase::Compact {
             probe.hub = self.module_hub.snapshot_cached();
             probe.media = self.last_media.clone();
+            probe.network = self.last_network;
             probe.sync_compact_width_target(true);
+            if let Some(live_w) = self.compact_idle.last_compact_width_dip {
+                probe.compact_width_spring.snap(live_w);
+            }
         }
         probe.phase = phase;
         match phase {
@@ -884,10 +889,23 @@ impl NanoIslandController {
 
         let canvas_size_px = |st: &NanoIslandState| -> (i32, i32) {
             let (canvas_w_dip, canvas_h_dip) = st.effective_canvas_size_dip();
-            let surf_w_px = ((canvas_w_dip * dpi_scale).ceil().max(1.0) as i32)
+            let mut surf_w_px = ((canvas_w_dip * dpi_scale).ceil().max(1.0) as i32)
                 .min(mon_bounds.width().max(1));
             let surf_h_px = ((canvas_h_dip * dpi_scale).ceil().max(1.0) as i32)
                 .min(mon_bounds.height().max(1));
+            // Match physical-pixel parity with `mon_bounds.width()` in Center alignment so parked
+            // compact canvases and full fixed canvases share the exact same screen X center
+            // (`0.0 px` drift at 125%/150%/175% DPI on shrink/unshrink).
+            if align == IslandHorizontalAlign::Center
+                && !matches!(
+                    edge,
+                    IslandDockEdge::LeftVertical | IslandDockEdge::RightVertical
+                )
+                && (mon_bounds.width() - surf_w_px) & 1 != 0
+                && surf_w_px < mon_bounds.width()
+            {
+                surf_w_px += 1;
+            }
             (surf_w_px, surf_h_px)
         };
 

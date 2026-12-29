@@ -390,17 +390,18 @@ impl NanoIslandState {
     /// narrow `6 DIP` probe canvases, and honors `bridge_drag.main_rect_dip` anchoring during
     /// Liquid Bridge canvas expansion.
     pub fn current_capsule_rect_dip(&self, canvas_w: f32, canvas_h: f32) -> [f32; 4] {
+        let cw = canvas_w.max(1.0);
+        let ch = canvas_h.max(1.0);
         if matches!(
             self.phase,
             IslandPhase::DraggingDetach | IslandPhase::BridgingMerge
         ) && let Some(drag) = &self.bridge_drag
-            && let Some(anchored) = drag.main_rect_dip
         {
-            return anchored;
+            return drag
+                .main_rect_dip
+                .unwrap_or_else(|| self.settled_compact_rect_dip(cw, ch));
         }
 
-        let cw = canvas_w.max(1.0);
-        let ch = canvas_h.max(1.0);
         let reveal_raw = self.edge_reveal.value().clamp(0.0, 1.08);
         let reveal = reveal_raw.clamp(0.0, 1.0);
         let (strip_w, strip_h) = if self.config.dock_mode.is_vertical() {

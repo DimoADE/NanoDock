@@ -58,6 +58,7 @@ windows = { workspace = true, features = [
     "Win32_System_RemoteDesktop",
     "Win32_System_Services",
     "Win32_System_Shutdown",
+    "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
     "Win32_System_Time",
     "Win32_System_SystemServices",
@@ -73,9 +74,6 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-[dev-dependencies]
-windows = { workspace = true, features = ["Win32_System_StationsAndDesktops"] }
 
 [lints]
 workspace = true

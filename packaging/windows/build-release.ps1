@@ -180,7 +180,7 @@ if (-not $SkipBuild) {
             $commonArgs += @("--target", $slot.Triple)
         }
 
-        Write-Host "[1/7] Building tray-tap-dll..." -ForegroundColor Cyan
+        Write-Host "[1/4] Building tray-tap-dll..." -ForegroundColor Cyan
         & cargo @commonArgs -p tray-tap-dll
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build tray-tap-dll failed with exit code $LASTEXITCODE"
@@ -189,28 +189,21 @@ if (-not $SkipBuild) {
         $dllPath = (Resolve-Path (Join-Path $resolvedBinDir "tray_tap.dll")).Path
         $env:RUNE_EMBED_TRAY_TAP_DLL_PATH = $dllPath
 
-        Write-Host "[2/7] Building nanosearch-svc.exe (privileged read-only NTFS/USN service)..." -ForegroundColor Cyan
-        & cargo @commonArgs -p nanosearch-svc
+        Write-Host "[2/4] Building release binaries (nanodock-app [$Profile] + nanodock-tools + nanosearch-svc + nanodock-bridge)..." -ForegroundColor Cyan
+        # Build all four executables in a single unified Cargo invocation so `windows`, `rune`,
+        # `wgpu`, `shell-ui`, and `feat-*` compile once instead of recompiling per-binary due to
+        # differing feature sets. `nanodock-tools`, `nanodock-bridge`, and `nanosearch-svc` have
+        # no default features, so `--no-default-features --features nanodock-app/$Profile` strips
+        # `dev-tooling` cleanly from `nanodock-app`.
+        & cargo @commonArgs `
+            --no-default-features `
+            -p nanosearch-svc `
+            -p nanodock-bridge `
+            -p nanodock-tools `
+            -p nanodock-app `
+            --features "nanodock-app/$Profile"
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo build nanosearch-svc failed with exit code $LASTEXITCODE"
-        }
-
-        Write-Host "[3/7] Building nanodock-bridge.exe (NanoIsland AI/CLI hook bridge)..." -ForegroundColor Cyan
-        & cargo @commonArgs -p nanodock-bridge
-        if ($LASTEXITCODE -ne 0) {
-            throw "cargo build nanodock-bridge failed with exit code $LASTEXITCODE"
-        }
-
-        Write-Host "[4/7] Building nanodock-tools.exe (on-demand out-of-process tool suite)..." -ForegroundColor Cyan
-        & cargo @commonArgs -p nanodock-tools
-        if ($LASTEXITCODE -ne 0) {
-            throw "cargo build nanodock-tools failed with exit code $LASTEXITCODE"
-        }
-
-        Write-Host "[5/7] Building nanodock-app (NanoDock.exe, --no-default-features --features $Profile)..." -ForegroundColor Cyan
-        & cargo @commonArgs -p nanodock-app --no-default-features --features $Profile
-        if ($LASTEXITCODE -ne 0) {
-            throw "cargo build nanodock-app failed with exit code $LASTEXITCODE"
+            throw "cargo build release binaries failed with exit code $LASTEXITCODE"
         }
     } finally {
         Pop-Location
@@ -252,7 +245,7 @@ New-Item -ItemType Directory -Force -Path $absOutputDir | Out-Null
 $stageDir = Join-Path $absOutputDir "_stage_nanodock"
 New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-Write-Host "[6/7] Staging NanoDock payload (NanoDock.exe + nanodock-tools.exe + nanosearch-svc.exe + nanodock-bridge.exe)..." -ForegroundColor Cyan
+Write-Host "[3/4] Staging NanoDock payload (NanoDock.exe + nanodock-tools.exe + nanosearch-svc.exe + nanodock-bridge.exe)..." -ForegroundColor Cyan
 Copy-Item -Path $exeSrc -Destination (Join-Path $stageDir "NanoDock.exe") -Force
 Copy-Item -Path $toolsSrc -Destination (Join-Path $stageDir "nanodock-tools.exe") -Force
 $svcSrc = Join-Path $resolvedBinDir "nanosearch-svc.exe"
@@ -286,7 +279,7 @@ if (-not $PortableOnly) {
     }
 
     $setupBase = "NanoDock-$safeLabel-x64-Setup"
-    Write-Host "[7/7] Compiling Windows installer ($setupBase.exe) with $iscc..." -ForegroundColor Cyan
+    Write-Host "[4/4] Compiling Windows installer ($setupBase.exe) with $iscc..." -ForegroundColor Cyan
     & $iscc `
         "/DMyAppVersion=$numericVersion" `
         "/DMyAppVersionLabel=$safeLabel" `
