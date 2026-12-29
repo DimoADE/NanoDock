@@ -7,6 +7,7 @@ mod context_commands;
 mod controller;
 mod events;
 mod file_ops;
+mod fs_v2;
 mod instances;
 mod mapping;
 mod routing;
@@ -18,6 +19,8 @@ mod window_host;
 mod windows;
 mod workspace;
 
+#[cfg(test)]
+mod module1_fs_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

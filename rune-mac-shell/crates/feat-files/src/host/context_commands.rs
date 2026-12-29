@@ -85,10 +85,13 @@ impl FilesWindowController {
             FilesContextCommand::BatchRename => Self::open_batch_rename(paths.to_vec(), state),
             FilesContextCommand::Rename => {
                 if let Some(name) = path.file_name() {
-                    state.new_folder_edit = NanoFilesState::rename_text_edit(
-                        name.to_string_lossy().into_owned(),
-                        path.is_dir(),
-                    );
+                    let is_dir = state
+                        .pane(pane)
+                        .current_tab()
+                        .and_then(|tab| tab.entries.iter().find(|e| e.path == *first))
+                        .map_or_else(|| path.is_dir(), |e| e.is_dir);
+                    state.new_folder_edit =
+                        NanoFilesState::rename_text_edit(name.to_string_lossy().into_owned(), is_dir);
                     state.dialog = FilesDialogState::Rename {
                         pane,
                         path: first.clone(),
@@ -130,6 +133,9 @@ impl FilesWindowController {
                 if self.bridge.archive_enabled() {
                     self.bridge.trigger_archive_test(path.to_path_buf());
                 }
+            }
+            FilesContextCommand::OpenLinkTarget => {
+                self.open_symlink_target(pane, first, state);
             }
             FilesContextCommand::Terminal => {
                 if let Some(sta) = self.sta_shell.clone() {

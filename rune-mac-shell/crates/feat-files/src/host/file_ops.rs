@@ -146,16 +146,20 @@ impl FilesWindowController {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        if !trimmed.is_empty()
-            && trimmed != orig
-            && let Some(eng) = self.engine.as_mut()
-            && let Ok(target) = eng.rename_item(Path::new(raw_path), trimmed)
-        {
-            if eng.shelf_mut().remove(Path::new(raw_path)) {
-                eng.shelf_mut().add_path(target);
-                state.shelf_items = eng.shelf().items().iter().map(map_shelf_item).collect();
+        if !trimmed.is_empty() && trimmed != orig {
+            if self.try_rename_in_active_archive(pane, raw_path, trimmed) {
+                return;
             }
-            self.reload_active_pane(pane);
+            if let Some(eng) = self.engine.as_mut()
+                && let Ok(target) = eng.rename_item(Path::new(raw_path), trimmed)
+            {
+                eng.notify_paths_moved_for_tags(&[(PathBuf::from(raw_path), target.clone())]);
+                if eng.shelf_mut().remove(Path::new(raw_path)) {
+                    eng.shelf_mut().add_path(target);
+                    state.shelf_items = eng.shelf().items().iter().map(map_shelf_item).collect();
+                }
+                self.reload_active_pane(pane);
+            }
         }
     }
 
@@ -165,6 +169,9 @@ impl FilesWindowController {
         state: &mut NanoFilesState,
         self_weak: &Weak<Mutex<Self>>,
     ) {
+        if self.handle_fs_v2_file_op_action(&action, state) {
+            return;
+        }
         match action {
             FilesFileOpAction::ContextCommand {
                 pane,
@@ -296,10 +303,14 @@ impl FilesWindowController {
             }
             FilesFileOpAction::ShowProperties(paths) => {
                 if let (Some(first), Some(sta)) = (paths.first().cloned(), self.sta_shell.clone()) {
+                    let target = PathBuf::from(first);
+                    if !self.is_path_os_shell_safe(&target) {
+                        return;
+                    }
                     let _ = std::thread::Builder::new()
                         .name("nanofiles-properties".into())
                         .spawn(move || {
-                            let _ = sta.show_properties(PathBuf::from(first));
+                            let _ = sta.show_properties(target);
                         });
                 }
             }
@@ -379,6 +390,9 @@ impl FilesWindowController {
             return;
         };
         let target = PathBuf::from(raw_path);
+        if !self.is_path_os_shell_safe(&target) {
+            return;
+        }
         let (screen_x_px, screen_y_px) =
             resolve_context_menu_screen_point(self.hwnd, self.window_scale, x_dip, y_dip);
         let handle = self.handle.clone();
@@ -624,6 +638,9 @@ impl FilesWindowController {
         if paths.is_empty() {
             return;
         }
+        if self.try_delete_in_active_archive(self.active_pane, &paths) {
+            return;
+        }
         if permanent && self.prefs.confirm_permanent_delete {
             let path_strs = paths
                 .iter()
@@ -759,6 +776,14 @@ impl FilesWindowController {
         if let Some(eng) = self.engine.as_mut()
             && let Ok(items) = eng.batch_rename(&pbufs, &rule)
         {
+            let moved_for_tags: Vec<(PathBuf, PathBuf)> = items
+                .iter()
+                .filter(|item| item.changed)
+                .map(|item| (item.original.clone(), item.target.clone()))
+                .collect();
+            if !moved_for_tags.is_empty() {
+                eng.notify_paths_moved_for_tags(&moved_for_tags);
+            }
             let renamed: Vec<_> = items
                 .into_iter()
                 .filter(|item| item.changed && eng.shelf_mut().remove(&item.original))
@@ -781,6 +806,9 @@ impl FilesWindowController {
         self_weak: &Weak<Mutex<Self>>,
     ) {
         let sources: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        if self.try_add_files_to_active_archive(self.active_pane, sources.clone()) {
+            return;
+        }
         let dest_dir = PathBuf::from(target_path);
         if !sources.is_empty()
             && super::workspace::can_drop_paths_into_dir(&sources, &dest_dir)

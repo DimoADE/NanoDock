@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
+use crate::model::path_ext::{strip_extended_prefix, to_extended_win32_path};
 use crate::model::{
     ConflictPolicy, CreatedFileIdentity, OverwrittenBackup, TransferKind, TransferProgress,
     UndoRecord,
@@ -20,6 +21,38 @@ use super::cancel::{
 pub const STREAM_BUFFER_SIZE: usize = 256 * 1024;
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn io_path(path: &Path) -> PathBuf {
+    to_extended_win32_path(path)
+}
+
+#[inline]
+fn path_exists(path: &Path) -> bool {
+    fs::symlink_metadata(io_path(path)).is_ok()
+}
+
+#[inline]
+fn path_is_dir(path: &Path) -> bool {
+    fs::metadata(io_path(path)).is_ok_and(|m| m.is_dir())
+}
+
+fn restore_display_prefix(original: &Path, resolved: PathBuf) -> PathBuf {
+    if original.to_string_lossy().starts_with(r"\\?\") {
+        resolved
+    } else {
+        strip_extended_prefix(&resolved)
+    }
+}
+
+fn unique_keep_both_long(target: &Path) -> PathBuf {
+    restore_display_prefix(target, unique_keep_both_path(&io_path(target)))
+}
+
+fn resolve_conflict_long(target: &Path, policy: ConflictPolicy) -> io::Result<Option<PathBuf>> {
+    Ok(resolve_conflict_path(&io_path(target), policy)?
+        .map(|resolved| restore_display_prefix(target, resolved)))
+}
 
 #[derive(Default)]
 struct CopyJournal {
@@ -49,8 +82,8 @@ pub fn create_new_file(parent: &Path, stem: &str, extension: &str) -> io::Result
 
     let desired = parent.join(&file_name);
     for _ in 0..16 {
-        let candidate = unique_keep_both_path(&desired);
-        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+        let candidate = unique_keep_both_long(&desired);
+        match OpenOptions::new().write(true).create_new(true).open(io_path(&candidate)) {
             Ok(_) => return Ok(candidate),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
@@ -70,7 +103,7 @@ fn validate_destination(sources: &[PathBuf], dir: &Path, policy: ConflictPolicy)
     let absolute = std::path::absolute(dir)?;
     let mut parent = absolute.as_path();
     let dest = loop {
-        match fs::canonicalize(parent) {
+        match fs::canonicalize(io_path(parent)) {
             Ok(resolved) => {
                 let suffix = absolute.strip_prefix(parent).map_err(io::Error::other)?;
                 break resolved.join(suffix);
@@ -83,13 +116,13 @@ fn validate_destination(sources: &[PathBuf], dir: &Path, policy: ConflictPolicy)
     };
     for src in sources {
         let overwrite = policy == ConflictPolicy::Overwrite;
-        if !src.is_dir() && !overwrite {
+        if !path_is_dir(src) && !overwrite {
             continue;
         }
-        let source = fs::canonicalize(src)?;
+        let source = fs::canonicalize(io_path(src))?;
         let recursive = dest.ancestors().any(|p| p.as_os_str().eq_ignore_ascii_case(source.as_os_str()));
         let same_target = overwrite && src.file_name().is_some_and(|name| {
-            fs::canonicalize(dest.join(name)).is_ok_and(|target| target == source)
+            fs::canonicalize(io_path(&dest.join(name))).is_ok_and(|target| target == source)
         });
         if recursive || same_target {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "destination overlaps source"));
@@ -139,13 +172,13 @@ where
             continue;
         };
         let desired = dest_dir.join(name);
-        let Some(dest) = resolve_conflict_path(&desired, policy)? else {
+        let Some(dest) = resolve_conflict_long(&desired, policy)? else {
             progress.failed_or_skipped = true;
             continue;
         };
 
-        let existed_before = dest.exists();
-        if src.is_dir() {
+        let existed_before = path_exists(&dest);
+        if path_is_dir(src) {
             copy_dir_recursive(
                 src,
                 &dest,
@@ -230,16 +263,16 @@ where
             progress.failed_or_skipped = true;
             continue;
         }
-        let Some(dest) = resolve_conflict_path(&desired, policy)? else {
+        let Some(dest) = resolve_conflict_long(&desired, policy)? else {
             progress.failed_or_skipped = true;
             continue;
         };
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(io_path(parent))?;
         }
 
         progress.current_item = name.to_string_lossy().into_owned();
-        let overwrite_existing = policy == ConflictPolicy::Overwrite && dest.exists();
+        let overwrite_existing = policy == ConflictPolicy::Overwrite && path_exists(&dest);
         if let Some(backup) = move_single_item(
             src,
             &dest,
@@ -334,8 +367,8 @@ where
 {
     if overwrite_existing {
         let staged_old = unique_sibling_path(dest, "old")?;
-        fs::rename(dest, &staged_old)?;
-        match fs::rename(src, dest) {
+        fs::rename(io_path(dest), io_path(&staged_old))?;
+        match fs::rename(io_path(src), io_path(dest)) {
             Ok(()) => {
                 let backup_path = relocate_backup_to_undo_store(&staged_old);
                 let (replaced_len, replaced_modified_nanos) =
@@ -351,7 +384,7 @@ where
             }
             Err(err) => {
                 // Immediately restore the original destination before inspecting the error.
-                if let Err(rb_err) = fs::rename(&staged_old, dest) {
+                if let Err(rb_err) = fs::rename(io_path(&staged_old), io_path(dest)) {
                     eprintln!(
                         "[shell-files::transfer] rollback staged_old {} -> {}: {rb_err}",
                         staged_old.display(),
@@ -364,7 +397,7 @@ where
             }
         }
     } else {
-        match fs::rename(src, dest) {
+        match fs::rename(io_path(src), io_path(dest)) {
             Ok(()) => {
                 progress.items_done += 1;
                 on_progress(progress.clone());
@@ -413,7 +446,7 @@ where
     F: FnMut(TransferProgress),
 {
     let staged_new = unique_sibling_path(dest, "move")?;
-    let copy_res = if src.is_dir() {
+    let copy_res = if path_is_dir(src) {
         copy_dir_recursive(src, &staged_new, policy, cancel, buf, progress, on_progress, None)
     } else {
         copy_file_stream(src, &staged_new, cancel, buf, progress, on_progress, None)
@@ -423,9 +456,9 @@ where
         return Err(err);
     }
 
-    let staged_old = if overwrite_existing && dest.exists() {
+    let staged_old = if overwrite_existing && path_exists(dest) {
         let old = unique_sibling_path(dest, "old")?;
-        if let Err(err) = fs::rename(dest, &old) {
+        if let Err(err) = fs::rename(io_path(dest), io_path(&old)) {
             let _ = remove_path(&staged_new);
             return Err(err);
         }
@@ -434,9 +467,9 @@ where
         None
     };
 
-    if let Err(err) = fs::rename(&staged_new, dest) {
+    if let Err(err) = fs::rename(io_path(&staged_new), io_path(dest)) {
         if let Some(old) = staged_old
-            && let Err(rb_err) = fs::rename(&old, dest)
+            && let Err(rb_err) = fs::rename(io_path(&old), io_path(dest))
         {
             eprintln!(
                 "[shell-files::transfer] rollback staged_old {} -> {}: {rb_err}",
@@ -453,7 +486,7 @@ where
     if let Err(err) = remove_path(src) {
         let _ = remove_path(dest);
         if let Some(old) = staged_old
-            && let Err(rb_err) = fs::rename(&old, dest)
+            && let Err(rb_err) = fs::rename(io_path(&old), io_path(dest))
         {
             eprintln!(
                 "[shell-files::transfer] rollback after source removal fail {} -> {}: {rb_err}",
@@ -506,10 +539,7 @@ where
 
 const MAX_DIR_COPY_DEPTH: usize = 64;
 
-fn is_symlink_or_reparse_dir(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
+fn is_reparse_or_symlink_meta(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -522,6 +552,10 @@ fn is_symlink_or_reparse_dir(path: &Path) -> bool {
         }
     }
     false
+}
+
+fn is_symlink_or_reparse_dir(path: &Path) -> bool {
+    fs::symlink_metadata(io_path(path)).is_ok_and(|meta| is_reparse_or_symlink_meta(&meta))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -551,8 +585,8 @@ where
             format!("refusing to recursively copy directory symlink/junction: {}", src.display()),
         ));
     }
-    if let (Ok(canon_src), Some(parent)) = (fs::canonicalize(src), dest.parent())
-        && let Ok(canon_parent) = fs::canonicalize(parent)
+    if let (Ok(canon_src), Some(parent)) = (fs::canonicalize(io_path(src)), dest.parent())
+        && let Ok(canon_parent) = fs::canonicalize(io_path(parent))
         && canon_parent.starts_with(&canon_src)
     {
         return Err(io::Error::new(
@@ -564,7 +598,7 @@ where
             ),
         ));
     }
-    if let Ok(meta) = fs::symlink_metadata(dest) {
+    if let Ok(meta) = fs::symlink_metadata(io_path(dest)) {
         if !meta.is_dir() {
             if policy != ConflictPolicy::Overwrite {
                 return Err(io::Error::new(
@@ -573,7 +607,7 @@ where
                 ));
             }
             let backup = stage_overwrite_backup(dest)?;
-            if let Err(err) = fs::create_dir(dest) {
+            if let Err(err) = fs::create_dir(io_path(dest)) {
                 let _ = restore_backup_best_effort(&backup, dest);
                 return Err(err);
             }
@@ -591,20 +625,21 @@ where
     } else if let Some(j) = journal.as_deref_mut() {
         create_dir_all_tracking(dest, &mut j.created_dirs)?;
     } else {
-        fs::create_dir_all(dest)?;
+        fs::create_dir_all(io_path(dest))?;
     }
 
-    for entry in fs::read_dir(src)? {
+    for entry in fs::read_dir(io_path(src))? {
         if cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "copy cancelled"));
         }
         let entry = entry?;
-        let child_src = entry.path();
-        let desired = dest.join(entry.file_name());
-        let Some(child_dest) = resolve_conflict_path(&desired, policy)? else {
+        let child_name = entry.file_name();
+        let child_src = src.join(&child_name);
+        let desired = dest.join(&child_name);
+        let Some(child_dest) = resolve_conflict_long(&desired, policy)? else {
             continue;
         };
-        if child_src.is_dir() {
+        if path_is_dir(&child_src) {
             copy_dir_recursive_depth(
                 &child_src,
                 &child_dest,
@@ -647,7 +682,7 @@ where
         if let Some(j) = journal.as_deref_mut() {
             create_dir_all_tracking(parent, &mut j.created_dirs)?;
         } else {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(io_path(parent))?;
         }
     }
     progress.current_item = src
@@ -655,7 +690,7 @@ where
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    let mut reader = File::open(src)?;
+    let mut reader = File::open(io_path(src))?;
     let (staging_path, mut writer) = create_staging_file_next_to(dest)?;
     let stream_res: io::Result<()> = (|| {
         loop {
@@ -675,22 +710,22 @@ where
     })();
     drop(writer);
     if let Err(err) = stream_res {
-        let _ = fs::remove_file(&staging_path);
+        let _ = fs::remove_file(io_path(&staging_path));
         return Err(err);
     }
 
-    let existed = dest.exists();
+    let existed = path_exists(dest);
     if existed {
         let backup = match stage_overwrite_backup(dest) {
             Ok(b) => b,
             Err(err) => {
-                let _ = fs::remove_file(&staging_path);
+                let _ = fs::remove_file(io_path(&staging_path));
                 return Err(err);
             }
         };
-        if let Err(err) = fs::rename(&staging_path, dest) {
+        if let Err(err) = fs::rename(io_path(&staging_path), io_path(dest)) {
             let _ = restore_backup_best_effort(&backup, dest);
-            let _ = fs::remove_file(&staging_path);
+            let _ = fs::remove_file(io_path(&staging_path));
             return Err(err);
         }
         if let Some(j) = journal {
@@ -706,8 +741,8 @@ where
             let _ = remove_path(&backup);
         }
     } else {
-        if let Err(err) = fs::rename(&staging_path, dest) {
-            let _ = fs::remove_file(&staging_path);
+        if let Err(err) = fs::rename(io_path(&staging_path), io_path(dest)) {
+            let _ = fs::remove_file(io_path(&staging_path));
             return Err(err);
         }
         if let Some(j) = journal {
@@ -741,7 +776,7 @@ pub(crate) fn is_cross_device_error(err: &io::Error) -> bool {
 }
 
 pub(crate) fn capture_file_identity(path: &Path) -> io::Result<(u64, Option<u128>)> {
-    let meta = fs::symlink_metadata(path)?;
+    let meta = fs::symlink_metadata(io_path(path))?;
     let modified_nanos = meta
         .modified()
         .ok()
@@ -751,12 +786,12 @@ pub(crate) fn capture_file_identity(path: &Path) -> io::Result<(u64, Option<u128
 }
 
 fn create_dir_all_tracking(dir: &Path, created_dirs: &mut Vec<PathBuf>) -> io::Result<()> {
-    if dir.as_os_str().is_empty() || dir.exists() {
+    if dir.as_os_str().is_empty() || path_exists(dir) {
         return Ok(());
     }
     let mut missing = Vec::new();
     let mut cur = dir;
-    while !cur.as_os_str().is_empty() && !cur.exists() {
+    while !cur.as_os_str().is_empty() && !path_exists(cur) {
         missing.push(cur.to_path_buf());
         match cur.parent() {
             Some(parent) if parent != cur => cur = parent,
@@ -764,9 +799,9 @@ fn create_dir_all_tracking(dir: &Path, created_dirs: &mut Vec<PathBuf>) -> io::R
         }
     }
     for path in missing.into_iter().rev() {
-        match fs::create_dir(&path) {
+        match fs::create_dir(io_path(&path)) {
             Ok(()) => created_dirs.push(path),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && path_is_dir(&path) => {}
             Err(err) => return Err(err),
         }
     }
@@ -779,7 +814,7 @@ fn unique_sibling_path(dest: &Path, tag: &str) -> io::Result<PathBuf> {
     for _ in 0..64 {
         let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".nanofiles-{tag}-{pid}-{seq}.tmp"));
-        if !candidate.exists() {
+        if !path_exists(&candidate) {
             return Ok(candidate);
         }
     }
@@ -795,7 +830,7 @@ fn create_staging_file_next_to(dest: &Path) -> io::Result<(PathBuf, File)> {
     for _ in 0..64 {
         let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".nanofiles-part-{pid}-{seq}.tmp"));
-        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+        match OpenOptions::new().write(true).create_new(true).open(io_path(&candidate)) {
             Ok(file) => return Ok((candidate, file)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
@@ -809,7 +844,7 @@ fn create_staging_file_next_to(dest: &Path) -> io::Result<(PathBuf, File)> {
 
 fn undo_backup_dir() -> io::Result<PathBuf> {
     let dir = std::env::temp_dir().join("nanofiles-undo-backups");
-    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(io_path(&dir))?;
     Ok(dir)
 }
 
@@ -819,7 +854,7 @@ fn allocate_undo_backup_path() -> io::Result<PathBuf> {
     for _ in 0..64 {
         let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = dir.join(format!("bak-{pid}-{seq}"));
-        if !candidate.exists() {
+        if !path_exists(&candidate) {
             return Ok(candidate);
         }
     }
@@ -831,20 +866,20 @@ fn allocate_undo_backup_path() -> io::Result<PathBuf> {
 
 fn stage_overwrite_backup(dest: &Path) -> io::Result<PathBuf> {
     if let Ok(backup_in_temp) = allocate_undo_backup_path() {
-        match fs::rename(dest, &backup_in_temp) {
+        match fs::rename(io_path(dest), io_path(&backup_in_temp)) {
             Ok(()) => return Ok(backup_in_temp),
             Err(err) if !is_cross_device_error(&err) => return Err(err),
             Err(_) => {}
         }
     }
     let sibling = unique_sibling_path(dest, "bak")?;
-    fs::rename(dest, &sibling)?;
+    fs::rename(io_path(dest), io_path(&sibling))?;
     Ok(sibling)
 }
 
 fn relocate_backup_to_undo_store(staged_old: &Path) -> PathBuf {
     if let Ok(backup_in_temp) = allocate_undo_backup_path()
-        && fs::rename(staged_old, &backup_in_temp).is_ok()
+        && fs::rename(io_path(staged_old), io_path(&backup_in_temp)).is_ok()
     {
         return backup_in_temp;
     }
@@ -852,10 +887,10 @@ fn relocate_backup_to_undo_store(staged_old: &Path) -> PathBuf {
 }
 
 pub(crate) fn restore_backup_best_effort(backup: &Path, target: &Path) -> io::Result<()> {
-    match fs::rename(backup, target) {
+    match fs::rename(io_path(backup), io_path(target)) {
         Ok(()) => Ok(()),
         Err(err) if is_cross_device_error(&err) => {
-            let meta = fs::symlink_metadata(backup)?;
+            let meta = fs::symlink_metadata(io_path(backup))?;
             if meta.is_dir() {
                 let mut buf = vec![0u8; STREAM_BUFFER_SIZE];
                 let mut progress = TransferProgress::started(0, TransferKind::Copy, 1, 0);
@@ -869,10 +904,10 @@ pub(crate) fn restore_backup_best_effort(backup: &Path, target: &Path) -> io::Re
                     &mut |_| {},
                     None,
                 )?;
-                let _ = fs::remove_dir_all(backup);
+                let _ = fs::remove_dir_all(io_path(backup));
             } else {
-                fs::copy(backup, target)?;
-                let _ = fs::remove_file(backup);
+                fs::copy(io_path(backup), io_path(target))?;
+                let _ = fs::remove_file(io_path(backup));
             }
             Ok(())
         }
@@ -892,25 +927,34 @@ fn measure_sources(sources: &[PathBuf]) -> (usize, u64) {
 }
 
 fn measure_single(path: &Path) -> (usize, u64) {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let root = io_path(path);
+    let Ok(meta) = fs::symlink_metadata(&root) else {
         return (0, 0);
     };
+    if is_reparse_or_symlink_meta(&meta) {
+        return (1, 0);
+    }
     if !meta.is_dir() {
         return (1, meta.len());
     }
     let mut count = 0usize;
     let mut bytes = 0u64;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut stack = vec![(root, 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
         let Ok(iter) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in iter.flatten() {
-            let Ok(m) = entry.metadata() else {
+            let child = entry.path();
+            let Ok(m) = fs::symlink_metadata(&child) else {
                 continue;
             };
-            if m.is_dir() {
-                stack.push(entry.path());
+            if is_reparse_or_symlink_meta(&m) {
+                count += 1;
+            } else if m.is_dir() {
+                if depth < MAX_DIR_COPY_DEPTH {
+                    stack.push((child, depth + 1));
+                }
             } else {
                 count += 1;
                 bytes = bytes.saturating_add(m.len());
@@ -921,10 +965,15 @@ fn measure_single(path: &Path) -> (usize, u64) {
 }
 
 fn remove_path(path: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
+    let target = io_path(path);
+    let meta = fs::symlink_metadata(&target)?;
     if meta.is_dir() {
-        fs::remove_dir_all(path)
+        if is_reparse_or_symlink_meta(&meta) {
+            fs::remove_dir(&target)
+        } else {
+            fs::remove_dir_all(&target)
+        }
     } else {
-        fs::remove_file(path)
+        fs::remove_file(&target)
     }
 }

@@ -17,14 +17,15 @@ use shell_win32::{
 
 use crate::ui::{
     FilesEntryItem, FilesFilter, FilesNewTemplateItem, FilesPaneState, FilesShelfItem,
-    FilesSidebarEntry, FilesSortDir, FilesSortField, FilesTabState, FilesViewMode, NanoFilesState,
-    QuickLookPreviewKind,
+    FilesSidebarEntry, FilesSortDir, FilesSortField, FilesTabState, FilesTagDef, FilesViewMode,
+    NanoFilesState, QuickLookPreviewKind,
 };
 
 use super::controller::FilesWindowController;
+use super::fs_v2::map_tag_defs;
 use super::mapping::{
-    build_breadcrumbs, build_sidebar_entries, format_file_size, format_status_text, map_file_entry,
-    map_preview_content, map_shelf_item, map_transfer_progress, tab_title_for_location,
+    build_breadcrumbs, format_file_size, format_status_text, map_file_entry, map_preview_content,
+    map_shelf_item, map_transfer_progress, tab_title_for_location,
 };
 use super::routing::{map_new_file_templates, to_engine_sort};
 use super::transfer_sync::PendingSelectOutcome;
@@ -52,6 +53,7 @@ pub(super) struct UiSyncSnapshot {
     new_file_templates: Vec<FilesNewTemplateItem>,
     compact_rows: bool,
     sidebar_items: Vec<FilesSidebarEntry>,
+    tag_defs: Vec<FilesTagDef>,
     shelf_items: Vec<FilesShelfItem>,
     cut_paths: Vec<String>,
     primary_pane: FilesPaneState,
@@ -74,6 +76,7 @@ impl UiSyncSnapshot {
         state.new_file_templates = self.new_file_templates;
         state.compact_rows = self.compact_rows;
         state.sidebar_items = self.sidebar_items;
+        state.tag_defs = self.tag_defs;
         state.quick_access = self.quick_access;
         state.shelf_items = self.shelf_items;
         state.cut_paths = self.cut_paths;
@@ -96,10 +99,15 @@ impl FilesWindowController {
         let mut transfer_finished = false;
         for ev in events {
             match ev {
+                FilesEvent::DirSnapshotChunk(snap) => self.apply_dir_snapshot(snap, false, state),
                 FilesEvent::DirLoaded(snap) => self.apply_dir_snapshot(snap, false, state),
                 FilesEvent::SearchCompleted(snap) => self.apply_dir_snapshot(snap, true, state),
-                FilesEvent::DirLoadError { generation, .. } => {
-                    self.clear_loading_for_generation(generation, state);
+                FilesEvent::DirLoadError {
+                    generation,
+                    location,
+                    error,
+                } => {
+                    self.record_dir_load_error(generation, location, error, state);
                 }
                 FilesEvent::SearchError { .. } => {
                     if let Some(tab) = state.active_tab_mut() {
@@ -149,6 +157,23 @@ impl FilesWindowController {
                         if matches!(progress.kind, TransferKind::Copy | TransferKind::Move)
                             && let Some(dest) = progress.dest_dir.clone()
                         {
+                            if progress.kind == TransferKind::Move
+                                && progress.source_dirs.len() == 1
+                                && let Some(eng) = self.engine.as_ref()
+                            {
+                                let src_dir = &progress.source_dirs[0];
+                                let moved: Vec<(PathBuf, PathBuf)> = progress
+                                    .created_paths
+                                    .iter()
+                                    .filter_map(|dst| {
+                                        dst.file_name()
+                                            .map(|n| (src_dir.join(n), dst.clone()))
+                                    })
+                                    .collect();
+                                if !moved.is_empty() {
+                                    eng.notify_paths_moved_for_tags(&moved);
+                                }
+                            }
                             completed_transfers.push((dest, progress.created_paths.clone()));
                         }
                     }
@@ -161,12 +186,15 @@ impl FilesWindowController {
                     if !known_folders.is_empty() {
                         self.known_folders = known_folders;
                     }
-                    state.sidebar_items = build_sidebar_entries(
-                        &self.known_folders,
-                        &self.volumes,
-                        &self.prefs.custom_bookmarks,
-                        self.locale,
-                    );
+                    state.sidebar_items = self.build_full_sidebar_entries();
+                }
+                ev @ (FilesEvent::DirDeltaApplied(_)
+                | FilesEvent::ArchivePasswordRequired { .. }
+                | FilesEvent::VcsStatusesUpdated { .. }
+                | FilesEvent::TagsUpdated { .. }
+                | FilesEvent::RemoteConnectionsUpdated(_)
+                | FilesEvent::PortableDevicesUpdated(_)) => {
+                    self.handle_fs_v2_event(ev, state, self_weak);
                 }
                 FilesEvent::UndoStackChanged { .. } | FilesEvent::ActionError { .. } => {}
             }
@@ -224,7 +252,7 @@ impl FilesWindowController {
         }
     }
 
-    fn apply_directory_changes(
+    pub(super) fn apply_directory_changes(
         &mut self,
         changed_dirs: &[PathBuf],
         force_active_reload: bool,
@@ -434,6 +462,7 @@ impl FilesWindowController {
         }
         let mut matched = None;
         let is_network = snap.is_network_path;
+        let is_partial = snap.is_partial;
         let mut entries_opt = Some(snap.entries);
         let pending_sel = self.pending_select.clone();
         let mut pending_outcome = PendingSelectOutcome::Untouched;
@@ -448,7 +477,8 @@ impl FilesWindowController {
                     if let Some(moved) = entries_opt.take() {
                         tab.raw_entries = moved;
                     }
-                    if !is_search
+                    if !is_partial
+                        && !is_search
                         && tab.location == snap.location
                         && std::mem::take(&mut tab.visit_pending)
                         && let BrowseLocation::Local(path) = &tab.location
@@ -464,8 +494,10 @@ impl FilesWindowController {
                         state.quick_access = super::sidebar::frequent_directories(&self.visits);
                     }
                     tab.is_network_path = is_network;
-                    tab.loading = false;
-                    if completion.is_none() {
+                    tab.loading = is_partial;
+                    tab.is_streaming_partial = is_partial;
+                    tab.load_error = None;
+                    if completion.is_none() && !is_partial {
                         pending_outcome = tab.reconcile_selection(pending_sel.as_ref(), is_search);
                     }
                     matched = Some((pane_idx, tab_idx));
@@ -476,26 +508,39 @@ impl FilesWindowController {
                 break;
             }
         }
-        if matches!(
-            pending_outcome,
-            PendingSelectOutcome::Matched | PendingSelectOutcome::ConsumedEmpty
-        ) {
+        if !is_partial
+            && matches!(
+                pending_outcome,
+                PendingSelectOutcome::Matched | PendingSelectOutcome::ConsumedEmpty
+            )
+        {
             self.pending_select = None;
         }
         let Some((pane_idx, tab_idx)) = matched else {
             return;
         };
+        if is_partial {
+            self.sync_pane_tab_into_ui(pane_idx, tab_idx, state);
+            return;
+        }
         self.prune_stale_thumbnails();
         if !is_network && self.prefs.show_thumbnails {
             self.enqueue_thumbnails_for_pane(pane_idx);
         }
         if !is_network
-            && self.prefs.calculate_folder_sizes
+            && !is_search
             && let Some(eng) = self.engine.as_ref()
             && let Some(tab) = self.panes[pane_idx].current()
         {
-            for entry in tab.raw_entries.iter().filter(|e| e.is_dir).take(16) {
-                let _ = eng.request_folder_size(entry.path.clone());
+            if let BrowseLocation::Local(dir) = &tab.location
+                && tab.location.is_os_shell_safe()
+            {
+                eng.trigger_vcs_scan(dir.clone());
+            }
+            if self.prefs.calculate_folder_sizes {
+                for entry in tab.raw_entries.iter().filter(|e| e.is_dir).take(16) {
+                    let _ = eng.request_folder_size(entry.path.clone());
+                }
             }
         }
         if let Some(reply) = completion {
@@ -546,7 +591,7 @@ impl FilesWindowController {
         }
     }
 
-    fn clear_loading_for_generation(&mut self, generation: u64, state: &mut NanoFilesState) {
+    pub(super) fn clear_loading_for_generation(&mut self, generation: u64, state: &mut NanoFilesState) {
         if self
             .pending_open
             .as_ref()
@@ -712,7 +757,7 @@ impl FilesWindowController {
             for entry in tab
                 .raw_entries
                 .iter()
-                .filter(|e| !e.is_dir)
+                .filter(|e| !e.is_dir && !e.cloud_state.is_online_only())
                 .take(THUMB_PREFETCH_LIMIT)
             {
                 if !is_thumbnail_image_extension(&entry.path) {
@@ -824,6 +869,14 @@ impl FilesWindowController {
             loading: tab.loading,
             is_home: tab.location == BrowseLocation::Home,
             is_archive_view: matches!(tab.location, BrowseLocation::Archive(_)),
+            is_archive_writable: matches!(
+                &tab.location,
+                BrowseLocation::Archive(uri)
+                    if shell_files::archive::is_archive_writable(&uri.archive_path)
+            ),
+            is_streaming_partial: tab.is_streaming_partial,
+            load_error: tab.load_error.clone(),
+            vcs_branch: tab.vcs_branch.clone(),
             column_levels: Vec::new(),
             column_preview: None,
         }
@@ -918,12 +971,8 @@ impl FilesWindowController {
             show_path_bar: self.prefs.show_path_bar,
             new_file_templates: map_new_file_templates(&self.prefs.new_file_templates),
             compact_rows: self.prefs.compact_rows,
-            sidebar_items: build_sidebar_entries(
-                &self.known_folders,
-                &self.volumes,
-                &self.prefs.custom_bookmarks,
-                self.locale,
-            ),
+            sidebar_items: self.build_full_sidebar_entries(),
+            tag_defs: map_tag_defs(&self.tag_defs, self.locale),
             shelf_items: shelf,
             cut_paths: if self.clipboard_cut {
                 self.clipboard_paths

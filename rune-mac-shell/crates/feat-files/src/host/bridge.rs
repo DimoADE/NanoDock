@@ -379,6 +379,10 @@ impl IndexSearchProvider for DirectorySearchServiceAdapter {
                     expanded: false,
                     has_children: hit.is_dir,
                     child_count: None,
+                    cloud_state: shell_files::CloudFileState::Local,
+                    link_target: None,
+                    vcs_status: shell_files::VcsFileStatus::None,
+                    tags: Vec::new(),
                 }
             })
             .collect();

@@ -17,9 +17,12 @@ use crate::ops::{
     CancelToken, UndoStack, apply_batch_rename, copy_items, create_directory, create_new_file,
     move_items, permanent_delete, safe_rename,
 };
+use crate::tags::TagStore;
+use crate::vfs::ensure_os_shell_safe_path;
 
 use super::engine::{FilesEngine, emit};
 use super::events::{FilesEvent, FilesWakeCallback};
+use super::vfs_ops::sync_moved_tags;
 
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(60);
 
@@ -67,6 +70,7 @@ impl FilesEngine {
         let tx = self.event_tx.clone();
         let wake = self.wake_cb.clone();
         let undo = Arc::clone(&self.undo_stack);
+        let tags = Arc::clone(&self.tag_store);
         let cancels = Arc::clone(&self.task_cancels);
 
         let affected = vec![dest_dir.clone()];
@@ -77,17 +81,18 @@ impl FilesEngine {
                 let res = copy_items(task_id, &sources, &dest_dir, policy, &cancel, |p| {
                     throttled.emit_progress(p);
                 });
-                finish_transfer_task(
+                let ctx = TransferFinishCtx {
                     task_id,
-                    TransferKind::Copy,
-                    res,
-                    Vec::new(),
-                    Some(dest_dir),
-                    &undo,
-                    &cancels,
-                    &tx,
-                    &wake,
-                );
+                    kind: TransferKind::Copy,
+                    source_dirs: Vec::new(),
+                    dest_dir: Some(dest_dir),
+                    undo: &undo,
+                    tag_store: &tags,
+                    cancels: &cancels,
+                    tx: &tx,
+                    wake: &wake,
+                };
+                finish_transfer_task(&ctx, res);
                 emit_affected_dirs(affected, &tx, &wake);
             });
         task_id
@@ -104,6 +109,7 @@ impl FilesEngine {
         let tx = self.event_tx.clone();
         let wake = self.wake_cb.clone();
         let undo = Arc::clone(&self.undo_stack);
+        let tags = Arc::clone(&self.tag_store);
         let cancels = Arc::clone(&self.task_cancels);
 
         let source_dirs = collect_parent_dirs(&sources);
@@ -116,17 +122,18 @@ impl FilesEngine {
                 let res = move_items(task_id, &sources, &dest_dir, policy, &cancel, |p| {
                     throttled.emit_progress(p);
                 });
-                finish_transfer_task(
+                let ctx = TransferFinishCtx {
                     task_id,
-                    TransferKind::Move,
-                    res,
+                    kind: TransferKind::Move,
                     source_dirs,
-                    Some(dest_dir),
-                    &undo,
-                    &cancels,
-                    &tx,
-                    &wake,
-                );
+                    dest_dir: Some(dest_dir),
+                    undo: &undo,
+                    tag_store: &tags,
+                    cancels: &cancels,
+                    tx: &tx,
+                    wake: &wake,
+                };
+                finish_transfer_task(&ctx, res);
                 emit_affected_dirs(affected, &tx, &wake);
             });
         task_id
@@ -148,15 +155,28 @@ impl FilesEngine {
                 let mut progress =
                     TransferProgress::started(task_id, TransferKind::DeleteToTrash, total, 0);
                 emit(&tx, &wake, FilesEvent::TransferUpdated(progress.clone()));
-                let ok = match sta.delete_to_trash(paths) {
+                let safe_check = paths
+                    .iter()
+                    .try_for_each(|p| ensure_os_shell_safe_path(p).map(|_| ()));
+                let ok = match safe_check.and_then(|()| sta.delete_to_trash(paths)) {
                     Ok(()) => {
                         progress.items_done = total;
                         progress.finished = true;
                         true
                     }
                     Err(err) => {
+                        let msg = err.to_string();
                         progress.finished = true;
-                        progress.error = Some(err.to_string());
+                        progress.failed_or_skipped = true;
+                        progress.error = Some(msg.clone());
+                        emit(
+                            &tx,
+                            &wake,
+                            FilesEvent::ActionError {
+                                action: "delete_to_trash".to_owned(),
+                                error: msg,
+                            },
+                        );
                         false
                     }
                 };
@@ -318,6 +338,7 @@ impl FilesEngine {
     /// Safely renames a single item and records it on the undo stack.
     pub fn rename_item(&self, path: &Path, new_name: &str) -> io::Result<PathBuf> {
         let (target, record) = safe_rename(path, new_name)?;
+        self.notify_paths_moved_for_tags(&[(path.to_path_buf(), target.clone())]);
         self.push_undo(record);
         if let Some(parent) = path.parent() {
             emit_affected_dirs([parent.to_path_buf()], &self.event_tx, &self.wake_cb);
@@ -332,6 +353,12 @@ impl FilesEngine {
         rule: &BatchRenameRule,
     ) -> io::Result<Vec<BatchRenameItem>> {
         let (items, record) = apply_batch_rename(paths, rule)?;
+        let moved: Vec<(PathBuf, PathBuf)> = items
+            .iter()
+            .filter(|item| item.changed)
+            .map(|item| (item.original.clone(), item.target.clone()))
+            .collect();
+        self.notify_paths_moved_for_tags(&moved);
         self.push_undo(record);
         emit_affected_dirs(collect_parent_dirs(paths), &self.event_tx, &self.wake_cb);
         Ok(items)
@@ -352,6 +379,8 @@ impl FilesEngine {
             FilesEvent::UndoStackChanged { can_undo, can_redo },
         );
         if let Some(record) = &res {
+            let reversed = collect_undo_tag_moves(record, true);
+            self.notify_paths_moved_for_tags(&reversed);
             emit_affected_dirs(collect_undo_dirs(record), &self.event_tx, &self.wake_cb);
         }
         Ok(res)
@@ -372,6 +401,8 @@ impl FilesEngine {
             FilesEvent::UndoStackChanged { can_undo, can_redo },
         );
         if let Some(record) = &res {
+            let forward = collect_undo_tag_moves(record, false);
+            self.notify_paths_moved_for_tags(&forward);
             emit_affected_dirs(collect_undo_dirs(record), &self.event_tx, &self.wake_cb);
         }
         Ok(res)
@@ -388,30 +419,36 @@ impl FilesEngine {
     }
 
     pub fn open_file(&self, path: PathBuf) -> io::Result<()> {
+        let _ = ensure_os_shell_safe_path(&path)?;
         self.sta_worker.open_file(path)
     }
 
     pub fn open_with_dialog(&self, path: PathBuf) -> io::Result<()> {
+        let _ = ensure_os_shell_safe_path(&path)?;
         self.sta_worker.open_with_dialog(path)
     }
 
     pub fn show_properties(&self, path: PathBuf) -> io::Result<()> {
+        let _ = ensure_os_shell_safe_path(&path)?;
         self.sta_worker.show_properties(path)
     }
 
     pub fn open_in_terminal(&self, dir: PathBuf, terminal: TerminalKind) -> io::Result<()> {
+        let _ = ensure_os_shell_safe_path(&dir)?;
         self.sta_worker.open_in_terminal(dir, terminal)
     }
 
     pub fn query_system_context_menu(&self, path: PathBuf) -> io::Result<Vec<ShellMenuItem>> {
+        let _ = ensure_os_shell_safe_path(&path)?;
         self.sta_worker.query_system_context_menu(path)
     }
 
     pub fn invoke_system_context_menu(&self, path: PathBuf, command_id: u32) -> io::Result<()> {
+        let _ = ensure_os_shell_safe_path(&path)?;
         self.sta_worker.invoke_system_context_menu(path, command_id)
     }
 
-    fn register_task(&self) -> (u64, CancelToken) {
+    pub(super) fn register_task(&self) -> (u64, CancelToken) {
         let task_id = self.next_task_id.fetch_add(1, Ordering::AcqRel);
         let cancel = CancelToken::new();
         if let Ok(mut map) = self.task_cancels.lock() {
@@ -434,33 +471,75 @@ impl FilesEngine {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finish_transfer_task(
+struct TransferFinishCtx<'a> {
     task_id: u64,
     kind: TransferKind,
-    res: io::Result<UndoRecord>,
     source_dirs: Vec<PathBuf>,
     dest_dir: Option<PathBuf>,
-    undo: &Arc<Mutex<UndoStack>>,
-    cancels: &Arc<Mutex<HashMap<u64, CancelToken>>>,
-    tx: &mpsc::Sender<FilesEvent>,
-    wake: &Option<FilesWakeCallback>,
-) {
+    undo: &'a Arc<Mutex<UndoStack>>,
+    tag_store: &'a Arc<Mutex<TagStore>>,
+    cancels: &'a Arc<Mutex<HashMap<u64, CancelToken>>>,
+    tx: &'a mpsc::Sender<FilesEvent>,
+    wake: &'a Option<FilesWakeCallback>,
+}
+
+fn finish_transfer_task(ctx: &TransferFinishCtx<'_>, res: io::Result<UndoRecord>) {
     match res {
         Ok(record) if !record.is_empty() => {
-            if let Ok(mut guard) = undo.lock() {
+            if let UndoRecord::Move { pairs, .. } = &record {
+                sync_moved_tags(ctx.tag_store, pairs, ctx.tx, ctx.wake);
+            }
+            if let Ok(mut guard) = ctx.undo.lock() {
                 guard.push(record);
                 let (can_undo, can_redo) = (guard.can_undo(), guard.can_redo());
                 drop(guard);
-                emit(tx, wake, FilesEvent::UndoStackChanged { can_undo, can_redo });
+                emit(
+                    ctx.tx,
+                    ctx.wake,
+                    FilesEvent::UndoStackChanged { can_undo, can_redo },
+                );
             }
         }
         Ok(_) => {}
         Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-        Err(err) => emit_transfer_error(task_id, kind, err, source_dirs, dest_dir, tx, wake),
+        Err(err) => emit_transfer_error(
+            ctx.task_id,
+            ctx.kind,
+            err,
+            ctx.source_dirs.clone(),
+            ctx.dest_dir.clone(),
+            ctx.tx,
+            ctx.wake,
+        ),
     }
-    if let Ok(mut map) = cancels.lock() {
-        map.remove(&task_id);
+    if let Ok(mut map) = ctx.cancels.lock() {
+        map.remove(&ctx.task_id);
+    }
+}
+
+fn collect_undo_tag_moves(record: &UndoRecord, reversed: bool) -> Vec<(PathBuf, PathBuf)> {
+    match record {
+        UndoRecord::Rename { from, to } => {
+            if reversed {
+                vec![(to.clone(), from.clone())]
+            } else {
+                vec![(from.clone(), to.clone())]
+            }
+        }
+        UndoRecord::Move { pairs, .. } | UndoRecord::BatchRename { pairs } => {
+            if reversed {
+                pairs
+                    .iter()
+                    .rev()
+                    .map(|(from, to)| (to.clone(), from.clone()))
+                    .collect()
+            } else {
+                pairs.clone()
+            }
+        }
+        UndoRecord::CreateDir { .. }
+        | UndoRecord::CreateFile { .. }
+        | UndoRecord::Copy { .. } => Vec::new(),
     }
 }
 

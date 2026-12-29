@@ -4,10 +4,11 @@ use rune::Pixels;
 use shell_ui::i18n::files::files_strings;
 
 use crate::ui::{
-    FilesBreadcrumbItem, FilesContextMenuState, FilesDialogState, FilesEntryIconKind,
-    FilesEntryItem, FilesOpenWithApp, FilesQuickLookState, FilesShelfItem, FilesSidebarSectionKind,
-    FilesTabState, FilesToolbarMenu, FilesViewMode, HOME_PATH, HomeItem, NanoFilesState,
-    QuickLookPreviewKind,
+    FilesBreadcrumbItem, FilesCloudState, FilesContextMenuState, FilesDialogState,
+    FilesEntryIconKind, FilesEntryItem, FilesLoadErrorBanner, FilesOpenWithApp,
+    FilesQuickLookState, FilesShelfItem, FilesSidebarEntry, FilesSidebarIcon,
+    FilesSidebarSectionKind, FilesTabState, FilesToolbarMenu, FilesVcsStatus, FilesViewMode,
+    HOME_PATH, HomeItem, NanoFilesState, QuickLookPreviewKind,
 };
 
 pub type FilesSceneEntry = (&'static str, fn(&mut NanoFilesState));
@@ -50,6 +51,9 @@ pub const FILES_SCENES: &[FilesSceneEntry] = &[
     ("files-ux-dark", |state| scene_ux_showcase(state, true, false)),
     ("files-ux-rt", |state| scene_ux_showcase(state, true, true)),
     ("files-delete-confirm-dark", scene_delete_confirm_dark),
+    ("files-fs-v2-light", |state| scene_fs_v2_showcase(state, false, false)),
+    ("files-fs-v2-dark", |state| scene_fs_v2_showcase(state, true, false)),
+    ("files-fs-v2-rt", |state| scene_fs_v2_showcase(state, true, true)),
 ];
 
 /// Applies a named `--scene` preset when starting in headless single-window mode.
@@ -176,6 +180,10 @@ fn make_extra_tab(spec: ExtraTabSpec<'_>) -> FilesTabState {
             has_children: false,
             icon_kind: spec.icon_kind,
             thumbnail: None,
+            cloud_state: FilesCloudState::Local,
+            link_target: None,
+            vcs_status: FilesVcsStatus::None,
+            tag_ids: Vec::new(),
         }],
         selected_ids: Vec::new(),
         filter: Default::default(),
@@ -190,6 +198,10 @@ fn make_extra_tab(spec: ExtraTabSpec<'_>) -> FilesTabState {
         status_text: format!("1 {}", spec.item_unit),
         is_home: false,
         is_archive_view: false,
+        is_archive_writable: false,
+        is_streaming_partial: false,
+        load_error: None,
+        vcs_branch: None,
         column_levels: Vec::new(),
         column_preview: None,
     }
@@ -347,6 +359,10 @@ fn scene_files_columns_image(state: &mut NanoFilesState, dark: bool, reduce: boo
                 is_hidden: false,
                 icon_kind: FilesEntryIconKind::Image,
                 thumbnail: Some(preview_px.clone()),
+                cloud_state: FilesCloudState::Local,
+                link_target: None,
+                vcs_status: FilesVcsStatus::None,
+                tag_ids: Vec::new(),
                 depth: 0,
                 expanded: false,
                 has_children: false,
@@ -377,4 +393,69 @@ fn scene_files_columns_text_dark(state: &mut NanoFilesState) {
             truncated: false,
         },
     ));
+}
+
+fn scene_fs_v2_showcase(state: &mut NanoFilesState, dark: bool, reduce: bool) {
+    *state = NanoFilesState::sample_state(dark, reduce, false);
+    seed_sample_shelf(state);
+    let s = files_strings(state.locale);
+    state.sidebar_items.push(FilesSidebarEntry {
+        id: "vol-wsl-ubuntu".into(),
+        path: r"\\wsl.localhost\Ubuntu-24.04".into(),
+        label: "Ubuntu-24.04".into(),
+        icon: FilesSidebarIcon::WslLinux,
+        section: FilesSidebarSectionKind::Locations,
+        badge: Some(s.wsl_badge.into()),
+        disk_usage: None,
+    });
+    state.sidebar_items.push(FilesSidebarEntry {
+        id: "vol-mtp-pixel".into(),
+        path: "mtp://Pixel 9 Pro/".into(),
+        label: "Pixel 9 Pro".into(),
+        icon: FilesSidebarIcon::PortableDevice,
+        section: FilesSidebarSectionKind::Locations,
+        badge: Some(s.portable_badge.into()),
+        disk_usage: None,
+    });
+    state.sidebar_items.push(FilesSidebarEntry {
+        id: "remote-nas-dav".into(),
+        path: "nanofiles:remote/nas-dav".into(),
+        label: "NAS WebDAV".into(),
+        icon: FilesSidebarIcon::RemoteServer,
+        section: FilesSidebarSectionKind::Network,
+        badge: Some("WebDAV".into()),
+        disk_usage: None,
+    });
+    if let Some(tab) = state.primary_pane.current_tab_mut() {
+        tab.load_error = Some(FilesLoadErrorBanner {
+            location: r"\\NAS-Backup\Archive".into(),
+            host: Some("NAS-Backup".into()),
+            message: "SMB host unreachable (timed out after 1500ms)".into(),
+            is_network_offline: true,
+        });
+        tab.vcs_branch = Some("main".into());
+        if let Some(first) = tab.entries.get_mut(0) {
+            first.cloud_state = FilesCloudState::OnlineOnly;
+            first.tag_ids = vec!["blue".into(), "purple".into()];
+        }
+        if let Some(second) = tab.entries.get_mut(1) {
+            second.cloud_state = FilesCloudState::Pinned;
+            second.vcs_status = FilesVcsStatus::Modified;
+            second.tag_ids = vec!["red".into(), "orange".into(), "green".into()];
+        }
+        if let Some(third) = tab.entries.get_mut(2) {
+            third.cloud_state = FilesCloudState::Syncing;
+            third.vcs_status = FilesVcsStatus::Added;
+            third.tag_ids = vec!["green".into()];
+        }
+        if let Some(fourth) = tab.entries.get_mut(3) {
+            fourth.vcs_status = FilesVcsStatus::Untracked;
+            fourth.tag_ids = vec!["yellow".into()];
+        }
+        if let Some(fifth) = tab.entries.get_mut(4) {
+            fifth.cloud_state = FilesCloudState::Error;
+            fifth.vcs_status = FilesVcsStatus::Conflict;
+            fifth.link_target = Some(r"D:\Workspace\NanoDock\specs\summary.xlsx".into());
+        }
+    }
 }

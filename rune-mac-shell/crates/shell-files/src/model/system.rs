@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use super::{FileEntry, RemoteProtocol};
+
 /// Category of mounted storage volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VolumeKind {
@@ -12,6 +14,8 @@ pub enum VolumeKind {
     Network,
     CloudDrive,
     Optical,
+    WslDistro,
+    PortableDevice,
 }
 
 /// Metadata for a mounted disk volume, removable drive, network share, or cloud drive.
@@ -129,4 +133,79 @@ pub struct ShellMenuItem {
     /// Nested child items when this entry represents a cascading submenu (e.g. WinRAR, TortoiseSVN).
     #[serde(default)]
     pub children: Vec<ShellMenuItem>,
+}
+
+/// Saved remote server connection profile (password/secret stored separately in credential vault).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteConnectionProfile {
+    pub id: String,
+    pub name: String,
+    pub protocol: RemoteProtocol,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    #[serde(default = "default_remote_root")]
+    pub root_path: String,
+    /// Explicit user opt-in required to permit non-loopback plaintext FTP/HTTP connections.
+    #[serde(default)]
+    pub allow_insecure_plaintext: bool,
+    /// Optional expected SSH host key fingerprint (`SHA256:...`) for SFTP verification.
+    #[serde(default)]
+    pub host_fingerprint: Option<String>,
+}
+
+fn default_remote_root() -> String {
+    "/".to_owned()
+}
+
+/// Preset macOS Finder-aligned color palette for file tags (`FS-P2-04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TagColor {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Blue,
+    Purple,
+    Gray,
+}
+
+/// Definition of a user file color tag shown in the sidebar and tag picker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTagDef {
+    pub id: String,
+    pub name: String,
+    pub color: TagColor,
+}
+
+/// Version control repository kind detected purely from metadata files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VcsKind {
+    Git,
+    Svn,
+}
+
+/// Summary of the enclosing VCS repository for the active directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VcsRepoSummary {
+    pub kind: VcsKind,
+    pub root: PathBuf,
+    pub branch: String,
+    pub dirty_count: usize,
+}
+
+/// A single incremental directory mutation emitted by the native IOCP watcher (`FS-P1-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DirDeltaOp {
+    Upsert(FileEntry),
+    Remove { path: PathBuf },
+    Rename { from: PathBuf, to: FileEntry },
+}
+
+/// Coalesced incremental directory update batch emitted by the IOCP watcher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirDeltaBatch {
+    pub dir: PathBuf,
+    pub ops: Vec<DirDeltaOp>,
+    pub requires_rescan: bool,
 }

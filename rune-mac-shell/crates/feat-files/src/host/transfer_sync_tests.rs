@@ -472,6 +472,7 @@ fn cross_window_sync_optimistically_removes_in_source_and_highlights_in_dest_win
             total_size_bytes: 0,
             truncated: false,
             is_network_path: false,
+            is_partial: false,
         };
         cb.apply_dir_snapshot(snap, false, &mut state_b);
 

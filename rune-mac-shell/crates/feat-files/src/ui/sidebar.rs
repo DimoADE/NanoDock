@@ -142,6 +142,12 @@ pub fn build_sidebar(state: &NanoFilesState, theme: &MacTheme, colors: &FilesCol
         }
     }
 
+    if let Some(tags_sec) =
+        super::fs_badges::build_tags_sidebar_section(state, active_path, first, theme, colors)
+    {
+        sidebar = sidebar.section(tags_sec);
+    }
+
     sidebar = sidebar.footer(build_sidebar_footer(state, s, theme, colors));
     sidebar.build(theme).h_full().min_h(0.0)
         .on_secondary_press(|st: &mut NanoFilesState, press: PointerPress, _| {
@@ -174,6 +180,22 @@ fn build_builtin_section(
         .key(format!("nanofiles-sec-{slug}"))
         .first_section(first)
         .reveal_chevron(false);
+    if kind == FilesSidebarSectionKind::Network {
+        let s_net = files_strings(state.locale);
+        section = section.trailing(sidebar_button(
+            "nf-add-remote-server".to_owned(),
+            s_net.remote_add_server,
+            &MacIcon::PLUS,
+            |st: &mut NanoFilesState| {
+                st.dismiss_popups();
+                st.dialog = super::model::FilesDialogState::AddRemoteConnection {
+                    protocol: super::model::FilesRemoteProtocol::WebDav,
+                    allow_insecure_plaintext: false,
+                };
+                st.sync_dialog_edits();
+            },
+        ));
+    }
 
     for entry in items {
         let nav_path = entry.path.clone();
@@ -201,6 +223,21 @@ fn build_builtin_section(
                     } else {
                         st.dispatch(FilesAction::Nav(FilesNavAction::EjectDisk(path.clone())));
                     }
+                },
+            ));
+        } else if entry.icon == super::model::FilesSidebarIcon::RemoteServer
+            && let Some(conn_id) = entry.id.strip_prefix("remote-")
+        {
+            let remove_id = conn_id.to_owned();
+            item = item.trailing(sidebar_button(
+                format!("nf-rm-remote-{conn_id}"),
+                files_strings(state.locale).remote_remove_server,
+                &MacIcon::XMARK,
+                move |st| {
+                    st.dismiss_popups();
+                    st.dispatch(FilesAction::Nav(FilesNavAction::RemoveRemoteConnection(
+                        remove_id.clone(),
+                    )));
                 },
             ));
         } else if let Some(badge) = &entry.badge {

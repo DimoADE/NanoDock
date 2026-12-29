@@ -134,6 +134,8 @@ pub fn parent_browse_location(loc: &BrowseLocation) -> Option<BrowseLocation> {
             }
         }
         BrowseLocation::Archive(uri) => Some(uri.parent_location()),
+        BrowseLocation::Remote(uri) => uri.parent_uri().map(BrowseLocation::Remote),
+        BrowseLocation::Portable(_) | BrowseLocation::TagFilter { .. } => None,
         BrowseLocation::SearchResults { root, .. } => Some(BrowseLocation::Local(root.clone())),
     }
 }
@@ -170,6 +172,7 @@ pub fn enumerate_network_root(
         total_size_bytes: 0,
         is_network_path: true,
         truncated: false,
+        is_partial: false,
     })
 }
 
@@ -186,6 +189,7 @@ pub fn enumerate_unc_server_shares(
             "not a UNC server root",
         ));
     };
+    super::net_probe::probe_smb_host(&server_name, super::net_probe::DEFAULT_PROBE_TIMEOUT)?;
     let _com = ThreadComGuard::init_sta();
     let compiled = CompiledFilter::new(filter);
     let mut entries = Vec::new();
@@ -216,6 +220,7 @@ pub fn enumerate_unc_server_shares(
         total_size_bytes: 0,
         is_network_path: true,
         truncated: false,
+        is_partial: false,
     })
 }
 

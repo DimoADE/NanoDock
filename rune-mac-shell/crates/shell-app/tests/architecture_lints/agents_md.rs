@@ -207,6 +207,7 @@ fn collect_agent_doc_and_skill_paths(repo_root: &Path) -> Vec<String> {
             "docs/nanoappmanager-integration-plan.md",
             "docs/nanoarchive-integration-plan.md",
             "docs/nanofiles-integration-plan.md",
+            "docs/nanofiles-evolution-roadmap.md",
             "docs/nanoisland-integration-plan.md",
             "docs/nanoisland-v3-refactor-plan.md",
             "docs/nanomonitor-integration-plan.md",

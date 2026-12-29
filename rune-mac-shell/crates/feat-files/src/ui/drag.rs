@@ -200,7 +200,16 @@ pub(super) fn is_droppable_sidebar_dir(path: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("shell:") || lower.starts_with("nanofiles:") {
+    if lower.starts_with("shell:")
+        || lower.starts_with("nanofiles:")
+        || lower.starts_with("webdav://")
+        || lower.starts_with("ftp://")
+        || lower.starts_with("ftps://")
+        || lower.starts_with("sftp://")
+        || lower.starts_with("mtp://")
+        || lower.starts_with(r"\\wsl$\")
+        || lower.starts_with(r"\\wsl.localhost\")
+    {
         return false;
     }
     if let Some(rest) = trimmed.strip_prefix(r"\\") {
@@ -219,7 +228,16 @@ pub fn normalize_drag_out_path(raw: &str) -> Option<PathBuf> {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("shell:") {
+    if lower.starts_with("shell:")
+        || lower.starts_with("nanofiles:")
+        || lower.starts_with("webdav://")
+        || lower.starts_with("ftp://")
+        || lower.starts_with("ftps://")
+        || lower.starts_with("sftp://")
+        || lower.starts_with("mtp://")
+        || lower.starts_with(r"\\wsl$\")
+        || lower.starts_with(r"\\wsl.localhost\")
+    {
         return None;
     }
     if let Some(rest) = trimmed

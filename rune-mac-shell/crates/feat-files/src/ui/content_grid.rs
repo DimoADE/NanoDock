@@ -40,34 +40,8 @@ pub fn build_grid_view(
     theme: &MacTheme,
     colors: &FilesColors,
 ) -> El {
-    let s = files_strings(state.locale);
-    let palette = theme.palette();
-
     if tab.entries.is_empty() {
-        let msg = if tab.loading {
-            s.loading_directory
-        } else if !state.search_active && tab.filter == super::model::FilesFilter::All {
-            s.empty_folder
-        } else {
-            s.empty_filter_result
-        };
-        return col()
-            .key(format!("nanofiles-grid-empty-p{pane_idx}"))
-            .w_full()
-            .grow(1.0)
-            .center()
-            .gap(8.0)
-            .fill(colors.content_bg)
-            .child(
-                icon(&MacIcon::FOLDER, 28.0)
-                    .color(palette.label_quaternary)
-                    .a11y_hidden(),
-            )
-            .child(
-                text(msg)
-                    .font(TextStyle::new(13.0, 500.0))
-                    .color(palette.label_tertiary),
-            );
+        return build_grid_empty_view(state, pane_idx, tab, theme, colors);
     }
 
     const GRID_PRELOAD_OVERSCAN_ROWS: usize = 12;
@@ -135,7 +109,7 @@ pub fn build_grid_view(
     let vp_h = viewport_h.max(1.0);
     let last_window = Arc::new(Mutex::new((slice.start, slice.end)));
 
-    col()
+    let grid_scroll = col()
         .key(format!("nanofiles-grid-scroll-p{pane_idx}"))
         .w_full()
         .grow(1.0)
@@ -186,23 +160,112 @@ pub fn build_grid_view(
                 st.dispatch(FilesAction::FileOp(FilesFileOpAction::OpenContextMenu(ctx)));
             },
         )
-        .child(grid_col)
+        .child(grid_col);
+
+    wrap_grid_with_status_banners(state, pane_idx, tab, grid_scroll, theme, colors)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_grid_tile(
+fn build_grid_empty_view(
     state: &NanoFilesState,
     pane_idx: usize,
-    selection: &SelectionLookup<'_>,
-    entry: &FilesEntryItem,
-    entry_idx: usize,
+    tab: &FilesTabState,
     theme: &MacTheme,
     colors: &FilesColors,
 ) -> El {
+    let s = files_strings(state.locale);
     let palette = theme.palette();
-    let is_selected = selection.contains(&entry.id);
-    let active_selection = is_selected && state.window_active && state.active_pane == pane_idx;
+    if let Some(err) = &tab.load_error {
+        return col()
+            .key(format!("nanofiles-grid-error-p{pane_idx}"))
+            .w_full()
+            .grow(1.0)
+            .fill(colors.content_bg)
+            .child(super::fs_badges::build_load_error_banner(
+                err,
+                pane_idx,
+                state.locale,
+                theme,
+                colors,
+            ));
+    }
+    let msg = if tab.loading {
+        s.loading_directory
+    } else if !state.search_active && tab.filter == super::model::FilesFilter::All {
+        s.empty_folder
+    } else {
+        s.empty_filter_result
+    };
+    col()
+        .key(format!("nanofiles-grid-empty-p{pane_idx}"))
+        .w_full()
+        .grow(1.0)
+        .center()
+        .gap(8.0)
+        .fill(colors.content_bg)
+        .child(
+            icon(&MacIcon::FOLDER, 28.0)
+                .color(palette.label_quaternary)
+                .a11y_hidden(),
+        )
+        .child(
+            text(msg)
+                .font(TextStyle::new(13.0, 500.0))
+                .color(palette.label_tertiary),
+        )
+}
 
+fn wrap_grid_with_status_banners(
+    state: &NanoFilesState,
+    pane_idx: usize,
+    tab: &FilesTabState,
+    grid_scroll: El,
+    theme: &MacTheme,
+    colors: &FilesColors,
+) -> El {
+    if let Some(err) = &tab.load_error {
+        col()
+            .key(format!("nanofiles-grid-wrap-p{pane_idx}"))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .fill(colors.content_bg)
+            .child(super::fs_badges::build_load_error_banner(
+                err,
+                pane_idx,
+                state.locale,
+                theme,
+                colors,
+            ))
+            .child(grid_scroll)
+    } else if tab.loading && tab.is_streaming_partial {
+        col()
+            .key(format!("nanofiles-grid-wrap-p{pane_idx}"))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .fill(colors.content_bg)
+            .child(super::fs_badges::build_streaming_indicator(
+                state.locale,
+                theme,
+                colors,
+            ))
+            .child(grid_scroll)
+    } else {
+        grid_scroll
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_grid_tile_visuals(
+    state: &NanoFilesState,
+    pane_idx: usize,
+    entry: &FilesEntryItem,
+    is_selected: bool,
+    active_selection: bool,
+    theme: &MacTheme,
+    colors: &FilesColors,
+) -> (El, El) {
+    let palette = theme.palette();
     let has_thumb = entry.thumbnail.is_some();
     let thumb_well = el()
         .size(64.0, 64.0)
@@ -273,6 +336,30 @@ fn build_grid_tile(
                     .truncate(),
             )
     };
+    (thumb_well, label_pill)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_grid_tile(
+    state: &NanoFilesState,
+    pane_idx: usize,
+    selection: &SelectionLookup<'_>,
+    entry: &FilesEntryItem,
+    entry_idx: usize,
+    theme: &MacTheme,
+    colors: &FilesColors,
+) -> El {
+    let is_selected = selection.contains(&entry.id);
+    let active_selection = is_selected && state.window_active && state.active_pane == pane_idx;
+    let (thumb_well, label_pill) = build_grid_tile_visuals(
+        state,
+        pane_idx,
+        entry,
+        is_selected,
+        active_selection,
+        theme,
+        colors,
+    );
 
     let open_path = entry.path.clone();
     let ctx_path = entry.path.clone();
@@ -282,6 +369,8 @@ fn build_grid_tile(
     let drag_is_dir = entry.is_dir;
     let dim_opacity = entry_dim_opacity(state, &entry.path);
 
+    let grid_badges =
+        super::fs_badges::build_grid_entry_badges(entry, state, colors, active_selection);
     let tile = attach_entry_drag(
         col()
             .key(format!("nanofiles-tile-p{pane_idx}-{entry_idx}"))
@@ -346,6 +435,7 @@ fn build_grid_tile(
         )
         .child(thumb_well)
         .child(label_pill)
+        .children(grid_badges.map(|b| b.pin(None, Some(4.0), Some(4.0), None)))
         .children(super::content_list::item_checkbox(
             state, pane_idx, entry_idx, is_selected, &entry.display_name, theme,
         ).map(|checkbox| checkbox.absolute(4.0, 4.0)));

@@ -3,6 +3,7 @@
 mod engine;
 mod events;
 mod transfers;
+mod vfs_ops;
 
 pub use engine::FilesEngine;
 pub use events::{FilesEvent, FilesWakeCallback};

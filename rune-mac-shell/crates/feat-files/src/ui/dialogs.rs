@@ -72,6 +72,40 @@ pub fn build_dialog_overlay(
         FilesDialogState::AddSidebarGroup { .. } => {
             Some(build_add_sidebar_group_sheet(state, s, theme, colors))
         }
+        FilesDialogState::ArchivePassword {
+            archive_path,
+            inner_path,
+            reason,
+        } => Some(super::dialogs_fs::build_archive_password_sheet(
+            state,
+            archive_path,
+            inner_path,
+            reason,
+            s,
+            theme,
+            colors,
+        )),
+        FilesDialogState::AddRemoteConnection {
+            protocol,
+            allow_insecure_plaintext,
+        } => Some(super::dialogs_fs::build_add_remote_connection_sheet(
+            state,
+            *protocol,
+            *allow_insecure_plaintext,
+            s,
+            theme,
+            colors,
+        )),
+        FilesDialogState::CreateSymlink { parent_dir, is_dir } => {
+            Some(super::dialogs_fs::build_create_symlink_sheet(
+                state,
+                parent_dir,
+                *is_dir,
+                s,
+                theme,
+                colors,
+            ))
+        }
     }
 }
 

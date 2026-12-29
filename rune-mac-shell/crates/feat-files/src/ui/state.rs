@@ -8,12 +8,12 @@ use shell_ui::UiLocale;
 use shell_ui::i18n::files::files_strings;
 
 use super::model::{
-    DEFAULT_MILLER_COLUMN_W_DIP, FilesAction, FilesSelectionAction, FilesColumnPreview, FilesContextMenuState,
+    DEFAULT_MILLER_COLUMN_W_DIP, FilesAction, FilesColumnPreview, FilesContextMenuState,
     FilesCustomSidebarGroup, FilesDialogState, FilesInternalDrag, FilesMarqueeState,
-    FilesNewTemplateItem, FilesPaneState, FilesQuickLookState, FilesShelfItem, FilesSidebarEntry,
-    FilesSortDir, FilesSortField, FilesTabState, FilesToolbarMenu, FilesTransferStatus,
-    FilesViewMode, INSPECTOR_MIN_W_DIP, MAX_MILLER_COLUMN_W_DIP, MIN_MILLER_COLUMN_W_DIP,
-    QuickLookPreviewKind,
+    FilesNewTemplateItem, FilesPaneState, FilesQuickLookState, FilesSelectionAction,
+    FilesShelfItem, FilesSidebarEntry, FilesSortDir, FilesSortField, FilesTabState, FilesTagDef,
+    FilesToolbarMenu, FilesTransferStatus, FilesViewMode, INSPECTOR_MIN_W_DIP,
+    MAX_MILLER_COLUMN_W_DIP, MIN_MILLER_COLUMN_W_DIP, QuickLookPreviewKind,
 };
 
 /// Returns the default set of localized "New" file templates for the command bar dropdown.
@@ -59,6 +59,7 @@ pub struct NanoFilesState {
     pub primary_pane: FilesPaneState,
     pub sidebar_width: f32,
     pub sidebar_items: Vec<FilesSidebarEntry>,
+    pub tag_defs: Vec<FilesTagDef>,
     pub show_drop_shelf: bool,
     pub show_cloud: bool,
     pub archive_enabled: bool,
@@ -118,6 +119,15 @@ pub struct NanoFilesState {
     pub batch_suffix_edit: TextEdit,
     pub batch_find_edit: TextEdit,
     pub batch_replace_edit: TextEdit,
+    pub archive_password_edit: TextEdit,
+    pub remote_name_edit: TextEdit,
+    pub remote_host_edit: TextEdit,
+    pub remote_port_edit: TextEdit,
+    pub remote_user_edit: TextEdit,
+    pub remote_password_edit: TextEdit,
+    pub remote_root_edit: TextEdit,
+    pub symlink_name_edit: TextEdit,
+    pub symlink_target_edit: TextEdit,
     pub open_toolbar_menu: Option<FilesToolbarMenu>,
     pub inspector_visible: bool,
     pub viewport_height: f32,
@@ -141,6 +151,7 @@ impl Default for NanoFilesState {
             primary_pane: FilesPaneState::default(),
             sidebar_width: 214.0,
             sidebar_items: Vec::new(),
+            tag_defs: super::fs_badges::default_ui_tag_defs(UiLocale::ZhCn),
             show_drop_shelf: true,
             show_cloud: true,
             archive_enabled: false,
@@ -198,6 +209,15 @@ impl Default for NanoFilesState {
             batch_suffix_edit: TextEdit::default(),
             batch_find_edit: TextEdit::default(),
             batch_replace_edit: TextEdit::default(),
+            archive_password_edit: TextEdit::default(),
+            remote_name_edit: TextEdit::default(),
+            remote_host_edit: TextEdit::default(),
+            remote_port_edit: TextEdit::new("443".to_owned()),
+            remote_user_edit: TextEdit::default(),
+            remote_password_edit: TextEdit::default(),
+            remote_root_edit: TextEdit::new("/".to_owned()),
+            symlink_name_edit: TextEdit::default(),
+            symlink_target_edit: TextEdit::default(),
             open_toolbar_menu: None,
             inspector_visible: false,
             viewport_height: 540.0,
@@ -406,6 +426,7 @@ impl NanoFilesState {
             icon_kind: entry.icon_kind,
             thumbnail: entry.thumbnail.clone(),
             detail_note: None,
+            link_target: entry.link_target.clone(),
             preview_kind: live_for(&entry.path),
         })
     }
@@ -430,6 +451,20 @@ impl NanoFilesState {
                 self.batch_suffix_edit = TextEdit::new(suffix.clone());
                 self.batch_find_edit = TextEdit::new(find.clone());
                 self.batch_replace_edit = TextEdit::new(replace.clone());
+            }
+            FilesDialogState::ArchivePassword { .. } => {
+                self.archive_password_edit = TextEdit::default();
+            }
+            FilesDialogState::AddRemoteConnection { protocol, .. } => {
+                self.remote_name_edit = TextEdit::default();
+                self.remote_host_edit = TextEdit::default();
+                self.remote_port_edit = TextEdit::new(protocol.default_port().to_string());
+                self.remote_user_edit = TextEdit::default();
+                self.remote_password_edit = TextEdit::default();
+                self.remote_root_edit = TextEdit::new("/".to_owned());
+            }
+            FilesDialogState::CreateSymlink { .. } => {
+                self.symlink_name_edit = TextEdit::default();
             }
             _ => {}
         }

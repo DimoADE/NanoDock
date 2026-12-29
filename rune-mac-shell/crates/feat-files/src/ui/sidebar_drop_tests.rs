@@ -143,6 +143,10 @@ fn pending_scroll_to_scrolls_out_of_view_highlighted_item_into_viewport() {
             has_children: false,
             icon_kind: FilesEntryIconKind::Document,
             thumbnail: None,
+            cloud_state: Default::default(),
+            link_target: None,
+            vcs_status: Default::default(),
+            tag_ids: Vec::new(),
         })
         .collect();
     if let Some(tab) = st.primary_pane.current_tab_mut() {

@@ -42,6 +42,46 @@ impl FileKind {
     }
 }
 
+/// Synchronization state of a cloud-backed file (OneDrive, iCloud, Dropbox, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum CloudFileState {
+    #[default]
+    Local,
+    /// Online-only placeholder; opening file bytes would trigger unexpected hydration download.
+    OnlineOnly,
+    /// Placeholder whose content is currently cached locally.
+    LocallyAvailable,
+    /// Always kept on this device (pinned offline).
+    Pinned,
+    /// Currently uploading or downloading.
+    Syncing,
+    /// Sync conflict or error reported by the cloud provider.
+    Error,
+}
+
+impl CloudFileState {
+    /// Returns `true` when reading file content bytes could trigger a network hydration download.
+    #[inline]
+    #[must_use]
+    pub const fn is_online_only(self) -> bool {
+        matches!(self, Self::OnlineOnly)
+    }
+}
+
+/// Version control status badge derived from `.git` or `.svn` metadata without spawning external CLI tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum VcsFileStatus {
+    #[default]
+    None,
+    Modified,
+    Added,
+    Untracked,
+    Deleted,
+    Ignored,
+    Conflict,
+    Clean,
+}
+
 /// A single entry displayed in a directory listing, search result, or virtual archive view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
@@ -62,6 +102,14 @@ pub struct FileEntry {
     pub expanded: bool,
     pub has_children: bool,
     pub child_count: Option<usize>,
+    #[serde(default)]
+    pub cloud_state: CloudFileState,
+    #[serde(default)]
+    pub link_target: Option<String>,
+    #[serde(default)]
+    pub vcs_status: VcsFileStatus,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 impl FileEntry {
@@ -112,6 +160,10 @@ impl FileEntry {
             expanded: false,
             has_children: is_dir,
             child_count: None,
+            cloud_state: CloudFileState::Local,
+            link_target: None,
+            vcs_status: VcsFileStatus::None,
+            tags: Vec::new(),
         }
     }
 }
@@ -183,6 +235,9 @@ pub struct DirSnapshot {
     pub total_size_bytes: u64,
     pub is_network_path: bool,
     pub truncated: bool,
+    /// `true` when emitted mid-enumeration by progressive streaming (`FS-P0-01`).
+    #[serde(default)]
+    pub is_partial: bool,
 }
 
 impl DirSnapshot {
@@ -197,6 +252,7 @@ impl DirSnapshot {
             total_size_bytes: 0,
             is_network_path: false,
             truncated: false,
+            is_partial: false,
         }
     }
 }

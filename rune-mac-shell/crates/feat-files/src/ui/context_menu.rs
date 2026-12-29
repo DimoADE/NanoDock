@@ -99,7 +99,16 @@ pub fn build_context_menu_overlay(
             0,
         )
     } else if ctx.is_background {
-        (populate_background_context_menu(base, pane, s), 5, 2)
+        (
+            super::context_menu_fs::append_background_symlink_menu_item(
+                populate_background_context_menu(base, pane, s),
+                pane,
+                state,
+                s,
+            ),
+            6,
+            2,
+        )
     } else {
         // Windows supplies extension commands asynchronously. Keep the core rows anchored
         // under the pointer and let the extra rows scroll inside the remaining viewport.
@@ -370,6 +379,8 @@ fn populate_item_context_menu(
     } else {
         menu
     };
+    let menu =
+        super::context_menu_fs::append_fs_v2_item_menu_entries(menu, pane, ctx, state, s);
     let single_lower = single_path.to_ascii_lowercase();
     let is_archive_target = !multi
         && !is_folder

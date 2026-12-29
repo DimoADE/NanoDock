@@ -87,6 +87,8 @@ pub fn build_list_view(
 
     let scroll_body = if tab.loading && tab.entries.is_empty() {
         build_empty_placeholder(s.loading_directory, &MacIcon::REFRESH, theme)
+    } else if tab.entries.is_empty() && tab.load_error.is_some() {
+        el().w_full().grow(1.0).fill(colors.content_bg)
     } else if tab.entries.is_empty() {
         let msg = if !state.search_active && tab.filter == super::model::FilesFilter::All {
             s.empty_folder
@@ -98,15 +100,30 @@ pub fn build_list_view(
         build_virtual_rows(state, pane_idx, tab, body_h, theme, colors)
     };
 
-    col()
+    let mut root = col()
         .key(format!("nanofiles-list-view-p{pane_idx}"))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .fill(colors.content_bg)
         .child(header)
-        .child(el().w_full().h(theme.hairline_dip()).fill(colors.hairline))
-        .child(scroll_body)
+        .child(el().w_full().h(theme.hairline_dip()).fill(colors.hairline));
+    if let Some(err) = &tab.load_error {
+        root = root.child(super::fs_badges::build_load_error_banner(
+            err,
+            pane_idx,
+            state.locale,
+            theme,
+            colors,
+        ));
+    } else if tab.loading && tab.is_streaming_partial && !tab.entries.is_empty() {
+        root = root.child(super::fs_badges::build_streaming_indicator(
+            state.locale,
+            theme,
+            colors,
+        ));
+    }
+    root.child(scroll_body)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -261,7 +278,7 @@ fn build_list_row_columns(
             .grow(1.0)
             .shrink()
     };
-    let name_col = row()
+    let mut name_col = row()
         .grow(1.0)
         .shrink()
         .min_w(160.0)
@@ -280,6 +297,12 @@ fn build_list_row_columns(
         .child(disclosure)
         .child(icon_el)
         .child(name_widget);
+    if !is_renaming
+        && let Some(badges) =
+            super::fs_badges::build_entry_inline_badges(entry, state, colors, active_selection)
+    {
+        name_col = name_col.child(badges);
+    }
     let modified_col = row().w(COL_MODIFIED_W_DIP).px(10.0).center_y().child(
         text(&entry.modified_label)
             .font(TextStyle::new(12.0, 420.0))

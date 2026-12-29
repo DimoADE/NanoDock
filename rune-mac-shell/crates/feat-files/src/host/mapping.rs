@@ -5,16 +5,16 @@ use std::path::{Path, PathBuf};
 use nano_i18n::UiLocale;
 use rune::Pixels;
 use shell_files::{
-    BrowseLocation, FileEntry, FileKind, KnownFolderInfo, KnownFolderKind, NETWORK_LOCATION_URI,
-    PreviewContent, ShelfItem, TransferKind, TransferProgress, VolumeInfo, VolumeKind,
-    unc_server_name,
+    BrowseLocation, CloudFileState, FileEntry, FileKind, KnownFolderInfo, KnownFolderKind,
+    NETWORK_LOCATION_URI, PreviewContent, ShelfItem, TransferKind, TransferProgress, VcsFileStatus,
+    VolumeInfo, VolumeKind, unc_server_name,
 };
 use shell_ui::i18n::files::files_strings;
 
 use crate::ui::{
-    FilesBreadcrumbItem, FilesDiskUsage, FilesEntryIconKind, FilesEntryItem, FilesShelfItem,
-    FilesSidebarEntry, FilesSidebarIcon, FilesSidebarSectionKind, FilesTransferStatus,
-    QuickLookPreviewKind,
+    FilesBreadcrumbItem, FilesCloudState, FilesDiskUsage, FilesEntryIconKind, FilesEntryItem,
+    FilesShelfItem, FilesSidebarEntry, FilesSidebarIcon, FilesSidebarSectionKind,
+    FilesTransferStatus, FilesVcsStatus, QuickLookPreviewKind,
 };
 
 /// Maps `FileKind` + lowercase extension onto a semantic UI icon category.
@@ -191,6 +191,7 @@ pub fn kind_label_for_entry(entry: &FileEntry, locale: UiLocale) -> String {
     match entry.kind {
         FileKind::Directory => s.kind_folder.to_owned(),
         FileKind::Archive => s.kind_archive.to_owned(),
+        FileKind::Symlink => s.kind_symlink.to_owned(),
         FileKind::Image => ext_or(ext, s.kind_image),
         FileKind::Code => ext_or(ext, s.kind_code),
         FileKind::Audio | FileKind::Video | FileKind::Application if !ext.is_empty() => {
@@ -210,6 +211,30 @@ fn ext_or(ext: &str, fallback: &str) -> String {
         fallback.to_owned()
     } else {
         ext.to_ascii_uppercase()
+    }
+}
+
+fn map_cloud_state(state: CloudFileState) -> FilesCloudState {
+    match state {
+        CloudFileState::Local => FilesCloudState::Local,
+        CloudFileState::OnlineOnly => FilesCloudState::OnlineOnly,
+        CloudFileState::LocallyAvailable => FilesCloudState::LocallyAvailable,
+        CloudFileState::Pinned => FilesCloudState::Pinned,
+        CloudFileState::Syncing => FilesCloudState::Syncing,
+        CloudFileState::Error => FilesCloudState::Error,
+    }
+}
+
+fn map_vcs_status(status: VcsFileStatus) -> FilesVcsStatus {
+    match status {
+        VcsFileStatus::None => FilesVcsStatus::None,
+        VcsFileStatus::Modified => FilesVcsStatus::Modified,
+        VcsFileStatus::Added => FilesVcsStatus::Added,
+        VcsFileStatus::Untracked => FilesVcsStatus::Untracked,
+        VcsFileStatus::Deleted => FilesVcsStatus::Deleted,
+        VcsFileStatus::Ignored => FilesVcsStatus::Ignored,
+        VcsFileStatus::Conflict => FilesVcsStatus::Conflict,
+        VcsFileStatus::Clean => FilesVcsStatus::Clean,
     }
 }
 
@@ -237,6 +262,10 @@ pub fn map_file_entry(
         has_children: entry.has_children,
         icon_kind: map_entry_icon_kind(entry.kind, &entry.extension),
         thumbnail,
+        cloud_state: map_cloud_state(entry.cloud_state),
+        link_target: entry.link_target.clone(),
+        vcs_status: map_vcs_status(entry.vcs_status),
+        tag_ids: entry.tags.clone(),
     }
 }
 
@@ -268,6 +297,41 @@ pub fn build_breadcrumbs(location: &BrowseLocation, locale: UiLocale) -> Vec<Fil
             }
             items
         }
+        BrowseLocation::Remote(uri) => {
+            let mut items = vec![FilesBreadcrumbItem {
+                label: format!("{}://{}", uri.protocol.scheme(), uri.host),
+                path: uri.display_uri(),
+                is_archive_root: false,
+            }];
+            let mut acc = String::new();
+            for seg in uri.path.split('/').filter(|seg| !seg.is_empty()) {
+                acc.push('/');
+                acc.push_str(seg);
+                let seg_uri = shell_files::RemoteUri::new(
+                    uri.connection_id.clone(),
+                    uri.protocol,
+                    uri.host.clone(),
+                    uri.port,
+                    &acc,
+                );
+                items.push(FilesBreadcrumbItem {
+                    label: seg.to_owned(),
+                    path: seg_uri.display_uri(),
+                    is_archive_root: false,
+                });
+            }
+            items
+        }
+        BrowseLocation::Portable(uri) => vec![FilesBreadcrumbItem {
+            label: uri.device_name.clone(),
+            path: uri.display_uri(),
+            is_archive_root: false,
+        }],
+        BrowseLocation::TagFilter { tag_id } => vec![FilesBreadcrumbItem {
+            label: tag_id.clone(),
+            path: format!("{}{tag_id}", shell_files::TAG_LOCATION_PREFIX),
+            is_archive_root: false,
+        }],
         BrowseLocation::SearchResults { root, query } => {
             let mut items = build_local_breadcrumbs(root, s.section_network);
             items.push(FilesBreadcrumbItem {
@@ -409,19 +473,33 @@ pub fn build_sidebar_entries(
     });
 
     for vol in volumes {
-        let (section, icon) = match vol.kind {
-            VolumeKind::CloudDrive => (FilesSidebarSectionKind::Cloud, FilesSidebarIcon::Cloud),
-            VolumeKind::Network => (FilesSidebarSectionKind::Network, FilesSidebarIcon::Network),
+        let (section, icon, kind_badge) = match vol.kind {
+            VolumeKind::CloudDrive => (FilesSidebarSectionKind::Cloud, FilesSidebarIcon::Cloud, None),
+            VolumeKind::Network => (FilesSidebarSectionKind::Network, FilesSidebarIcon::Network, None),
             VolumeKind::Removable | VolumeKind::Optical => (
                 FilesSidebarSectionKind::Locations,
                 FilesSidebarIcon::RemovableDrive,
+                None,
+            ),
+            VolumeKind::WslDistro => (
+                FilesSidebarSectionKind::Locations,
+                FilesSidebarIcon::WslLinux,
+                Some(s.wsl_badge.to_owned()),
+            ),
+            VolumeKind::PortableDevice => (
+                FilesSidebarSectionKind::Locations,
+                FilesSidebarIcon::PortableDevice,
+                Some(s.portable_badge.to_owned()),
             ),
             VolumeKind::LocalFixed => (
                 FilesSidebarSectionKind::Locations,
                 FilesSidebarIcon::HardDrive,
+                None,
             ),
         };
-        let badge = (vol.total_bytes > 0).then(|| format_file_size(Some(vol.free_bytes)));
+        let badge = (vol.total_bytes > 0)
+            .then(|| format_file_size(Some(vol.free_bytes)))
+            .or(kind_badge);
         let disk_usage = (vol.total_bytes > 0).then(|| {
             let used = vol.total_bytes.saturating_sub(vol.free_bytes);
             FilesDiskUsage {
@@ -606,6 +684,20 @@ pub fn tab_title_for_location(location: &BrowseLocation, locale: UiLocale) -> St
                     .to_owned()
             }
         }
+        BrowseLocation::Remote(uri) => {
+            if uri.path == "/" {
+                uri.host.clone()
+            } else {
+                uri.path
+                    .rsplit('/')
+                    .next()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(&uri.host)
+                    .to_owned()
+            }
+        }
+        BrowseLocation::Portable(uri) => uri.device_name.clone(),
+        BrowseLocation::TagFilter { tag_id } => format!("#{tag_id}"),
         BrowseLocation::SearchResults { query, .. } => {
             format!("{}: {query}", s.search_placeholder)
         }

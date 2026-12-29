@@ -10,7 +10,9 @@ use shell_archive::{ArchiveError, ArchiveFormat, ArchiveIndex, Codepage};
 
 use crate::archive::detect_archive_format;
 use crate::archive::open_archive_index_cached;
+use crate::model::path_ext::to_extended_win32_path;
 use crate::model::{ArchivePreviewEntry, FileKind, PreviewContent, classify_extension};
+use crate::win_shell::cloud::is_online_only_path;
 
 /// Maximum bytes read when previewing a text or source code file (64 KiB).
 pub const MAX_TEXT_PREVIEW_BYTES: usize = 64 * 1024;
@@ -45,6 +47,12 @@ pub struct ArchivePreviewMetadata {
 /// Loads upgraded archive Quick Look metadata (format badge, encryption status, compression
 /// savings summary, and top `MAX_ARCHIVE_PREVIEW_ENTRIES` entries) via `shell-archive`.
 pub fn load_archive_preview_metadata(path: &Path) -> io::Result<ArchivePreviewMetadata> {
+    if is_online_only_path(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "cloud online-only placeholder; download required before previewing archive",
+        ));
+    }
     let detected = detect_archive_format(path).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::Unsupported,
@@ -52,10 +60,11 @@ pub fn load_archive_preview_metadata(path: &Path) -> io::Result<ArchivePreviewMe
         )
     })?;
 
-    match open_archive_index_cached(path) {
+    let io_path = to_extended_win32_path(path);
+    match open_archive_index_cached(&io_path) {
         Ok(index) => Ok(build_archive_preview_metadata(&index)),
         Err(ArchiveError::PasswordRequired) => {
-            let archive_file_bytes = fs::metadata(path).map_or(0, |m| m.len());
+            let archive_file_bytes = fs::metadata(&io_path).map_or(0, |m| m.len());
             let badge = detected.badge().to_string();
             let summary_line = format!("[{badge} · Encrypted] Password required");
             Ok(ArchivePreviewMetadata {
@@ -83,18 +92,33 @@ pub fn load_archive_preview_metadata(path: &Path) -> io::Result<ArchivePreviewMe
 }
 
 /// Loads a lightweight `PreviewContent` payload for Quick Look without heavy external decoders.
+///
+/// Online-only cloud placeholders (`CloudFileState::OnlineOnly`) are detected via
+/// `GetFileAttributesW` before opening any handle and immediately return
+/// `PreviewContent::Unsupported` so Quick Look never triggers silent cloud hydration downloads.
 pub fn load_preview(path: &Path) -> io::Result<PreviewContent> {
-    let meta = fs::metadata(path)?;
-    if meta.is_dir() {
-        return Ok(summarize_directory(path));
-    }
-
-    let size_bytes = meta.len();
+    let io_path = to_extended_win32_path(path);
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let ext = extract_ext(&name);
+
+    // FS-P0-04: Guard before any `File::open` / archive probe to prevent cloud placeholder hydration.
+    if is_online_only_path(&io_path) {
+        let size_bytes = fs::symlink_metadata(&io_path).map_or(0, |m| m.len());
+        return Ok(PreviewContent::Unsupported {
+            extension: ext,
+            size_bytes,
+        });
+    }
+
+    let meta = fs::metadata(&io_path)?;
+    if meta.is_dir() {
+        return Ok(summarize_directory(&io_path));
+    }
+
+    let size_bytes = meta.len();
 
     if detect_archive_format(path).is_some()
         && let Ok(archive_meta) = load_archive_preview_metadata(path)
@@ -116,7 +140,7 @@ pub fn load_preview(path: &Path) -> io::Result<PreviewContent> {
     let kind = classify_extension(&ext);
     match kind {
         FileKind::Image => {
-            let (width, height) = probe_image_dimensions(path).unwrap_or((0, 0));
+            let (width, height) = probe_image_dimensions(&io_path).unwrap_or((0, 0));
             Ok(PreviewContent::Image {
                 path: path.to_path_buf(),
                 width,
@@ -129,11 +153,11 @@ pub fn load_preview(path: &Path) -> io::Result<PreviewContent> {
             size_bytes,
         }),
         FileKind::Code | FileKind::Document if is_plain_text_ext(&ext) => {
-            load_text_preview(path, &ext, size_bytes)
+            load_text_preview(&io_path, &ext, size_bytes)
         }
         FileKind::Regular | FileKind::Other => {
-            if is_plain_text_ext(&ext) || looks_like_text_file(path, size_bytes) {
-                load_text_preview(path, &ext, size_bytes)
+            if is_plain_text_ext(&ext) || looks_like_text_file(&io_path, size_bytes) {
+                load_text_preview(&io_path, &ext, size_bytes)
             } else {
                 Ok(PreviewContent::Unsupported {
                     extension: ext,

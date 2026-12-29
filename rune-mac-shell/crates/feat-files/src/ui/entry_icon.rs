@@ -23,7 +23,9 @@ pub fn sidebar_mac_icon(kind: FilesSidebarIcon) -> &'static Icon {
         FilesSidebarIcon::Trash => &MacIcon::TRASH,
         FilesSidebarIcon::Cloud => &MacIcon::CLOUD,
         FilesSidebarIcon::HardDrive | FilesSidebarIcon::RemovableDrive => &MacIcon::HARD_DRIVE,
-        FilesSidebarIcon::Network => &MacIcon::NETWORK_SERVER,
+        FilesSidebarIcon::WslLinux => &MacIcon::TERMINAL,
+        FilesSidebarIcon::PortableDevice => &MacIcon::PORT_PLUG,
+        FilesSidebarIcon::Network | FilesSidebarIcon::RemoteServer => &MacIcon::NETWORK_SERVER,
         FilesSidebarIcon::Folder => &MacIcon::FOLDER,
         FilesSidebarIcon::Applications => &MacIcon::APP_GRID,
     }

@@ -100,7 +100,9 @@ pub fn files_view(state: &NanoFilesState, cx: &mut Cx<NanoFilesState>) -> El {
     if show_commands {
         main_col = main_col.child(build_command_bar(state, &theme, &colors));
     }
-    if state.archive_enabled && state.active_tab().is_some_and(|t| t.is_archive_view) {
+    if state.active_tab().is_some_and(|t| t.is_archive_view)
+        && (state.archive_enabled || state.active_tab().is_some_and(|t| t.is_archive_writable))
+    {
         main_col = main_col.child(build_archive_browse_banner(state, &theme, &colors));
     }
     main_col = main_col.child(workspace);
@@ -146,82 +148,109 @@ fn build_archive_browse_banner(
     colors: &FilesColors,
 ) -> El {
     let s = shell_ui::i18n::archive::archive_strings(state.locale);
+    let fs_copy = shell_ui::i18n::files::files_strings(state.locale);
     let pal = theme.palette();
     let accent = theme.accent_color();
     let pane = state.active_pane;
+    let is_writable = state.active_tab().is_some_and(|t| t.is_archive_writable);
     let banner_bg = accent.alpha(if theme.dark { 0.14 } else { 0.10 });
     let hairline = theme.hairline_dip();
+    let mut bar = row()
+        .key("nanofiles-archive-banner")
+        .w_full()
+        .h(32.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .fill(banner_bg)
+        .child(
+            rune::icon(&macos_kit::icons::MacIcon::ARCHIVE_BOX, 14.0)
+                .color(accent)
+                .a11y_hidden(),
+        )
+        .child(
+            rune::text(s.files_archive_banner)
+                .font(rune::TextStyle::new(12.0, 560.0))
+                .color(pal.label_primary),
+        );
+    if is_writable {
+        bar = bar
+            .child(
+                row()
+                    .key("nanofiles-archive-writable-badge")
+                    .h(20.0)
+                    .px(7.0)
+                    .radius(5.0)
+                    .center_y()
+                    .fill(colors.archive_writable_badge_bg)
+                    .child(
+                        rune::text(fs_copy.archive_writable_badge)
+                            .font(rune::TextStyle::new(10.5, 620.0))
+                            .color(colors.archive_writable_badge_fg),
+                    ),
+            )
+            .child(
+                rune::text(fs_copy.archive_drop_hint)
+                    .font(rune::TextStyle::new(11.0, 440.0))
+                    .color(pal.label_secondary)
+                    .truncate(),
+            );
+    }
+    bar = bar.child(rune::spacer());
+    if state.archive_enabled {
+        bar = bar
+            .child(
+                row()
+                    .key("nanofiles-archive-banner-extract")
+                    .h(22.0)
+                    .px(10.0)
+                    .gap(5.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(accent)
+                    .on_press(move |st: &mut NanoFilesState| {
+                        st.dispatch(FilesAction::Nav(FilesNavAction::ArchiveExtractCurrent(pane)));
+                    })
+                    .child(
+                        rune::icon(&macos_kit::icons::MacIcon::ARCHIVE_EXTRACT, 12.0)
+                            .color(rune::Color::WHITE)
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        rune::text(s.smart_extract)
+                            .font(rune::TextStyle::new(11.5, 560.0))
+                            .color(rune::Color::WHITE),
+                    ),
+            )
+            .child(
+                row()
+                    .key("nanofiles-archive-banner-open")
+                    .h(22.0)
+                    .px(10.0)
+                    .gap(5.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(colors.tab_strip_bg)
+                    .border(hairline, colors.hairline)
+                    .on_press(move |st: &mut NanoFilesState| {
+                        st.dispatch(FilesAction::Nav(FilesNavAction::ArchiveOpenCurrent(pane)));
+                    })
+                    .child(
+                        rune::icon(&macos_kit::icons::MacIcon::ARCHIVE_BOX, 12.0)
+                            .color(pal.label_primary)
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        rune::text(s.open_in_nanoarchive)
+                            .font(rune::TextStyle::new(11.5, 520.0))
+                            .color(pal.label_primary),
+                    ),
+            );
+    }
     col()
         .key("nanofiles-archive-banner-wrap")
         .w_full()
-        .child(
-            row()
-                .key("nanofiles-archive-banner")
-                .w_full()
-                .h(32.0)
-                .px(12.0)
-                .gap(8.0)
-                .center_y()
-                .fill(banner_bg)
-                .child(
-                    rune::icon(&macos_kit::icons::MacIcon::ARCHIVE_BOX, 14.0)
-                        .color(accent)
-                        .a11y_hidden(),
-                )
-                .child(
-                    rune::text(s.files_archive_banner)
-                        .font(rune::TextStyle::new(12.0, 560.0))
-                        .color(pal.label_primary),
-                )
-                .child(rune::spacer())
-                .child(
-                    row()
-                        .key("nanofiles-archive-banner-extract")
-                        .h(22.0)
-                        .px(10.0)
-                        .gap(5.0)
-                        .center_y()
-                        .radius(6.0)
-                        .fill(accent)
-                        .on_press(move |st: &mut NanoFilesState| {
-                            st.dispatch(FilesAction::Nav(FilesNavAction::ArchiveExtractCurrent(pane)));
-                        })
-                        .child(
-                            rune::icon(&macos_kit::icons::MacIcon::ARCHIVE_EXTRACT, 12.0)
-                                .color(rune::Color::WHITE)
-                                .a11y_hidden(),
-                        )
-                        .child(
-                            rune::text(s.smart_extract)
-                                .font(rune::TextStyle::new(11.5, 560.0))
-                                .color(rune::Color::WHITE),
-                        ),
-                )
-                .child(
-                    row()
-                        .key("nanofiles-archive-banner-open")
-                        .h(22.0)
-                        .px(10.0)
-                        .gap(5.0)
-                        .center_y()
-                        .radius(6.0)
-                        .fill(colors.tab_strip_bg)
-                        .border(hairline, colors.hairline)
-                        .on_press(move |st: &mut NanoFilesState| {
-                            st.dispatch(FilesAction::Nav(FilesNavAction::ArchiveOpenCurrent(pane)));
-                        })
-                        .child(
-                            rune::icon(&macos_kit::icons::MacIcon::ARCHIVE_BOX, 12.0)
-                                .color(pal.label_primary)
-                                .a11y_hidden(),
-                        )
-                        .child(
-                            rune::text(s.open_in_nanoarchive)
-                                .font(rune::TextStyle::new(11.5, 520.0))
-                                .color(pal.label_primary),
-                        ),
-                ),
-        )
+        .child(bar)
         .child(el().w_full().h(hairline).fill(colors.hairline).a11y_hidden())
 }
 

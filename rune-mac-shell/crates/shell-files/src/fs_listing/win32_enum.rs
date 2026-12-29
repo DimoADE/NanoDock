@@ -19,10 +19,17 @@ use windows::core::PCWSTR;
 /// Win32 `DRIVE_REMOTE` return value from `GetDriveTypeW`.
 const DRIVE_REMOTE: u32 = 4;
 
-use crate::model::{BrowseLocation, DirSnapshot, FileEntry, FilterSpec, SortSpec};
+use crate::model::path_ext::to_extended_win32_path;
+use crate::model::{BrowseLocation, CloudFileState, DirSnapshot, FileEntry, FilterSpec, SortSpec};
 use crate::ops::CancelToken;
+use crate::win_shell::cloud::{
+    cloud_state_from_attributes, cloud_state_from_attributes_and_tag, is_symlink_or_junction_tag,
+};
 
-use super::natural_sort::{CompiledFilter, sort_entries};
+use super::natural_sort::CompiledFilter;
+use super::win32_handle_enum::{
+    can_use_handle_enum, list_directory_handle, sort_entries_adaptive,
+};
 
 /// Difference between Windows FILETIME epoch (1601-01-01) and Unix epoch (1970-01-01) in seconds.
 const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
@@ -35,6 +42,7 @@ const CANCEL_CHECK_INTERVAL: usize = 512;
 pub struct RawFindItem<'a> {
     pub name_utf16: &'a [u16],
     pub attributes: u32,
+    pub reparse_tag: u32,
     pub size_bytes: u64,
     pub modified_unix_secs: i64,
     pub created_unix_secs: i64,
@@ -68,7 +76,24 @@ impl RawFindItem<'_> {
     #[inline]
     #[must_use]
     pub const fn is_symlink(&self) -> bool {
-        (self.attributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+        if (self.attributes & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+            return false;
+        }
+        if self.reparse_tag != 0 {
+            return is_symlink_or_junction_tag(self.reparse_tag);
+        }
+        matches!(
+            cloud_state_from_attributes(self.attributes),
+            CloudFileState::Local
+        )
+    }
+
+    /// Returns the cloud placeholder state inferred from Win32 file attributes and reparse tag
+    /// without opening the file or triggering cloud hydration (`FS-P0-04`).
+    #[inline]
+    #[must_use]
+    pub fn cloud_state(&self) -> CloudFileState {
+        cloud_state_from_attributes_and_tag(self.attributes, self.reparse_tag)
     }
 
     #[inline]
@@ -92,7 +117,7 @@ impl RawFindItem<'_> {
     /// Materializes a full `FileEntry` from this raw item and pre-decoded filename.
     #[must_use]
     pub fn into_file_entry(&self, dir: &Path, os_name: &OsString, name: String) -> FileEntry {
-        FileEntry::new(
+        let mut entry = FileEntry::new(
             dir.join(os_name),
             name,
             self.is_dir(),
@@ -103,7 +128,9 @@ impl RawFindItem<'_> {
             self.is_hidden(),
             self.is_system(),
             self.is_readonly(),
-        )
+        );
+        entry.cloud_state = self.cloud_state();
+        entry
     }
 }
 
@@ -136,7 +163,10 @@ pub fn filetime_to_unix_secs(ft: FILETIME) -> i64 {
 pub fn is_network_path(path: &Path) -> bool {
     let raw = path.to_string_lossy();
     if raw.starts_with("\\\\") {
-        if raw.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("\\\\?\\unc\\")) {
+        if raw
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("\\\\?\\unc\\"))
+        {
             return true;
         }
         // Extended local paths like `\\?\C:\...` are not UNC network paths.
@@ -210,7 +240,10 @@ where
             && seen.is_multiple_of(CANCEL_CHECK_INTERVAL)
             && tok.is_cancelled()
         {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "listing cancelled"));
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "listing cancelled",
+            ));
         }
         seen += 1;
 
@@ -226,9 +259,16 @@ where
                 && name_slice[1] == u16::from(b'.'));
 
         if !is_dot {
+            let reparse_tag = if (find_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+            {
+                find_data.dwReserved0
+            } else {
+                0
+            };
             let item = RawFindItem {
                 name_utf16: name_slice,
                 attributes: find_data.dwFileAttributes,
+                reparse_tag,
                 size_bytes: ((find_data.nFileSizeHigh as u64) << 32)
                     | (find_data.nFileSizeLow as u64),
                 modified_unix_secs: filetime_to_unix_secs(find_data.ftLastWriteTime),
@@ -267,7 +307,9 @@ pub fn enumerate_raw_dir(
     Ok(entries)
 }
 
-/// Synchronously enumerates, filters, and sorts a local directory into a `DirSnapshot`.
+/// Synchronously enumerates, filters, and sorts a local or network directory into a `DirSnapshot`.
+/// Automatically routes local fixed/removable volumes to the 64 KiB `GetFileInformationByHandleEx`
+/// direct-handle pipeline with transparent fallback to `FindFirstFileExW`.
 pub fn list_directory(
     dir: &Path,
     sort: SortSpec,
@@ -278,6 +320,10 @@ pub fn list_directory(
     if crate::win_shell::is_unc_server_root(dir) {
         return crate::win_shell::enumerate_unc_server_shares(dir, sort, filter, generation);
     }
+    if can_use_handle_enum(dir) {
+        return list_directory_handle(dir, sort, filter, generation, cancel);
+    }
+
     let compiled = CompiledFilter::new(filter);
     let mut entries = Vec::with_capacity(128);
     enumerate_raw_dir_stream(dir, cancel, |item| {
@@ -299,10 +345,13 @@ pub fn list_directory(
     if let Some(tok) = cancel
         && tok.is_cancelled()
     {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "listing cancelled"));
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "listing cancelled",
+        ));
     }
 
-    sort_entries(&mut entries, sort);
+    sort_entries_adaptive(&mut entries, sort);
 
     let total_count = entries.len();
     let total_size_bytes = entries.iter().filter_map(|e| e.size_bytes).sum();
@@ -316,6 +365,7 @@ pub fn list_directory(
         total_size_bytes,
         is_network_path: network,
         truncated: false,
+        is_partial: false,
     })
 }
 
@@ -339,7 +389,8 @@ pub fn list_directory_async(
 }
 
 fn build_search_pattern(dir: &Path) -> Vec<u16> {
-    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    let extended = to_extended_win32_path(dir);
+    let mut wide: Vec<u16> = extended.as_os_str().encode_wide().collect();
     if !matches!(wide.last().copied(), Some(0x5C | 0x2F)) {
         wide.push(b'\\' as u16);
     }

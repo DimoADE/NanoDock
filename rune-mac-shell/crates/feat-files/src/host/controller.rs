@@ -11,7 +11,8 @@ use nano_i18n::UiLocale;
 use rune::{AppHandle, Pixels, WindowHandle};
 use shell_files::archive::{clear_archive_index_cache, is_supported_archive};
 use shell_files::{
-    BrowseLocation, FilesEngine, FilterSpec, KnownFolderInfo, StaShellWorker, VolumeInfo,
+    BrowseLocation, FileTagDef, FilesEngine, FilterSpec, KnownFolderInfo, RemoteConnectionProfile,
+    StaShellWorker, VolumeInfo,
 };
 use shell_win32::{FileThumbnailLoader, OleDropTargetGuard};
 
@@ -22,7 +23,7 @@ use crate::ui::{
 };
 
 use super::bridge::FilesHostBridge;
-use super::mapping::build_sidebar_entries;
+use super::fs_v2::map_tag_defs;
 use super::routing::{
     default_initial_directory, map_new_file_templates, map_sort_field, map_view_mode,
     to_engine_sort,
@@ -69,6 +70,9 @@ pub struct FilesWindowController {
     pub(super) panes: [PaneMeta; 1],
     pub(super) next_tab_id: u64,
     pub(super) volumes: Vec<VolumeInfo>,
+    pub(super) portable_devices: Vec<VolumeInfo>,
+    pub(super) remote_connections: Vec<RemoteConnectionProfile>,
+    pub(super) tag_defs: Vec<FileTagDef>,
     pub(super) known_folders: Vec<KnownFolderInfo>,
     pub(super) clipboard_paths: Vec<PathBuf>,
     pub(super) clipboard_cut: bool,
@@ -145,6 +149,9 @@ impl FilesWindowController {
             panes: [PaneMeta::new(TabMeta::new(1, placeholder))],
             next_tab_id: 2,
             volumes: Vec::new(),
+            portable_devices: Vec::new(),
+            remote_connections: Vec::new(),
+            tag_defs: shell_files::tags::default_tag_defs(),
             known_folders: Vec::new(),
             clipboard_paths: Vec::new(),
             clipboard_cut: false,
@@ -299,6 +306,7 @@ impl FilesWindowController {
                     if let Some(provider) = self.bridge.index_search_provider() {
                         engine.set_index_search_provider(Some(provider));
                     }
+                    self.init_engine_fs_v2(&mut engine);
                     engine.refresh_volumes();
                     self.sta_shell = Some(engine.sta_worker());
                     self.engine = Some(engine);
@@ -598,14 +606,7 @@ impl FilesWindowController {
             prefs.folders_first,
         );
         let new_file_templates = map_new_file_templates(&prefs.new_file_templates);
-        let sidebar = bookmarks_changed.then(|| {
-            build_sidebar_entries(
-                &self.known_folders,
-                &self.volumes,
-                &self.prefs.custom_bookmarks,
-                self.locale,
-            )
-        });
+        let sidebar = bookmarks_changed.then(|| self.build_full_sidebar_entries());
         let rebuilt_panes = (prev_ext != prefs.show_extensions).then(|| self.build_ui_pane());
         self.handle.update(move |state, _| {
             super::sidebar::sync_sidebar(&sidebar_prefs, state);
@@ -644,14 +645,8 @@ impl FilesWindowController {
         if !self.is_open {
             return;
         }
-        let sidebar = locale_changed.then(|| {
-            build_sidebar_entries(
-                &self.known_folders,
-                &self.volumes,
-                &self.prefs.custom_bookmarks,
-                locale,
-            )
-        });
+        let sidebar = locale_changed.then(|| self.build_full_sidebar_entries());
+        let tag_defs = locale_changed.then(|| map_tag_defs(&self.tag_defs, locale));
         let panes = locale_changed.then(|| self.build_ui_pane());
         self.handle.update(move |state, _| {
             state.dark = dark;
@@ -660,6 +655,9 @@ impl FilesWindowController {
             state.tiled_sidebar = tiled_sidebar;
             if let Some(sb) = sidebar {
                 state.sidebar_items = sb;
+            }
+            if let Some(tags) = tag_defs {
+                state.tag_defs = tags;
             }
             if let Some(pane) = panes {
                 state.primary_pane = pane;
@@ -732,6 +730,9 @@ impl FilesWindowController {
             tab.search_generation = 0;
             tab.generation = gen_id;
             tab.listing_stale = false;
+            tab.is_streaming_partial = false;
+            tab.load_error = None;
+            tab.vcs_branch = None;
         }
         self.sync_extra_watched_dirs(pane);
     }

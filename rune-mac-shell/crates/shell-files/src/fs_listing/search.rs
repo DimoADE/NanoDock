@@ -99,6 +99,7 @@ pub fn search_directory_with_provider(
             total_size_bytes,
             is_network_path: false,
             truncated,
+            is_partial: false,
         });
     }
     let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
@@ -170,6 +171,7 @@ pub fn search_directory_with_provider(
         total_size_bytes,
         is_network_path: network,
         truncated,
+        is_partial: false,
     })
 }
 

@@ -38,6 +38,10 @@ fn make_entry(idx: usize) -> FilesEntryItem {
         has_children: false,
         icon_kind: FilesEntryIconKind::Document,
         thumbnail: None,
+        cloud_state: Default::default(),
+        link_target: None,
+        vcs_status: Default::default(),
+        tag_ids: Vec::new(),
     }
 }
 

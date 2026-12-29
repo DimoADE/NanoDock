@@ -60,6 +60,9 @@ impl FilesWindowController {
         state: &mut NanoFilesState,
         self_weak: &Weak<Mutex<Self>>,
     ) {
+        if self.handle_fs_v2_nav_action(&action, state) {
+            return;
+        }
         match action {
             FilesNavAction::Navigate(pane, raw_path) => {
                 self.navigate_to_raw_path(pane, &raw_path, state);
@@ -127,7 +130,11 @@ impl FilesWindowController {
             | FilesNavAction::RemoveSidebarGroup(_)
             | FilesNavAction::RemoveGroupPath { .. }
             | FilesNavAction::PinFolders { .. }
-            | FilesNavAction::EjectDisk(_) => {}
+            | FilesNavAction::EjectDisk(_)
+            | FilesNavAction::RetryOfflineHost { .. }
+            | FilesNavAction::UnlockArchive { .. }
+            | FilesNavAction::SaveRemoteConnection { .. }
+            | FilesNavAction::RemoveRemoteConnection(_) => {}
         }
     }
 
@@ -258,6 +265,8 @@ impl FilesWindowController {
         state.active_pane = pane;
         let loc = if trimmed == HOME_PATH {
             BrowseLocation::Home
+        } else if let Some(special) = self.resolve_special_navigation(trimmed) {
+            special
         } else {
             BrowseLocation::from_user_path(
                 PathBuf::from(trimmed),
@@ -327,6 +336,13 @@ impl FilesWindowController {
             || shell_files::is_unc_server_root(&path) || path.is_dir(),
             |(d, _)| d,
         );
+        if is_dir
+            && let Some(special) = self.resolve_special_navigation(raw_path)
+        {
+            self.navigate_pane_internal(pane, special, true);
+            self.sync_pane_into_ui(pane, state);
+            return;
+        }
         let is_archive = entry_meta.is_some_and(|(_, a)| a) || is_supported_archive(&path);
         if !is_dir
             && is_archive
@@ -343,6 +359,9 @@ impl FilesWindowController {
             let loc = BrowseLocation::from_user_path(path, browse_archives);
             self.navigate_pane_internal(pane, loc, true);
             self.sync_pane_into_ui(pane, state);
+            return;
+        }
+        if !self.is_path_os_shell_safe(&path) {
             return;
         }
         if let Some(sta) = self.sta_shell.clone() {

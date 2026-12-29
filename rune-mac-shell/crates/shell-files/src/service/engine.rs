@@ -1,5 +1,6 @@
-//! Core `FilesEngine` facade: navigation, generation gating, watcher, search, sizing, preview,
-//! volumes, and Drop Shelf accessors.
+//! Core `FilesEngine` facade: progressive streaming navigation (`FS-P0-01`), isolated local vs.
+//! network worker pools (`FS-P0-03`), IOCP incremental delta watching (`FS-P1-02`), search,
+//! sizing, preview, volumes, and Drop Shelf accessors.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -7,20 +8,37 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use crate::archive::list_archive_dir;
+use crate::archive::{ArchiveListResult, Codepage, list_archive_dir_checked};
 use crate::fs_listing::{
-    IndexSearchProvider, SearchOptions, calculate_folder_size, list_directory,
-    search_directory_with_provider,
+    IndexSearchProvider, SearchOptions, calculate_folder_size, is_network_path,
+    list_directory_progressive, search_directory_with_provider,
 };
-use crate::model::{BrowseLocation, FilterSpec, SortSpec};
+use crate::model::{
+    ArchiveUri, BrowseLocation, DirDeltaOp, DirSnapshot, FileEntry, FileKind, FilterSpec,
+    PortableUri, RemoteUri, SortSpec,
+};
 use crate::ops::{CancelToken, UndoStack};
+use crate::portable::PortableHostClient;
 use crate::preview::load_preview;
+use crate::remote::{
+    MemoryCredentialStore, RemoteCredentialStore, RemoteProfileStore, list_remote_snapshot,
+};
 use crate::shelf::DropShelf;
-use crate::watcher::DebouncedDirWatcher;
-use crate::win_shell::{StaShellWorker, enumerate_known_folders, enumerate_volumes};
+use crate::tags::TagStore;
+use crate::vcs::VcsThrottle;
+use crate::watcher::{DEFAULT_DEBOUNCE_MS, DebouncedDirWatcher};
+use crate::win_shell::net_probe::{
+    DEFAULT_PROBE_TIMEOUT, extract_unc_host, global_net_probe, probe_smb_host,
+};
+use crate::win_shell::{
+    StaShellWorker, detect_onedrive_paths, enumerate_known_folders, enumerate_volumes,
+    read_reparse_target,
+};
 
 use super::events::{FilesEvent, FilesWakeCallback};
+use super::vfs_ops::{apply_tags_from_store, has_enclosing_vcs_repo, run_vcs_scan_for_dir};
 
 struct PreviewSlotState {
     pending: Option<(u64, PathBuf)>,
@@ -33,9 +51,12 @@ struct PreviewSlot {
     cv: Condvar,
 }
 
-/// Small bounded reusable worker pool replacing per-navigation/search/size/volume `spawn` calls.
-/// Jobs share a FIFO queue across a fixed number of named threads and are joined on `Drop`.
+/// Bounded local worker pool for local enumeration, archives, tags, VCS, search, and sizing.
 const ENGINE_WORKER_THREADS: usize = 4;
+/// Dedicated isolated worker pool for LAN Network, SMB/UNC, and remote protocol I/O (`FS-P0-03`).
+const ENGINE_NET_WORKER_THREADS: usize = 2;
+/// Upper bound on inline symlink reparse-target lookups per directory snapshot.
+const MAX_SYMLINK_TARGETS_PER_DIR: usize = 64;
 
 type PoolJob = Box<dyn FnOnce() + Send + 'static>;
 
@@ -45,13 +66,13 @@ struct WorkerPoolShared {
     shutdown: AtomicBool,
 }
 
-struct WorkerPool {
+pub(super) struct WorkerPool {
     shared: Arc<WorkerPoolShared>,
     workers: Vec<JoinHandle<()>>,
 }
 
 impl WorkerPool {
-    fn new(threads: usize) -> Self {
+    fn new(threads: usize, name_prefix: &'static str) -> Self {
         let shared = Arc::new(WorkerPoolShared {
             queue: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
@@ -61,7 +82,7 @@ impl WorkerPool {
             .filter_map(|idx| {
                 let shared = Arc::clone(&shared);
                 thread::Builder::new()
-                    .name(format!("nanofiles-worker-{idx}"))
+                    .name(format!("{name_prefix}-{idx}"))
                     .spawn(move || worker_pool_loop(&shared))
                     .ok()
             })
@@ -69,7 +90,7 @@ impl WorkerPool {
         Self { shared, workers }
     }
 
-    fn submit(&self, job: impl FnOnce() + Send + 'static) {
+    pub(super) fn submit(&self, job: impl FnOnce() + Send + 'static) {
         if self.shared.shutdown.load(Ordering::Acquire) {
             return;
         }
@@ -116,6 +137,22 @@ fn worker_pool_loop(shared: &WorkerPoolShared) {
     }
 }
 
+struct NavJobCtx {
+    generation: u64,
+    sort: SortSpec,
+    filter: FilterSpec,
+    cancel: CancelToken,
+    gen_counter: Arc<AtomicU64>,
+    tx: mpsc::Sender<FilesEvent>,
+    wake: Option<FilesWakeCallback>,
+    index_provider: Option<Arc<dyn IndexSearchProvider>>,
+    remote_profiles: Arc<Mutex<RemoteProfileStore>>,
+    remote_credentials: Arc<Mutex<Arc<dyn RemoteCredentialStore>>>,
+    portable_client: Arc<PortableHostClient>,
+    tag_store: Arc<Mutex<TagStore>>,
+    vcs_throttle: Arc<Mutex<VcsThrottle>>,
+}
+
 /// High-level facade for all NanoFiles background I/O and system integrations.
 pub struct FilesEngine {
     pub(super) generation: Arc<AtomicU64>,
@@ -124,7 +161,8 @@ pub struct FilesEngine {
     pub(super) next_preview_id: Arc<AtomicU64>,
     preview_slot: Arc<PreviewSlot>,
     preview_worker: Mutex<Option<JoinHandle<()>>>,
-    worker_pool: WorkerPool,
+    pub(super) worker_pool: WorkerPool,
+    pub(super) net_worker_pool: WorkerPool,
     pub(super) active_list_cancel: Option<CancelToken>,
     pub(super) active_search_cancel: Option<CancelToken>,
     pub(super) task_cancels: Arc<Mutex<HashMap<u64, CancelToken>>>,
@@ -132,6 +170,11 @@ pub struct FilesEngine {
     pub(super) shelf: DropShelf,
     pub(super) watcher: DebouncedDirWatcher,
     pub(super) sta_worker: Arc<StaShellWorker>,
+    pub(super) remote_profiles: Arc<Mutex<RemoteProfileStore>>,
+    pub(super) remote_credentials: Arc<Mutex<Arc<dyn RemoteCredentialStore>>>,
+    pub(super) portable_client: Arc<PortableHostClient>,
+    pub(super) tag_store: Arc<Mutex<TagStore>>,
+    pub(super) vcs_throttle: Arc<Mutex<VcsThrottle>>,
     pub(super) event_tx: mpsc::Sender<FilesEvent>,
     pub(super) event_rx: mpsc::Receiver<FilesEvent>,
     pub(super) wake_cb: Option<FilesWakeCallback>,
@@ -139,15 +182,81 @@ pub struct FilesEngine {
 }
 
 impl FilesEngine {
-    /// Creates a new `FilesEngine` with its private STA Shell worker and inactive watcher.
+    /// Creates a new `FilesEngine` using the default `%LOCALAPPDATA%\NanoDock\nanofiles\` store
+    /// directory (falling back to `std::env::temp_dir()`).
     pub fn new(wake_cb: Option<FilesWakeCallback>) -> io::Result<Self> {
+        Self::with_data_dir(wake_cb, default_data_dir())
+    }
+
+    /// Creates a new `FilesEngine` whose persistent remote profiles and color tag journal live
+    /// under `data_dir` (non-blocking and fault-tolerant if store files are missing or corrupt).
+    pub fn with_data_dir(
+        wake_cb: Option<FilesWakeCallback>,
+        data_dir: PathBuf,
+    ) -> io::Result<Self> {
         let (event_tx, event_rx) = mpsc::channel();
-        let watch_tx = event_tx.clone();
-        let watch_wake = wake_cb.clone();
-        let watcher = DebouncedDirWatcher::new(Box::new(move |dir| {
-            emit(&watch_tx, &watch_wake, FilesEvent::DirectoryChanged(dir));
-        }));
         let sta_worker = Arc::new(StaShellWorker::spawn()?);
+
+        let profiles_path = data_dir.join("remote_profiles.json");
+        let remote_store = match RemoteProfileStore::load(profiles_path.clone()) {
+            Ok(store) => store,
+            Err(err) => {
+                eprintln!(
+                    "[shell-files] remote profile store load failed at '{}': {err}; falling back to empty",
+                    profiles_path.display()
+                );
+                RemoteProfileStore::empty(profiles_path)
+            }
+        };
+
+        let tags_path = data_dir.join("tags.jsonl");
+        let mut tags = match TagStore::open(tags_path.clone()) {
+            Ok(store) => store,
+            Err(err) => {
+                eprintln!(
+                    "[shell-files] tag store load failed at '{}': {err}; falling back to in-memory",
+                    tags_path.display()
+                );
+                TagStore::in_memory()
+            }
+        };
+        let cloud_roots: Vec<PathBuf> = detect_onedrive_paths()
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
+        tags.set_cloud_roots(cloud_roots);
+
+        let tag_store = Arc::new(Mutex::new(tags));
+        let remote_profiles = Arc::new(Mutex::new(remote_store));
+        let default_creds: Arc<dyn RemoteCredentialStore> = Arc::new(MemoryCredentialStore::new());
+        let remote_credentials = Arc::new(Mutex::new(default_creds));
+        let portable_client = Arc::new(PortableHostClient::default());
+        let vcs_throttle = Arc::new(Mutex::new(VcsThrottle::default()));
+
+        let change_tx = event_tx.clone();
+        let change_wake = wake_cb.clone();
+        let delta_tx = event_tx.clone();
+        let delta_wake = wake_cb.clone();
+        let delta_tags = Arc::clone(&tag_store);
+        let watcher = DebouncedDirWatcher::with_delta_callback(
+            Box::new(move |dir| {
+                emit(&change_tx, &change_wake, FilesEvent::DirectoryChanged(dir));
+            }),
+            Box::new(move |mut batch| {
+                if let Ok(store) = delta_tags.lock() {
+                    for op in &mut batch.ops {
+                        match op {
+                            DirDeltaOp::Upsert(entry) | DirDeltaOp::Rename { to: entry, .. } => {
+                                entry.tags = store.tags_for_path(&entry.path);
+                            }
+                            DirDeltaOp::Remove { .. } => {}
+                        }
+                    }
+                }
+                emit(&delta_tx, &delta_wake, FilesEvent::DirDeltaApplied(batch));
+            }),
+            Duration::from_millis(DEFAULT_DEBOUNCE_MS),
+        );
 
         Ok(Self {
             generation: Arc::new(AtomicU64::new(0)),
@@ -163,7 +272,8 @@ impl FilesEngine {
                 cv: Condvar::new(),
             }),
             preview_worker: Mutex::new(None),
-            worker_pool: WorkerPool::new(ENGINE_WORKER_THREADS),
+            worker_pool: WorkerPool::new(ENGINE_WORKER_THREADS, "nanofiles-worker"),
+            net_worker_pool: WorkerPool::new(ENGINE_NET_WORKER_THREADS, "nanofiles-net-worker"),
             active_list_cancel: None,
             active_search_cancel: None,
             task_cancels: Arc::new(Mutex::new(HashMap::new())),
@@ -171,6 +281,11 @@ impl FilesEngine {
             shelf: DropShelf::new(),
             watcher,
             sta_worker,
+            remote_profiles,
+            remote_credentials,
+            portable_client,
+            tag_store,
+            vcs_throttle,
             event_tx,
             event_rx,
             wake_cb,
@@ -247,8 +362,66 @@ impl FilesEngine {
         let cancel = CancelToken::new();
         self.active_list_cancel = Some(cancel.clone());
 
-        match &location {
+        self.configure_watcher_for_location(&location, force_rewatch);
+
+        // Fast-fail hosts already known to be offline without waiting behind slow net_worker_pool jobs.
+        if let BrowseLocation::Local(dir) = &location
+            && let Some(host) = extract_unc_host(dir)
+            && global_net_probe().is_cached_offline(&host)
+            && let Err(err) = probe_smb_host(&host, DEFAULT_PROBE_TIMEOUT)
+        {
+            emit(
+                &self.event_tx,
+                &self.wake_cb,
+                FilesEvent::DirLoadError {
+                    generation,
+                    location,
+                    error: err.to_string(),
+                },
+            );
+            return generation;
+        }
+
+        let use_net_pool = match &location {
+            BrowseLocation::Network | BrowseLocation::Remote(_) => true,
+            BrowseLocation::Local(dir) => is_network_path(dir),
+            _ => false,
+        };
+
+        let ctx = NavJobCtx {
+            generation,
+            sort,
+            filter,
+            cancel,
+            gen_counter: Arc::clone(&self.generation),
+            tx: self.event_tx.clone(),
+            wake: self.wake_cb.clone(),
+            index_provider: self.index_provider.clone(),
+            remote_profiles: Arc::clone(&self.remote_profiles),
+            remote_credentials: Arc::clone(&self.remote_credentials),
+            portable_client: Arc::clone(&self.portable_client),
+            tag_store: Arc::clone(&self.tag_store),
+            vcs_throttle: Arc::clone(&self.vcs_throttle),
+        };
+
+        let pool = if use_net_pool {
+            &self.net_worker_pool
+        } else {
+            &self.worker_pool
+        };
+        pool.submit(move || execute_navigation(location, &ctx));
+        generation
+    }
+
+    fn configure_watcher_for_location(&mut self, location: &BrowseLocation, force_rewatch: bool) {
+        match location {
             BrowseLocation::Local(dir) if !crate::win_shell::is_unc_server_root(dir) => {
+                if let Some(host) = extract_unc_host(dir)
+                    && global_net_probe().is_cached_offline(&host)
+                {
+                    self.watcher.stop();
+                    return;
+                }
                 let res = if force_rewatch {
                     self.watcher.rewatch(dir.clone())
                 } else {
@@ -265,62 +438,13 @@ impl FilesEngine {
             | BrowseLocation::Home
             | BrowseLocation::Network
             | BrowseLocation::Archive(_)
+            | BrowseLocation::Remote(_)
+            | BrowseLocation::Portable(_)
+            | BrowseLocation::TagFilter { .. }
             | BrowseLocation::SearchResults { .. } => {
                 self.watcher.stop();
             }
         }
-
-        let gen_counter = Arc::clone(&self.generation);
-        let tx = self.event_tx.clone();
-        let wake = self.wake_cb.clone();
-        let provider = self.index_provider.clone();
-        self.worker_pool.submit(move || {
-                let result = match &location {
-                    BrowseLocation::Home => Ok(crate::model::DirSnapshot::empty(generation, BrowseLocation::Home)),
-                    BrowseLocation::Network => {
-                        crate::win_shell::enumerate_network_root(sort, &filter, generation)
-                    }
-                    BrowseLocation::Local(dir) => {
-                        list_directory(dir, sort, &filter, generation, Some(&cancel))
-                    }
-                    BrowseLocation::Archive(uri) => {
-                        list_archive_dir(uri, sort, &filter, generation)
-                    }
-                    BrowseLocation::SearchResults { root, query } => {
-                        let mut opts = SearchOptions {
-                            filter: filter.clone(),
-                            sort,
-                            ..SearchOptions::default()
-                        };
-                        opts.filter.query = query.clone();
-                        search_directory_with_provider(
-                            root,
-                            &opts,
-                            generation,
-                            &cancel,
-                            provider.as_deref(),
-                        )
-                    }
-                };
-                if gen_counter.load(Ordering::Acquire) != generation {
-                    return;
-                }
-                match result {
-                    Ok(snapshot) => emit(&tx, &wake, FilesEvent::DirLoaded(snapshot)),
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                    Err(err) => emit(
-                        &tx,
-                        &wake,
-                        FilesEvent::DirLoadError {
-                            generation,
-                            location,
-                            error: err.to_string(),
-                        },
-                    ),
-                }
-            });
-
-        generation
     }
 
     /// Immediately stops directory watching and cancels active listing/search tasks.
@@ -350,30 +474,34 @@ impl FilesEngine {
         let tx = self.event_tx.clone();
         let wake = self.wake_cb.clone();
         let provider = self.index_provider.clone();
+        let tag_store = Arc::clone(&self.tag_store);
         self.worker_pool.submit(move || {
-                let res = search_directory_with_provider(
-                    &root,
-                    &options,
-                    generation,
-                    &cancel,
-                    provider.as_deref(),
-                );
-                if gen_counter.load(Ordering::Acquire) != generation {
-                    return;
+            let res = search_directory_with_provider(
+                &root,
+                &options,
+                generation,
+                &cancel,
+                provider.as_deref(),
+            );
+            if gen_counter.load(Ordering::Acquire) != generation {
+                return;
+            }
+            match res {
+                Ok(mut snapshot) => {
+                    apply_tags_from_store(&tag_store, &mut snapshot.entries);
+                    emit(&tx, &wake, FilesEvent::SearchCompleted(snapshot));
                 }
-                match res {
-                    Ok(snapshot) => emit(&tx, &wake, FilesEvent::SearchCompleted(snapshot)),
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                    Err(err) => emit(
-                        &tx,
-                        &wake,
-                        FilesEvent::SearchError {
-                            generation,
-                            error: err.to_string(),
-                        },
-                    ),
-                }
-            });
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => emit(
+                    &tx,
+                    &wake,
+                    FilesEvent::SearchError {
+                        generation,
+                        error: err.to_string(),
+                    },
+                ),
+            }
+        });
         generation
     }
 
@@ -391,10 +519,10 @@ impl FilesEngine {
         let tx = self.event_tx.clone();
         let wake = self.wake_cb.clone();
         self.worker_pool.submit(move || {
-                if let Ok(result) = calculate_folder_size(&path, &worker_cancel) {
-                    emit(&tx, &wake, FilesEvent::FolderSizeComputed(result));
-                }
-            });
+            if let Ok(result) = calculate_folder_size(&path, &worker_cancel) {
+                emit(&tx, &wake, FilesEvent::FolderSizeComputed(result));
+            }
+        });
         cancel
     }
 
@@ -423,22 +551,22 @@ impl FilesEngine {
         request_id
     }
 
-    /// Refreshes mounted volumes, OneDrive roots, and Known Folders asynchronously.
+    /// Refreshes mounted volumes, OneDrive roots, WSL distros, and Known Folders asynchronously.
     pub fn refresh_volumes(&self) {
         let tx = self.event_tx.clone();
         let wake = self.wake_cb.clone();
         self.worker_pool.submit(move || {
-                let volumes = enumerate_volumes();
-                let known_folders = enumerate_known_folders();
-                emit(
-                    &tx,
-                    &wake,
-                    FilesEvent::VolumesRefreshed {
-                        volumes,
-                        known_folders,
-                    },
-                );
-            });
+            let volumes = enumerate_volumes();
+            let known_folders = enumerate_known_folders();
+            emit(
+                &tx,
+                &wake,
+                FilesEvent::VolumesRefreshed {
+                    volumes,
+                    known_folders,
+                },
+            );
+        });
     }
 
     #[must_use]
@@ -454,6 +582,7 @@ impl FilesEngine {
 impl Drop for FilesEngine {
     fn drop(&mut self) {
         self.stop_watching();
+        self.portable_client.shutdown();
         if let Ok(mut state) = self.preview_slot.state.lock() {
             state.shutdown = true;
             state.pending = None;
@@ -463,6 +592,240 @@ impl Drop for FilesEngine {
             && let Some(handle) = guard.take()
         {
             let _ = handle.join();
+        }
+    }
+}
+
+fn default_data_dir() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA")
+        && !local.is_empty()
+    {
+        return PathBuf::from(local).join("NanoDock").join("nanofiles");
+    }
+    std::env::temp_dir().join("NanoDock").join("nanofiles")
+}
+
+fn execute_navigation(location: BrowseLocation, ctx: &NavJobCtx) {
+    match location {
+        BrowseLocation::Home => {
+            emit_dir_result(
+                ctx,
+                BrowseLocation::Home,
+                Ok(DirSnapshot::empty(ctx.generation, BrowseLocation::Home)),
+            );
+        }
+        BrowseLocation::Network => {
+            let res = crate::win_shell::enumerate_network_root(
+                ctx.sort,
+                &ctx.filter,
+                ctx.generation,
+            );
+            emit_dir_result(ctx, BrowseLocation::Network, res);
+        }
+        BrowseLocation::Local(dir) => execute_local_navigation(dir, ctx),
+        BrowseLocation::Archive(uri) => execute_archive_navigation(uri, ctx),
+        BrowseLocation::Remote(uri) => execute_remote_navigation(uri, ctx),
+        BrowseLocation::Portable(uri) => execute_portable_navigation(uri, ctx),
+        BrowseLocation::TagFilter { tag_id } => execute_tag_filter_navigation(tag_id, ctx),
+        BrowseLocation::SearchResults { root, query } => {
+            let mut opts = SearchOptions {
+                filter: ctx.filter.clone(),
+                sort: ctx.sort,
+                ..SearchOptions::default()
+            };
+            opts.filter.query = query.clone();
+            let res = search_directory_with_provider(
+                &root,
+                &opts,
+                ctx.generation,
+                &ctx.cancel,
+                ctx.index_provider.as_deref(),
+            )
+            .map(|mut snap| {
+                apply_tags_from_store(&ctx.tag_store, &mut snap.entries);
+                snap
+            });
+            emit_dir_result(ctx, BrowseLocation::SearchResults { root, query }, res);
+        }
+    }
+}
+
+fn execute_local_navigation(dir: PathBuf, ctx: &NavJobCtx) {
+    if let Some(host) = extract_unc_host(&dir)
+        && let Err(err) = probe_smb_host(&host, DEFAULT_PROBE_TIMEOUT)
+    {
+        emit_dir_result(ctx, BrowseLocation::Local(dir), Err(err));
+        return;
+    }
+
+    let result = list_directory_progressive(
+        &dir,
+        ctx.sort,
+        &ctx.filter,
+        ctx.generation,
+        Some(&ctx.cancel),
+        |mut chunk| {
+            if !chunk.is_partial || ctx.gen_counter.load(Ordering::Acquire) != ctx.generation {
+                return;
+            }
+            apply_tags_from_store(&ctx.tag_store, &mut chunk.entries);
+            emit(&ctx.tx, &ctx.wake, FilesEvent::DirSnapshotChunk(chunk));
+        },
+    );
+
+    if ctx.gen_counter.load(Ordering::Acquire) != ctx.generation {
+        return;
+    }
+
+    match result {
+        Ok(mut snapshot) => {
+            if !snapshot.is_network_path {
+                populate_symlink_targets(&mut snapshot.entries, MAX_SYMLINK_TARGETS_PER_DIR);
+            }
+            apply_tags_from_store(&ctx.tag_store, &mut snapshot.entries);
+
+            let vcs_entries = (!snapshot.is_network_path && has_enclosing_vcs_repo(&dir))
+                .then(|| snapshot.entries.clone());
+
+            emit(&ctx.tx, &ctx.wake, FilesEvent::DirLoaded(snapshot));
+
+            if let Some(entries) = vcs_entries
+                && ctx.gen_counter.load(Ordering::Acquire) == ctx.generation
+            {
+                run_vcs_scan_for_dir(dir, Some(entries), &ctx.vcs_throttle, &ctx.tx, &ctx.wake);
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+        Err(err) => emit(
+            &ctx.tx,
+            &ctx.wake,
+            FilesEvent::DirLoadError {
+                generation: ctx.generation,
+                location: BrowseLocation::Local(dir),
+                error: err.to_string(),
+            },
+        ),
+    }
+}
+
+fn execute_archive_navigation(uri: ArchiveUri, ctx: &NavJobCtx) {
+    let res = list_archive_dir_checked(
+        &uri,
+        Codepage::Auto,
+        ctx.sort,
+        &ctx.filter,
+        ctx.generation,
+    );
+    if ctx.gen_counter.load(Ordering::Acquire) != ctx.generation {
+        return;
+    }
+    match res {
+        Ok(ArchiveListResult::Ok(snapshot)) => {
+            emit(&ctx.tx, &ctx.wake, FilesEvent::DirLoaded(snapshot));
+        }
+        Ok(ArchiveListResult::PasswordRequired { reason }) => {
+            emit(
+                &ctx.tx,
+                &ctx.wake,
+                FilesEvent::ArchivePasswordRequired {
+                    generation: ctx.generation,
+                    uri,
+                    reason,
+                },
+            );
+        }
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+        Err(err) => emit(
+            &ctx.tx,
+            &ctx.wake,
+            FilesEvent::DirLoadError {
+                generation: ctx.generation,
+                location: BrowseLocation::Archive(uri),
+                error: err.to_string(),
+            },
+        ),
+    }
+}
+
+fn execute_remote_navigation(uri: RemoteUri, ctx: &NavJobCtx) {
+    let profile = ctx
+        .remote_profiles
+        .lock()
+        .ok()
+        .and_then(|store| store.find(&uri.connection_id).cloned());
+    let Some(profile) = profile else {
+        let err = io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("remote connection '{}' not found", uri.connection_id),
+        );
+        emit_dir_result(ctx, BrowseLocation::Remote(uri), Err(err));
+        return;
+    };
+    let cred_store = match ctx.remote_credentials.lock() {
+        Ok(guard) => Arc::clone(&*guard),
+        Err(_) => {
+            let err = io::Error::other("remote credential store lock poisoned");
+            emit_dir_result(ctx, BrowseLocation::Remote(uri), Err(err));
+            return;
+        }
+    };
+    let res = list_remote_snapshot(
+        &uri,
+        &profile,
+        cred_store.as_ref(),
+        ctx.sort,
+        &ctx.filter,
+        ctx.generation,
+    );
+    emit_dir_result(ctx, BrowseLocation::Remote(uri), res);
+}
+
+fn execute_portable_navigation(uri: PortableUri, ctx: &NavJobCtx) {
+    let res = ctx
+        .portable_client
+        .list_snapshot(&uri, ctx.sort, &ctx.filter, ctx.generation);
+    emit_dir_result(ctx, BrowseLocation::Portable(uri), res);
+}
+
+fn execute_tag_filter_navigation(tag_id: String, ctx: &NavJobCtx) {
+    let store_copy = ctx.tag_store.lock().ok().map(|guard| guard.clone());
+    let snapshot = match store_copy {
+        Some(store) => store.build_tag_snapshot(&tag_id, ctx.sort, &ctx.filter, ctx.generation),
+        None => DirSnapshot::empty(ctx.generation, BrowseLocation::TagFilter { tag_id }),
+    };
+    if ctx.gen_counter.load(Ordering::Acquire) == ctx.generation {
+        emit(&ctx.tx, &ctx.wake, FilesEvent::DirLoaded(snapshot));
+    }
+}
+
+fn emit_dir_result(ctx: &NavJobCtx, location: BrowseLocation, result: io::Result<DirSnapshot>) {
+    if ctx.gen_counter.load(Ordering::Acquire) != ctx.generation {
+        return;
+    }
+    match result {
+        Ok(snapshot) => emit(&ctx.tx, &ctx.wake, FilesEvent::DirLoaded(snapshot)),
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+        Err(err) => emit(
+            &ctx.tx,
+            &ctx.wake,
+            FilesEvent::DirLoadError {
+                generation: ctx.generation,
+                location,
+                error: err.to_string(),
+            },
+        ),
+    }
+}
+
+fn populate_symlink_targets(entries: &mut [FileEntry], max_count: usize) {
+    let mut resolved = 0usize;
+    for entry in entries {
+        if entry.kind == FileKind::Symlink && entry.link_target.is_none() {
+            if resolved >= max_count {
+                break;
+            }
+            entry.link_target = read_reparse_target(&entry.path);
+            resolved += 1;
         }
     }
 }

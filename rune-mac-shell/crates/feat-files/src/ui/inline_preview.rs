@@ -119,6 +119,9 @@ pub(super) fn build_inspector_details(
     }
 
     details = details.child(meta_row(s.ql_modified, &item.modified_label));
+    if let Some(target) = &item.link_target {
+        details = details.child(meta_row(s.ql_link_target, target));
+    }
 
     let extra_note = item.detail_note.as_deref().or_else(|| match &item.preview_kind {
         Some(QuickLookPreviewKind::Meta { detail })

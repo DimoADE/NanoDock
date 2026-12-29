@@ -4555,9 +4555,17 @@ dependencies = [
 name = "shell-files"
 version = "0.3.3"
 dependencies = [
- "notify",
+ "base64 0.22.1",
+ "encoding_rs",
+ "flate2",
+ "native-tls",
+ "percent-encoding",
+ "roxmltree",
  "serde",
+ "serde_json",
  "shell-archive",
+ "time",
+ "ureq",
  "windows",
  "windows-registry",
 ]

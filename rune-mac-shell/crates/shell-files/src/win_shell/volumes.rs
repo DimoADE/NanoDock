@@ -1,4 +1,4 @@
-//! Enumeration of Windows mounted volumes, cloud sync roots, and Known Folders.
+//! Enumeration of Windows mounted volumes, cloud sync roots, WSL distros, and Known Folders.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -22,7 +22,7 @@ const DRIVE_FIXED: u32 = 3;
 const DRIVE_REMOTE: u32 = 4;
 const DRIVE_CDROM: u32 = 5;
 
-/// Enumerates mounted Windows logical drives plus detected cloud drives.
+/// Enumerates mounted Windows logical drives plus detected cloud drives and WSL distros.
 #[must_use]
 pub fn enumerate_volumes() -> Vec<VolumeInfo> {
     let mut volumes = Vec::new();
@@ -144,7 +144,20 @@ pub fn enumerate_volumes() -> Vec<VolumeInfo> {
         });
     }
 
+    append_wsl_volumes(&mut volumes);
     volumes
+}
+
+fn append_wsl_volumes(volumes: &mut Vec<VolumeInfo>) {
+    for wsl_vol in crate::vfs::wsl::discover_wsl_volumes() {
+        if volumes
+            .iter()
+            .any(|vol| vol.path.as_os_str().eq_ignore_ascii_case(wsl_vol.path.as_os_str()))
+        {
+            continue;
+        }
+        volumes.push(wsl_vol);
+    }
 }
 
 fn registered_sync_roots() -> Vec<(String, PathBuf)> {

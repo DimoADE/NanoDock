@@ -157,6 +157,134 @@ pub struct FilesColors {
     pub icon_installer: Color,
     pub icon_shortcut: Color,
     pub icon_book: Color,
+
+    /// Cloud placeholder status badges (`FS-P0-04`).
+    pub cloud_online_fg: Color,
+    pub cloud_pinned_fg: Color,
+    pub cloud_syncing_fg: Color,
+    pub cloud_error_fg: Color,
+
+    /// Version-control status badges (`FS-P2-03`).
+    pub vcs_modified_fg: Color,
+    pub vcs_added_fg: Color,
+    pub vcs_untracked_fg: Color,
+    pub vcs_conflict_fg: Color,
+    pub vcs_deleted_fg: Color,
+    pub vcs_pill_bg: Color,
+
+    /// macOS Finder-aligned 7-color file tag dots (`FS-P2-04`).
+    pub tag_red: Color,
+    pub tag_orange: Color,
+    pub tag_yellow: Color,
+    pub tag_green: Color,
+    pub tag_blue: Color,
+    pub tag_purple: Color,
+    pub tag_gray: Color,
+
+    /// Offline network / directory load error Liquid Glass alert banner (`FS-P0-03`).
+    pub offline_banner_bg: Color,
+    pub offline_banner_border: Color,
+    pub offline_banner_fg: Color,
+    pub offline_banner_btn_bg: Color,
+    pub offline_banner_btn_hover_bg: Color,
+
+    /// Editable archive indicator pill (`FS-P1-03`).
+    pub archive_writable_badge_bg: Color,
+    pub archive_writable_badge_fg: Color,
+}
+
+fn fs_v2_defaults(dark: bool, reduce_transparency: bool) -> FilesColors {
+    let t = Color::TRANSPARENT;
+    let mut base = FilesColors {
+        shelf_bg: t, shelf_border: t, shelf_drag_bg: t, shelf_drag_border: t,
+        shelf_badge_bg: t, shelf_action_bg: t, shelf_action_hover: t, shelf_item_hover_bg: t,
+        drag_ghost_bg: t, drag_ghost_border: t, drag_ghost_badge_bg: t, content_bg: t,
+        header_bg: t, hairline: t, column_divider: t, row_zebra_bg: t, row_hover_bg: t,
+        row_selected_bg: t, row_selected_inactive_bg: t, grid_selected_border: t,
+        grid_thumb_bg: t, marquee_fill: t, marquee_border: t, active_pane_border: t,
+        inactive_pane_border: t, tab_strip_bg: t, tab_active_bg: t, tab_hover_bg: t,
+        bottom_bar_bg: t, breadcrumb_hover_bg: t, status_pill_bg: t, input_well_bg: t,
+        input_well_border: t, quick_look_surface_bg: t, quick_look_code_bg: t,
+        quick_look_border: t, quick_look_pill_bg: t, modal_scrim: t, path_bar_bg: t,
+        path_bar_hover_bg: t, path_bar_border: t, command_bar_bg: t, command_btn_hover_bg: t,
+        command_primary_bg: t, command_primary_hover_bg: t, win_ctrl_fg: t,
+        win_ctrl_fg_inactive: t, win_ctrl_hover_bg: t, win_ctrl_close_hover_bg: t,
+        win_ctrl_close_hover_fg: t, transfer_track_bg: t, transfer_error_fg: t,
+        destructive_fg: t, disk_bar_track: t, disk_bar_fill_normal: t, disk_bar_fill_warn: t,
+        disk_bar_fill_high: t, icon_folder: t, icon_archive: t, icon_disk_image: t,
+        icon_pdf: t, icon_word: t, icon_spreadsheet: t, icon_presentation: t,
+        icon_markdown: t, icon_text: t, icon_config: t, icon_code: t, icon_web: t,
+        icon_script: t, icon_database: t, icon_font: t, icon_vector: t, icon_image: t,
+        icon_audio: t, icon_video: t, icon_document: t, icon_executable: t,
+        icon_installer: t, icon_shortcut: t, icon_book: t,
+        cloud_online_fg: t, cloud_pinned_fg: t, cloud_syncing_fg: t, cloud_error_fg: t,
+        vcs_modified_fg: t, vcs_added_fg: t, vcs_untracked_fg: t, vcs_conflict_fg: t,
+        vcs_deleted_fg: t, vcs_pill_bg: t, tag_red: t, tag_orange: t, tag_yellow: t,
+        tag_green: t, tag_blue: t, tag_purple: t, tag_gray: t, offline_banner_bg: t,
+        offline_banner_border: t, offline_banner_fg: t, offline_banner_btn_bg: t,
+        offline_banner_btn_hover_bg: t, archive_writable_badge_bg: t,
+        archive_writable_badge_fg: t,
+    };
+    if dark {
+        base.cloud_online_fg = srgb_rgba(56, 189, 248, 0.95);
+        base.cloud_pinned_fg = srgb_rgba(74, 222, 128, 0.96);
+        base.cloud_syncing_fg = srgb_rgba(64, 156, 255, 0.96);
+        base.cloud_error_fg = srgb_rgba(255, 69, 58, 0.98);
+        base.vcs_modified_fg = srgb_rgba(251, 191, 36, 1.0);
+        base.vcs_added_fg = srgb_rgba(74, 222, 128, 1.0);
+        base.vcs_untracked_fg = srgb_rgba(148, 163, 184, 0.95);
+        base.vcs_conflict_fg = srgb_rgba(255, 69, 58, 1.0);
+        base.vcs_deleted_fg = srgb_rgba(248, 113, 113, 0.92);
+        base.vcs_pill_bg = srgb_rgba(255, 255, 255, if reduce_transparency { 0.14 } else { 0.10 });
+        base.tag_red = srgb_rgba(255, 69, 58, 1.0);
+        base.tag_orange = srgb_rgba(255, 159, 10, 1.0);
+        base.tag_yellow = srgb_rgba(255, 214, 10, 1.0);
+        base.tag_green = srgb_rgba(48, 209, 88, 1.0);
+        base.tag_blue = srgb_rgba(10, 132, 255, 1.0);
+        base.tag_purple = srgb_rgba(191, 90, 242, 1.0);
+        base.tag_gray = srgb_rgba(152, 152, 157, 1.0);
+        base.offline_banner_bg = if reduce_transparency {
+            srgb_rgba(66, 46, 22, 1.0)
+        } else {
+            srgb_rgba(255, 159, 10, 0.18)
+        };
+        base.offline_banner_border = srgb_rgba(255, 159, 10, if reduce_transparency { 0.46 } else { 0.34 });
+        base.offline_banner_fg = srgb_rgba(253, 224, 71, 0.96);
+        base.offline_banner_btn_bg = srgb_rgba(255, 159, 10, if reduce_transparency { 0.28 } else { 0.22 });
+        base.offline_banner_btn_hover_bg = srgb_rgba(255, 159, 10, if reduce_transparency { 0.38 } else { 0.32 });
+        base.archive_writable_badge_bg = srgb_rgba(48, 209, 88, if reduce_transparency { 0.24 } else { 0.18 });
+        base.archive_writable_badge_fg = srgb_rgba(74, 222, 128, 1.0);
+    } else {
+        base.cloud_online_fg = srgb_rgba(2, 132, 199, 0.92);
+        base.cloud_pinned_fg = srgb_rgba(22, 163, 74, 0.96);
+        base.cloud_syncing_fg = srgb_rgba(0, 122, 255, 0.94);
+        base.cloud_error_fg = srgb_rgba(220, 38, 38, 0.96);
+        base.vcs_modified_fg = srgb_rgba(217, 119, 6, 1.0);
+        base.vcs_added_fg = srgb_rgba(22, 163, 74, 1.0);
+        base.vcs_untracked_fg = srgb_rgba(100, 116, 139, 0.94);
+        base.vcs_conflict_fg = srgb_rgba(220, 38, 38, 1.0);
+        base.vcs_deleted_fg = srgb_rgba(185, 28, 28, 0.90);
+        base.vcs_pill_bg = srgb_rgba(15, 23, 42, if reduce_transparency { 0.09 } else { 0.06 });
+        base.tag_red = srgb_rgba(255, 59, 48, 1.0);
+        base.tag_orange = srgb_rgba(255, 149, 0, 1.0);
+        base.tag_yellow = srgb_rgba(255, 204, 0, 1.0);
+        base.tag_green = srgb_rgba(52, 199, 89, 1.0);
+        base.tag_blue = srgb_rgba(0, 122, 255, 1.0);
+        base.tag_purple = srgb_rgba(175, 82, 222, 1.0);
+        base.tag_gray = srgb_rgba(142, 142, 147, 1.0);
+        base.offline_banner_bg = if reduce_transparency {
+            srgb_rgba(254, 243, 199, 1.0)
+        } else {
+            srgb_rgba(245, 158, 11, 0.14)
+        };
+        base.offline_banner_border = srgb_rgba(217, 119, 6, if reduce_transparency { 0.42 } else { 0.30 });
+        base.offline_banner_fg = srgb_rgba(146, 64, 14, 1.0);
+        base.offline_banner_btn_bg = srgb_rgba(217, 119, 6, if reduce_transparency { 0.22 } else { 0.16 });
+        base.offline_banner_btn_hover_bg = srgb_rgba(217, 119, 6, if reduce_transparency { 0.32 } else { 0.24 });
+        base.archive_writable_badge_bg = srgb_rgba(22, 163, 74, if reduce_transparency { 0.20 } else { 0.14 });
+        base.archive_writable_badge_fg = srgb_rgba(21, 128, 61, 1.0);
+    }
+    base
 }
 
 /// Resolves the semantic NanoFiles palette for `(dark, reduce_transparency)`.
@@ -298,6 +426,7 @@ fn light_files_colors(reduce_transparency: bool) -> FilesColors {
         icon_installer: srgb_rgba(8, 145, 178, 1.0),
         icon_shortcut: srgb_rgba(100, 116, 139, 1.0),
         icon_book: srgb_rgba(180, 83, 9, 1.0),
+        ..fs_v2_defaults(false, reduce_transparency)
     }
 }
 
@@ -431,5 +560,6 @@ fn dark_files_colors(reduce_transparency: bool) -> FilesColors {
         icon_installer: srgb_rgba(34, 211, 238, 1.0),
         icon_shortcut: srgb_rgba(148, 163, 184, 1.0),
         icon_book: srgb_rgba(251, 191, 36, 1.0),
+        ..fs_v2_defaults(true, reduce_transparency)
     }
 }

@@ -96,6 +96,10 @@ impl NanoFilesState {
             status_text: format!("9 {} · 1 {}", s.items_unit, s.selected_unit),
             is_home: false,
             is_archive_view: false,
+            is_archive_writable: false,
+            is_streaming_partial: false,
+            load_error: None,
+            vcs_branch: None,
             column_levels,
             column_preview: None,
         };
@@ -157,6 +161,10 @@ fn make_sample_dir(id: &str, path: &str, name: &str, kind: &str) -> FilesEntryIt
         has_children: true,
         icon_kind: FilesEntryIconKind::Folder,
         thumbnail: None,
+        cloud_state: super::model::FilesCloudState::Local,
+        link_target: None,
+        vcs_status: super::model::FilesVcsStatus::None,
+        tag_ids: Vec::new(),
     }
 }
 
@@ -188,6 +196,10 @@ fn make_sample_file(
         has_children: false,
         icon_kind,
         thumbnail: None,
+        cloud_state: super::model::FilesCloudState::Local,
+        link_target: None,
+        vcs_status: super::model::FilesVcsStatus::None,
+        tag_ids: Vec::new(),
     }
 }
 

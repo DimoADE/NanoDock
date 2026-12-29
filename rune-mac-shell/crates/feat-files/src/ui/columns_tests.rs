@@ -138,6 +138,10 @@ fn inline_quick_look_renders_image_text_and_archive_without_outer_container() {
                 has_children: false,
                 icon_kind: FilesEntryIconKind::Image,
                 thumbnail: Some(px.clone()),
+                cloud_state: Default::default(),
+                link_target: None,
+                vcs_status: Default::default(),
+                tag_ids: Vec::new(),
             },
         );
         tab.selected_ids = vec!["img-0".into()];

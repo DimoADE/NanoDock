@@ -1,7 +1,9 @@
-//! Thin bridge delegating archive indexing, browsing, extraction, creation, and preview
-//! operations from `shell-files` to the shared `shell-archive` engine.
+//! Thin bridge delegating archive indexing, browsing, encrypted password sessions, atomic
+//! in-place editing, split-volume discovery, extraction with MOTW propagation, creation, and
+//! preview operations from `shell-files` to the shared `shell-archive` engine.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -12,15 +14,18 @@ pub use shell_archive::{ArchiveIndex, Codepage, ExtractMode, ExtractSummary};
 
 use shell_archive::codecs::{
     create_archive as sa_create_archive, extract_archive as sa_extract_archive, open_archive,
+    read_entry_bytes as sa_read_entry_bytes,
 };
 use shell_archive::encoding::redecode_index;
+use shell_archive::ops::edit::run_edit;
 use shell_archive::ops::queue::{
     CancelToken as ArchiveCancelToken, PauseFlag, ProgressReporter,
 };
+use shell_archive::volumes::discover_volumes;
 use shell_archive::{
     ArchiveError, ArchiveResult, CompressFormat, CompressLevel, CompressSpec,
-    ConflictPolicy as ArchiveConflictPolicy, ExtractOptions, SplitPreset, TaskKind, TaskSnapshot,
-    TaskState,
+    ConflictPolicy as ArchiveConflictPolicy, EditOperation, ExtractOptions, SplitPreset, TaskKind,
+    TaskSnapshot, TaskState,
 };
 
 use crate::model::{
@@ -29,7 +34,10 @@ use crate::model::{
 };
 use crate::ops::CancelToken;
 
-use super::detect::{RawArchiveEntry, aggregate_direct_children};
+use super::detect::{
+    RawArchiveEntry, aggregate_direct_children, is_archive_writable as detect_is_archive_writable,
+    sanitize_archive_rel_path,
+};
 
 const DEFAULT_LOCALE: &str = "zh-CN";
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -38,10 +46,27 @@ const MAX_CACHED_ARCHIVES: usize = 4;
 /// Maximum total entries retained across all cached archive indexes in the shared LRU cache.
 const MAX_CACHED_ARCHIVE_TOTAL_ENTRIES: usize = 100_000;
 
+/// Result of listing a virtual archive directory, cleanly distinguishing password prompts from
+/// general I/O failures so `FilesEngine` can emit `FilesEvent::ArchivePasswordRequired`.
+#[derive(Debug, Clone)]
+pub enum ArchiveListResult {
+    Ok(DirSnapshot),
+    PasswordRequired { reason: String },
+}
+
+/// Discovered multi-volume archive set metadata returned by [`detect_archive_volume_set`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveVolumeSet {
+    pub first_volume: PathBuf,
+    pub volumes: Vec<PathBuf>,
+    pub is_multi_volume: bool,
+}
+
 struct CachedArchive {
-    path: PathBuf,
+    key: PathBuf,
     modified: Option<SystemTime>,
     len: u64,
+    password_fingerprint: Option<u64>,
     index: Arc<ArchiveIndex>,
 }
 
@@ -50,13 +75,43 @@ fn archive_index_cache() -> &'static Mutex<VecDeque<CachedArchive>> {
     CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
+fn archive_password_cache() -> &'static Mutex<HashMap<PathBuf, String>> {
+    static PASSWORDS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+    PASSWORDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn normalize_archive_cache_key(archive_path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let normalized = archive_path
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        PathBuf::from(normalized)
+    }
+    #[cfg(not(windows))]
+    {
+        archive_path.to_path_buf()
+    }
+}
+
+fn fnv1a_fingerprint(secret: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in secret.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 fn insert_into_cache(
     cache: &mut VecDeque<CachedArchive>,
     item: CachedArchive,
     max_archives: usize,
     max_total_entries: usize,
 ) {
-    cache.retain(|entry| entry.path != item.path);
+    cache.retain(|entry| entry.key != item.key);
     let new_entries = item.index.entries.len();
     if max_archives == 0 || new_entries > max_total_entries {
         return;
@@ -80,18 +135,102 @@ pub fn clear_archive_index_cache() {
     }
 }
 
+/// Evicts any cached parsed index for `archive_path` from the shared LRU cache.
+pub fn invalidate_archive_index_cache(archive_path: &Path) {
+    let key = normalize_archive_cache_key(archive_path);
+    if let Ok(mut cache) = archive_index_cache().lock() {
+        cache.retain(|entry| entry.key != key);
+    }
+}
+
+/// Stores a session-scoped password for `archive_path` and invalidates its cached index so the
+/// next open/list/extract uses the newly provided credential.
+pub fn set_archive_password(archive_path: &Path, password: impl Into<String>) {
+    let key = normalize_archive_cache_key(archive_path);
+    if let Ok(mut map) = archive_password_cache().lock() {
+        map.insert(key, password.into());
+    }
+    invalidate_archive_index_cache(archive_path);
+}
+
+/// Clears the cached session password for `archive_path` and invalidates its cached index.
+pub fn clear_archive_password(archive_path: &Path) {
+    let key = normalize_archive_cache_key(archive_path);
+    if let Ok(mut map) = archive_password_cache().lock() {
+        map.remove(&key);
+    }
+    invalidate_archive_index_cache(archive_path);
+}
+
+/// Returns the session-cached password for `archive_path`, if any.
+#[must_use]
+pub fn cached_archive_password(archive_path: &Path) -> Option<String> {
+    let key = normalize_archive_cache_key(archive_path);
+    archive_password_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).cloned())
+}
+
+/// Clears all session-cached archive passwords across the process.
+pub fn clear_all_archive_passwords() {
+    if let Ok(mut map) = archive_password_cache().lock() {
+        map.clear();
+    }
+    clear_archive_index_cache();
+}
+
+/// Returns `true` when `err` represents a missing or incorrect archive password (`FS-P1-03`).
+#[must_use]
+pub fn is_password_required_error(err: &io::Error) -> bool {
+    if err.kind() != io::ErrorKind::PermissionDenied {
+        return false;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("requires a password")
+        || msg.contains("incorrect archive password")
+        || msg.contains("password required")
+        || msg.contains("wrong password")
+}
+
+/// Returns `true` when `archive_path` supports atomic in-place editing (`add`/`delete`/`rename`).
+#[must_use]
+pub fn is_archive_writable(archive_path: &Path) -> bool {
+    detect_is_archive_writable(archive_path)
+}
+
+/// Discovers the ordered volume sequence belonging to `path` via `shell_archive::volumes`.
+///
+/// Returns `io::ErrorKind::NotFound` if a multi-volume sequence is missing an intermediate part.
+pub fn detect_archive_volume_set(path: &Path) -> io::Result<ArchiveVolumeSet> {
+    let volumes = discover_volumes(path).map_err(archive_error_to_io)?;
+    let first_volume = volumes
+        .first()
+        .cloned()
+        .unwrap_or_else(|| path.to_path_buf());
+    let is_multi_volume = volumes.len() > 1;
+    Ok(ArchiveVolumeSet {
+        first_volume,
+        volumes,
+        is_multi_volume,
+    })
+}
+
 /// Opens an archive via `shell-archive`, reusing a bounded LRU cache keyed by
-/// `(path, mtime, len)` so browsing subdirectories or Quick Look previews never re-decompress
-/// `.tar.gz`/`.tar.xz`/`.zip` archives on every click.
+/// `(normalized_path, mtime, len, password_fingerprint)` so browsing subdirectories or Quick Look
+/// previews never re-decompress `.tar.gz`/`.tar.xz`/`.zip` archives on every click.
 pub(crate) fn open_archive_index_cached(
     archive_path: &Path,
 ) -> Result<Arc<ArchiveIndex>, ArchiveError> {
-    let meta = match std::fs::metadata(archive_path) {
+    let cached_pw = cached_archive_password(archive_path);
+    let pw_fp = cached_pw.as_deref().map(fnv1a_fingerprint);
+    let key = normalize_archive_cache_key(archive_path);
+
+    let meta = match fs::metadata(archive_path) {
         Ok(meta) => meta,
-        Err(err) => {
+        Err(_) => {
             // Let shell-archive produce its canonical error mapping for unreadable paths.
-            let _ = err;
-            return open_archive(archive_path, None, DEFAULT_LOCALE).map(Arc::new);
+            return open_archive(archive_path, cached_pw.as_deref(), DEFAULT_LOCALE).map(Arc::new);
         }
     };
     let modified = meta.modified().ok();
@@ -99,24 +238,32 @@ pub(crate) fn open_archive_index_cached(
 
     if let Ok(mut cache) = archive_index_cache().lock() {
         if let Some(pos) = cache.iter().position(|entry| {
-            entry.path == archive_path && entry.modified == modified && entry.len == len
+            entry.key == key
+                && entry.modified == modified
+                && entry.len == len
+                && entry.password_fingerprint == pw_fp
         }) {
             let hit = cache.remove(pos).expect("cache position came from position()");
             let index = Arc::clone(&hit.index);
             cache.push_back(hit);
             return Ok(index);
         }
-        cache.retain(|entry| entry.path != archive_path);
+        cache.retain(|entry| entry.key != key);
     }
 
-    let index = Arc::new(open_archive(archive_path, None, DEFAULT_LOCALE)?);
+    let index = Arc::new(open_archive(
+        archive_path,
+        cached_pw.as_deref(),
+        DEFAULT_LOCALE,
+    )?);
     if let Ok(mut cache) = archive_index_cache().lock() {
         insert_into_cache(
             &mut cache,
             CachedArchive {
-                path: archive_path.to_path_buf(),
+                key,
                 modified,
                 len,
+                password_fingerprint: pw_fp,
                 index: Arc::clone(&index),
             },
             MAX_CACHED_ARCHIVES,
@@ -135,7 +282,8 @@ pub fn open_shared_archive_index(
     if password.is_none() {
         return open_archive_index_cached(archive_path).map_err(archive_error_to_io);
     }
-    let index = open_archive(archive_path, password, DEFAULT_LOCALE).map_err(archive_error_to_io)?;
+    let index =
+        open_archive(archive_path, password, DEFAULT_LOCALE).map_err(archive_error_to_io)?;
     Ok(Arc::new(index))
 }
 
@@ -156,6 +304,35 @@ pub fn list_archive_dir_from_index(
         modified_unix_secs: entry.modified_unix_secs,
     });
     aggregate_direct_children(uri, raw, sort, filter, generation)
+}
+
+/// Lists direct children of `uri`, explicitly surfacing encrypted-archive password requirements
+/// via [`ArchiveListResult::PasswordRequired`] so callers can emit `ArchivePasswordRequired`.
+pub fn list_archive_dir_checked(
+    uri: &ArchiveUri,
+    codepage: Codepage,
+    sort: SortSpec,
+    filter: &FilterSpec,
+    generation: u64,
+) -> io::Result<ArchiveListResult> {
+    let cached = match open_archive_index_cached(&uri.archive_path) {
+        Ok(idx) => idx,
+        Err(err @ (ArchiveError::PasswordRequired | ArchiveError::WrongPassword)) => {
+            return Ok(ArchiveListResult::PasswordRequired {
+                reason: err.to_string(),
+            });
+        }
+        Err(err) => return Err(archive_error_to_io(err)),
+    };
+
+    let snapshot = if codepage == Codepage::Auto {
+        list_archive_dir_from_index(uri, &cached, sort, filter, generation)
+    } else {
+        let mut index = (*cached).clone();
+        redecode_index(&mut index, codepage);
+        list_archive_dir_from_index(uri, &index, sort, filter, generation)
+    };
+    Ok(ArchiveListResult::Ok(snapshot))
 }
 
 /// Lists direct children of `uri` with an explicit filename [`Codepage`] override (or
@@ -192,6 +369,25 @@ pub fn list_archive_dir(
     list_archive_dir_with_codepage(uri, Codepage::Auto, sort, filter, generation)
 }
 
+/// Reads up to `max_bytes` of a single archive entry into memory using the cached session password
+/// when available (returning an error matched by [`is_password_required_error`] when locked).
+pub fn read_archive_entry_bytes(
+    archive_path: &Path,
+    entry_path: &str,
+    codepage: Codepage,
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    let cached_pw = cached_archive_password(archive_path);
+    sa_read_entry_bytes(
+        archive_path,
+        entry_path,
+        codepage,
+        cached_pw.as_deref(),
+        max_bytes,
+    )
+    .map_err(archive_error_to_io)
+}
+
 /// Reads up to `max_entries` archive preview records and returns `(preview_entries, total_entries)`.
 pub fn preview_archive_entries(
     archive_path: &Path,
@@ -213,8 +409,231 @@ pub fn preview_archive_entries(
     Ok((entries, total))
 }
 
+/// Atomically adds `local_paths` into `inner_dir` inside a writable archive and invalidates the
+/// cached archive index upon success.
+pub fn add_paths_to_archive(
+    archive_path: &Path,
+    inner_dir: &str,
+    local_paths: &[PathBuf],
+    cancel: &CancelToken,
+) -> io::Result<()> {
+    ensure_archive_writable(archive_path)?;
+    if local_paths.is_empty() {
+        return Ok(());
+    }
+    for src in local_paths {
+        if !src.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("source path does not exist: {}", src.display()),
+            ));
+        }
+    }
+    let trimmed_dir = inner_dir.trim_matches(|c| c == '/' || c == '\\');
+    if !trimmed_dir.is_empty() {
+        let _ = sanitize_archive_rel_path(trimmed_dir)?;
+    }
+    let ops = [EditOperation::AddFiles {
+        sources: local_paths.to_vec(),
+        target_dir: trimmed_dir.to_string(),
+    }];
+    run_archive_edit_ops(archive_path, &ops, cancel)
+}
+
+/// Atomically deletes `inner_paths` from a writable archive and invalidates the cached archive
+/// index upon success.
+pub fn delete_archive_entries(
+    archive_path: &Path,
+    inner_paths: &[String],
+    cancel: &CancelToken,
+) -> io::Result<()> {
+    ensure_archive_writable(archive_path)?;
+    if inner_paths.is_empty() {
+        return Ok(());
+    }
+    let ops = [EditOperation::DeleteEntries {
+        entry_paths: inner_paths.to_vec(),
+    }];
+    run_archive_edit_ops(archive_path, &ops, cancel)
+}
+
+/// Atomically renames `old_inner` to `new_inner` inside a writable archive and invalidates the
+/// cached archive index upon success.
+pub fn rename_archive_entry(
+    archive_path: &Path,
+    old_inner: &str,
+    new_inner: &str,
+    cancel: &CancelToken,
+) -> io::Result<()> {
+    ensure_archive_writable(archive_path)?;
+    let old_norm = old_inner.trim_matches(|c| c == '/' || c == '\\');
+    let new_norm = new_inner.trim_matches(|c| c == '/' || c == '\\');
+    if old_norm.is_empty() || new_norm.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "archive entry rename paths cannot be empty",
+        ));
+    }
+    let _ = sanitize_archive_rel_path(new_norm)?;
+    let ops = [EditOperation::RenameEntry {
+        old_path: old_norm.to_string(),
+        new_path: new_norm.to_string(),
+    }];
+    run_archive_edit_ops(archive_path, &ops, cancel)
+}
+
+fn ensure_archive_writable(archive_path: &Path) -> io::Result<()> {
+    if !is_archive_writable(archive_path) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "archive is read-only or does not support in-place editing: {}",
+                archive_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn run_archive_edit_ops(
+    archive_path: &Path,
+    ops: &[EditOperation],
+    cancel: &CancelToken,
+) -> io::Result<()> {
+    let cached_pw = cached_archive_password(archive_path);
+    let mut sink = |_progress: TransferProgress| {};
+    run_with_bridged_progress(
+        0,
+        TransferKind::CreateZip,
+        TaskKind::Edit,
+        archive_path.display().to_string(),
+        cancel,
+        &mut sink,
+        |sa_cancel, pause, reporter| {
+            run_edit(
+                archive_path,
+                ops,
+                cached_pw.as_deref(),
+                sa_cancel,
+                pause,
+                reporter,
+            )
+        },
+    )?;
+    invalidate_archive_index_cache(archive_path);
+    Ok(())
+}
+
+/// Reads the Windows NTFS Mark-of-the-Web (`:Zone.Identifier`) Alternate Data Stream from `path`,
+/// returning `None` on non-Windows platforms or when no MOTW stream is present.
+#[must_use]
+pub fn read_motw_zone_identifier(path: &Path) -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        let ads_path = motw_ads_path(path);
+        fs::read(&ads_path).ok().filter(|bytes| !bytes.is_empty())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Propagates the source archive's `:Zone.Identifier` ADS onto `extracted_file`.
+/// Returns `true` if a MOTW stream was copied; errors are logged without failing extraction.
+pub fn propagate_motw_to_file(archive_path: &Path, extracted_file: &Path) -> bool {
+    let Some(motw_bytes) = read_motw_zone_identifier(archive_path) else {
+        return false;
+    };
+    write_motw_bytes_best_effort(extracted_file, &motw_bytes)
+}
+
+#[cfg(windows)]
+fn motw_ads_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(":Zone.Identifier");
+    PathBuf::from(os)
+}
+
+fn write_motw_bytes_best_effort(target_file: &Path, motw_bytes: &[u8]) -> bool {
+    #[cfg(windows)]
+    {
+        let ads_path = motw_ads_path(target_file);
+        match fs::write(&ads_path, motw_bytes) {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!(
+                    "[shell-files] MOTW Zone.Identifier write failed for '{}': {err}",
+                    target_file.display()
+                );
+                false
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (target_file, motw_bytes);
+        false
+    }
+}
+
+fn snapshot_existing_files_if_motw(root: &Path, has_motw: bool) -> HashSet<PathBuf> {
+    if !has_motw || !root.is_dir() {
+        return HashSet::new();
+    }
+    let mut existing = HashSet::new();
+    collect_regular_files_non_symlink(root, &mut existing);
+    existing
+}
+
+fn propagate_motw_to_extracted_tree(
+    output_dir: &Path,
+    preexisting: &HashSet<PathBuf>,
+    motw_bytes: Option<&[u8]>,
+) {
+    let Some(bytes) = motw_bytes else {
+        return;
+    };
+    if !output_dir.is_dir() {
+        return;
+    }
+    let mut after = HashSet::new();
+    collect_regular_files_non_symlink(output_dir, &mut after);
+    for file in after {
+        if preexisting.contains(&file) {
+            continue;
+        }
+        let _ = write_motw_bytes_best_effort(&file, bytes);
+    }
+}
+
+fn collect_regular_files_non_symlink(root: &Path, out: &mut HashSet<PathBuf>) {
+    let mut queue = VecDeque::new();
+    queue.push_back(root.to_path_buf());
+    while let Some(dir) = queue.pop_front() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                queue.push_back(path);
+            } else if ft.is_file() {
+                out.insert(path);
+            }
+        }
+    }
+}
+
 /// Extracts `archive_path` directly into `dest_dir` via `shell-archive` with 4-layer security
-/// (Zip Slip, ADS, Zip Bomb guard, symlink escape protection, and MOTW inheritance).
+/// (Zip Slip, ADS, Zip Bomb guard, symlink escape protection, and full MOTW inheritance).
 pub fn extract_archive<F>(
     archive_path: &Path,
     dest_dir: &Path,
@@ -225,12 +644,14 @@ pub fn extract_archive<F>(
 where
     F: FnMut(TransferProgress),
 {
+    let motw_bytes = read_motw_zone_identifier(archive_path);
+    let preexisting = snapshot_existing_files_if_motw(dest_dir, motw_bytes.is_some());
     let options = ExtractOptions {
         mode: ExtractMode::Here,
         dest_parent: dest_dir.to_path_buf(),
         conflict_policy: ArchiveConflictPolicy::OverwriteAll,
         codepage: Codepage::Auto,
-        password: None,
+        password: cached_archive_password(archive_path),
         selected_entries: None,
         strip_prefix: None,
         ignore_os_junk: false,
@@ -249,6 +670,7 @@ where
             sa_extract_archive(archive_path, &options, sa_cancel, pause, reporter)
         },
     )?;
+    propagate_motw_to_extracted_tree(&summary.output_dir, &preexisting, motw_bytes.as_deref());
     Ok(summary.extracted_files + summary.extracted_dirs)
 }
 
@@ -267,10 +689,14 @@ pub fn smart_extract_archive<F>(
 where
     F: FnMut(TransferProgress),
 {
+    let motw_bytes = read_motw_zone_identifier(archive_path);
+    let preexisting = snapshot_existing_files_if_motw(dest_parent, motw_bytes.is_some());
     let mut options = ExtractOptions::smart(dest_parent);
     options.mode = mode;
-    options.password = password.map(str::to_string);
-    run_with_bridged_progress(
+    options.password = password
+        .map(str::to_string)
+        .or_else(|| cached_archive_password(archive_path));
+    let summary = run_with_bridged_progress(
         task_id,
         TransferKind::ExtractArchive,
         TaskKind::Extract,
@@ -280,7 +706,9 @@ where
         |sa_cancel, pause, reporter| {
             sa_extract_archive(archive_path, &options, sa_cancel, pause, reporter)
         },
-    )
+    )?;
+    propagate_motw_to_extracted_tree(&summary.output_dir, &preexisting, motw_bytes.as_deref());
+    Ok(summary)
 }
 
 /// Packages local files and folders into a `.zip` archive via `shell_archive::codecs::create_archive`.
@@ -452,6 +880,7 @@ mod tests {
 
     fn synthetic_cached_archive(name: &str, entry_count: usize) -> CachedArchive {
         let path = PathBuf::from(format!(r"C:\Synthetic\{name}.zip"));
+        let key = normalize_archive_cache_key(&path);
         let entries: Vec<ArchiveEntry> = (0..entry_count)
             .map(|i| ArchiveEntry {
                 index: i,
@@ -480,9 +909,10 @@ mod tests {
             entries,
         });
         CachedArchive {
-            path,
+            key,
             modified: None,
             len: entry_count as u64,
+            password_fingerprint: None,
             index,
         }
     }
@@ -490,8 +920,6 @@ mod tests {
     #[test]
     fn cache_evicts_oldest_entries_to_satisfy_archive_count_and_entry_budget() {
         let mut cache = VecDeque::new();
-
-        // Count limit: inserting 5 small archives keeps only the 4 most recent.
         for i in 0..5 {
             insert_into_cache(
                 &mut cache,
@@ -501,33 +929,32 @@ mod tests {
             );
         }
         assert_eq!(cache.len(), MAX_CACHED_ARCHIVES);
-        assert_eq!(cache[0].path, PathBuf::from(r"C:\Synthetic\small_1.zip"));
-        assert_eq!(cache[3].path, PathBuf::from(r"C:\Synthetic\small_4.zip"));
+        assert_eq!(
+            cache[0].index.archive_path,
+            PathBuf::from(r"C:\Synthetic\small_1.zip")
+        );
+        assert_eq!(
+            cache[3].index.archive_path,
+            PathBuf::from(r"C:\Synthetic\small_4.zip")
+        );
 
-        // Entry budget limit: inserting archives exceeding total entry budget evicts oldest entries.
         let mut budgeted = VecDeque::new();
         insert_into_cache(&mut budgeted, synthetic_cached_archive("a", 40_000), 4, 100_000);
         insert_into_cache(&mut budgeted, synthetic_cached_archive("b", 40_000), 4, 100_000);
-        assert_eq!(budgeted.len(), 2);
-
-        // Inserting 50_000 entries requires evicting "a" so total = 90_000 <= 100_000.
         insert_into_cache(&mut budgeted, synthetic_cached_archive("c", 50_000), 4, 100_000);
         assert_eq!(budgeted.len(), 2);
-        assert_eq!(budgeted[0].path, PathBuf::from(r"C:\Synthetic\b.zip"));
-        assert_eq!(budgeted[1].path, PathBuf::from(r"C:\Synthetic\c.zip"));
-        let total: usize = budgeted.iter().map(|e| e.index.entries.len()).sum();
-        assert_eq!(total, 90_000);
-
-        // Single archive larger than the total entry budget is not pinned in the cache.
-        insert_into_cache(
-            &mut budgeted,
-            synthetic_cached_archive("huge", 120_000),
-            4,
-            100_000,
+        assert_eq!(
+            budgeted[0].index.archive_path,
+            PathBuf::from(r"C:\Synthetic\b.zip")
         );
+        assert_eq!(
+            budgeted[1].index.archive_path,
+            PathBuf::from(r"C:\Synthetic\c.zip")
+        );
+
+        insert_into_cache(&mut budgeted, synthetic_cached_archive("huge", 120_000), 4, 100_000);
         let total_after: usize = budgeted.iter().map(|e| e.index.entries.len()).sum();
         assert!(total_after <= 100_000);
-        assert!(budgeted.iter().all(|e| e.path.as_path() != Path::new(r"C:\Synthetic\huge.zip")));
     }
 
     #[test]

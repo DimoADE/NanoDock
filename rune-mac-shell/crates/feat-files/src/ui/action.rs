@@ -4,8 +4,8 @@
 //! so action routing, pattern matching, and unit testing stay structured and maintainable.
 
 use super::model::{
-    FilesContextCommand, FilesContextMenuState, FilesFilter, FilesSortDir, FilesSortField,
-    FilesViewMode,
+    FilesContextCommand, FilesContextMenuState, FilesFilter, FilesRemoteProtocol, FilesSortDir,
+    FilesSortField, FilesViewMode,
 };
 
 /// Top-level semantic UI action emitted by NanoFiles views for host controller consumption.
@@ -54,6 +54,27 @@ pub enum FilesNavAction {
     RemoveGroupPath { group: String, path: String },
     PinFolders { group: String, paths: Vec<String> },
     EjectDisk(String),
+    RetryOfflineHost {
+        pane: usize,
+        host: Option<String>,
+    },
+    UnlockArchive {
+        pane: usize,
+        archive_path: String,
+        inner_path: String,
+        password: String,
+    },
+    SaveRemoteConnection {
+        name: String,
+        protocol: FilesRemoteProtocol,
+        host: String,
+        port: u16,
+        username: String,
+        password: String,
+        root_path: String,
+        allow_insecure_plaintext: bool,
+    },
+    RemoveRemoteConnection(String),
 }
 
 /// Selection and inline-rename actions.
@@ -138,6 +159,21 @@ pub enum FilesFileOpAction {
         paths: Vec<String>,
         from_shelf: bool,
         moved: bool,
+    },
+    ToggleFileTag {
+        paths: Vec<String>,
+        tag_id: String,
+    },
+    OpenCreateSymlink {
+        parent_dir: String,
+        target_hint: Option<String>,
+    },
+    SubmitCreateSymlink {
+        pane: usize,
+        parent_dir: String,
+        link_name: String,
+        target_path: String,
+        is_dir: bool,
     },
 }
 

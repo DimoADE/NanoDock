@@ -109,6 +109,94 @@ pub enum FilesEntryIconKind {
     Document,
 }
 
+/// Cloud file synchronization placeholder state (`FS-P0-04`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FilesCloudState {
+    #[default]
+    Local,
+    OnlineOnly,
+    LocallyAvailable,
+    Pinned,
+    Syncing,
+    Error,
+}
+
+/// Version-control status badge derived from `.git` or `.svn` metadata (`FS-P2-03`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FilesVcsStatus {
+    #[default]
+    None,
+    Modified,
+    Added,
+    Untracked,
+    Deleted,
+    Ignored,
+    Conflict,
+    Clean,
+}
+
+/// Preset macOS Finder-aligned color palette for file tags (`FS-P2-04`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FilesTagColor {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Blue,
+    Purple,
+    Gray,
+}
+
+/// User-visible color tag definition shown in the sidebar and context menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilesTagDef {
+    pub id: String,
+    pub name: String,
+    pub color: FilesTagColor,
+}
+
+/// Supported remote server protocols for the Connect to Server dialog (`FS-P2-01`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FilesRemoteProtocol {
+    #[default]
+    WebDav,
+    Ftp,
+    Ftps,
+    Sftp,
+}
+
+impl FilesRemoteProtocol {
+    /// Returns the default TCP port for this protocol.
+    #[inline]
+    pub const fn default_port(self) -> u16 {
+        match self {
+            Self::WebDav => 443,
+            Self::Ftp | Self::Ftps => 21,
+            Self::Sftp => 22,
+        }
+    }
+
+    /// Short uppercase display label for protocol selector pills.
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::WebDav => "WebDAV",
+            Self::Ftp => "FTP",
+            Self::Ftps => "FTPS",
+            Self::Sftp => "SFTP",
+        }
+    }
+}
+
+/// Readable directory load error / offline SMB banner payload (`FS-P0-03`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilesLoadErrorBanner {
+    pub location: String,
+    pub host: Option<String>,
+    pub message: String,
+    pub is_network_offline: bool,
+}
+
 /// Single visible file or folder row/tile presented by the UI.
 #[derive(Clone)]
 pub struct FilesEntryItem {
@@ -127,6 +215,10 @@ pub struct FilesEntryItem {
     pub has_children: bool,
     pub icon_kind: FilesEntryIconKind,
     pub thumbnail: Option<Pixels>,
+    pub cloud_state: FilesCloudState,
+    pub link_target: Option<String>,
+    pub vcs_status: FilesVcsStatus,
+    pub tag_ids: Vec<String>,
 }
 
 /// Semantic sidebar icon mapping onto `macos-kit` pure vector `MacIcon` glyphs.
@@ -143,7 +235,10 @@ pub enum FilesSidebarIcon {
     Cloud,
     HardDrive,
     RemovableDrive,
+    WslLinux,
+    PortableDevice,
     Network,
+    RemoteServer,
     #[default]
     Folder,
     Applications,
@@ -284,6 +379,7 @@ pub struct FilesColumnPreview {
     pub icon_kind: FilesEntryIconKind,
     pub thumbnail: Option<Pixels>,
     pub detail_note: Option<String>,
+    pub link_target: Option<String>,
     pub preview_kind: Option<QuickLookPreviewKind>,
 }
 
@@ -412,6 +508,19 @@ pub enum FilesDialogState {
         name: String,
         paths: Vec<String>,
     },
+    ArchivePassword {
+        archive_path: String,
+        inner_path: String,
+        reason: String,
+    },
+    AddRemoteConnection {
+        protocol: FilesRemoteProtocol,
+        allow_insecure_plaintext: bool,
+    },
+    CreateSymlink {
+        parent_dir: String,
+        is_dir: bool,
+    },
 }
 
 /// Pure-UI mirror of a customizable "New" file template item (zero Win32 dependencies).
@@ -473,6 +582,10 @@ pub struct FilesTabState {
     pub status_text: String,
     pub is_home: bool,
     pub is_archive_view: bool,
+    pub is_archive_writable: bool,
+    pub is_streaming_partial: bool,
+    pub load_error: Option<FilesLoadErrorBanner>,
+    pub vcs_branch: Option<String>,
     pub column_levels: Vec<FilesColumnLevel>,
     pub column_preview: Option<FilesColumnPreview>,
 }
@@ -524,6 +637,7 @@ pub enum FilesContextCommand {
     Delete { permanent: bool },
     Rename,
     Terminal,
+    OpenLinkTarget,
 }
 
 /// Restrict the active directory listing without changing its sort order.

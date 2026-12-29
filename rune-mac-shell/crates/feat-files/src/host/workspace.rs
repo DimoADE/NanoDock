@@ -8,9 +8,10 @@ use shell_files::{BrowseLocation, ConflictPolicy, FileEntry, ShellMenuItem};
 use shell_win32::{FilesDropEffect, FilesDropEvent};
 
 use crate::ui::{
-    FilesAction, FilesContextMenuState, FilesEntryIconKind, FilesEntryItem, FilesFilter,
-    FilesNavAction, FilesOpenWithApp, FilesQuickLookState, FilesShellMenuEntry, FilesViewMode,
-    NanoFilesState, OutboundDragSnapshot, QuickLookPreviewKind,
+    FilesAction, FilesCloudState, FilesContextMenuState, FilesEntryIconKind, FilesEntryItem,
+    FilesFilter, FilesLoadErrorBanner, FilesNavAction, FilesOpenWithApp, FilesQuickLookState,
+    FilesShellMenuEntry, FilesViewMode, NanoFilesState, OutboundDragSnapshot,
+    QuickLookPreviewKind,
 };
 
 use super::controller::FilesWindowController;
@@ -43,6 +44,9 @@ pub(super) struct TabMeta {
     pub(super) last_anchor_index: Option<usize>,
     pub(super) is_network_path: bool,
     pub(super) loading: bool,
+    pub(super) is_streaming_partial: bool,
+    pub(super) load_error: Option<FilesLoadErrorBanner>,
+    pub(super) vcs_branch: Option<String>,
 }
 
 impl TabMeta {
@@ -64,6 +68,9 @@ impl TabMeta {
             last_anchor_index: None,
             is_network_path: false,
             loading: true,
+            is_streaming_partial: false,
+            load_error: None,
+            vcs_branch: None,
         }
     }
 
@@ -96,6 +103,9 @@ impl TabMeta {
         self.selected_paths.clear();
         self.last_anchor_index = None;
         self.loading = true;
+        self.is_streaming_partial = false;
+        self.load_error = None;
+        self.vcs_branch = None;
     }
 
     /// Reconciles selection after a directory snapshot arrives, applying multi-path
@@ -476,14 +486,27 @@ impl FilesWindowController {
         }
 
         // Ignore sidebar whitespace, window controls and toolbars. Only actual pane surfaces
-        // can initiate a disk transfer.
+        // can initiate a disk transfer (or editable archive addition).
         let Some(pane) = self.drop_bounds.pane_at(point) else {
             return FilesDropEffect::None;
         };
+        if self.active_writable_archive_uri(pane).is_some() {
+            if let Some(files) = files
+                && self.try_add_files_to_active_archive(pane, files)
+            {
+                return FilesDropEffect::Copy;
+            }
+            return FilesDropEffect::Copy;
+        }
         let dest = {
             let Some(tab) = self.panes[pane].current() else {
                 return FilesDropEffect::None;
             };
+            if !tab.location.is_os_shell_safe()
+                && !matches!(tab.location, BrowseLocation::Home | BrowseLocation::Network)
+            {
+                return FilesDropEffect::None;
+            }
             let folder = self.drop_bounds.folder_at(point).map(PathBuf::from);
             match &tab.location {
                 BrowseLocation::Home | BrowseLocation::Network => folder,
@@ -659,6 +682,17 @@ impl FilesWindowController {
             return;
         }
 
+        if item.cloud_state == FilesCloudState::OnlineOnly {
+            let detail = shell_ui::i18n::files::files_strings(self.locale)
+                .cloud_online_only
+                .to_owned();
+            self.inline_preview_path = Some(path);
+            self.inline_preview_stamp = entry_stamp;
+            self.inline_preview_request_id = 0;
+            state.inline_preview = Some((item.path, QuickLookPreviewKind::Meta { detail }));
+            return;
+        }
+
         if item.icon_kind == FilesEntryIconKind::Image {
             let cached = self
                 .thumb_pixels
@@ -699,6 +733,9 @@ impl FilesWindowController {
         let (Some(target), Some(sta)) = (single_target, self.sta_shell.clone()) else {
             return;
         };
+        if !self.is_path_os_shell_safe(&target) {
+            return;
+        }
         let handle = self.handle.clone();
         let weak = Weak::clone(self_weak);
         let target_clone = target.clone();
