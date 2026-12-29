@@ -10,22 +10,23 @@ use nano_config::NanoFilesPreferences;
 use nano_i18n::UiLocale;
 use rune::Pixels;
 use shell_files::fs_listing::{build_expanded_tree, list_directory};
-use shell_files::{BrowseLocation, DirSnapshot, FileEntry, FilesEvent, PreviewContent, TransferKind};
+use shell_files::{BrowseLocation, DirSnapshot, FileEntry, FilesEvent, PreviewContent};
 use shell_win32::{
     FileIconLookup, FileIconRequest, decode_photo_file_rgba, is_thumbnail_image_extension,
 };
 
 use crate::ui::{
     FilesEntryItem, FilesFilter, FilesNewTemplateItem, FilesPaneState, FilesShelfItem,
-    FilesSidebarEntry, FilesSortDir, FilesSortField, FilesTabState, FilesTagDef, FilesViewMode,
-    NanoFilesState, QuickLookPreviewKind,
+    FilesSidebarEntry, FilesSmartFolderItem, FilesSortDir, FilesSortField, FilesTabState,
+    FilesTagDef, FilesViewMode, NanoFilesState, QuickLookPreviewKind,
 };
 
 use super::controller::FilesWindowController;
 use super::fs_v2::map_tag_defs;
+use super::search_v2::map_smart_folder_defs;
 use super::mapping::{
     build_breadcrumbs, format_file_size, format_status_text, map_file_entry, map_preview_content,
-    map_shelf_item, map_transfer_progress, tab_title_for_location,
+    map_shelf_item, tab_title_for_location,
 };
 use super::routing::{map_new_file_templates, to_engine_sort};
 use super::transfer_sync::PendingSelectOutcome;
@@ -53,9 +54,13 @@ pub(super) struct UiSyncSnapshot {
     new_file_templates: Vec<FilesNewTemplateItem>,
     compact_rows: bool,
     sidebar_items: Vec<FilesSidebarEntry>,
+    smart_folders: Vec<FilesSmartFolderItem>,
     tag_defs: Vec<FilesTagDef>,
     shelf_items: Vec<FilesShelfItem>,
     cut_paths: Vec<String>,
+    verify_after_copy: bool,
+    custom_commands: Vec<shell_files::CustomExternalCommand>,
+    pinned_shell_labels: Vec<String>,
     primary_pane: FilesPaneState,
 }
 
@@ -76,10 +81,14 @@ impl UiSyncSnapshot {
         state.new_file_templates = self.new_file_templates;
         state.compact_rows = self.compact_rows;
         state.sidebar_items = self.sidebar_items;
+        state.smart_folders = self.smart_folders;
         state.tag_defs = self.tag_defs;
         state.quick_access = self.quick_access;
         state.shelf_items = self.shelf_items;
         state.cut_paths = self.cut_paths;
+        state.verify_after_copy = self.verify_after_copy;
+        state.custom_commands = self.custom_commands;
+        state.pinned_shell_labels = self.pinned_shell_labels;
         state.primary_pane = self.primary_pane;
     }
 }
@@ -101,7 +110,9 @@ impl FilesWindowController {
             match ev {
                 FilesEvent::DirSnapshotChunk(snap) => self.apply_dir_snapshot(snap, false, state),
                 FilesEvent::DirLoaded(snap) => self.apply_dir_snapshot(snap, false, state),
-                FilesEvent::SearchCompleted(snap) => self.apply_dir_snapshot(snap, true, state),
+                FilesEvent::SearchSnapshotChunk(snap) | FilesEvent::SearchCompleted(snap) => {
+                    self.apply_dir_snapshot(snap, true, state)
+                }
                 FilesEvent::DirLoadError {
                     generation,
                     location,
@@ -109,11 +120,7 @@ impl FilesWindowController {
                 } => {
                     self.record_dir_load_error(generation, location, error, state);
                 }
-                FilesEvent::SearchError { .. } => {
-                    if let Some(tab) = state.active_tab_mut() {
-                        tab.loading = false;
-                    }
-                }
+                FilesEvent::SearchError { .. } => self.handle_search_error_v2(state),
                 FilesEvent::DirectoryChanged(dir) => changed_dirs.push(dir),
                 FilesEvent::FolderSizeComputed(res) => {
                     self.apply_folder_size(&res.path, res.total_bytes, state);
@@ -136,46 +143,13 @@ impl FilesWindowController {
                     }
                 }
                 FilesEvent::TransferUpdated(progress) => {
-                    let status = map_transfer_progress(&progress, self.locale);
-                    if let Some(existing) = state
-                        .transfers
-                        .iter_mut()
-                        .find(|t| t.task_id == status.task_id)
-                    {
-                        *existing = status.clone();
-                    } else {
-                        state.transfers.push(status.clone());
-                    }
-                    if status.finished {
+                    let outcome = self.handle_transfer_updated_v3(progress, state);
+                    if outcome.finished {
                         transfer_finished = true;
-                        for dir in &progress.source_dirs {
-                            changed_dirs.push(dir.clone());
-                        }
-                        if let Some(dest) = &progress.dest_dir {
-                            changed_dirs.push(dest.clone());
-                        }
-                        if matches!(progress.kind, TransferKind::Copy | TransferKind::Move)
-                            && let Some(dest) = progress.dest_dir.clone()
-                        {
-                            if progress.kind == TransferKind::Move
-                                && progress.source_dirs.len() == 1
-                                && let Some(eng) = self.engine.as_ref()
-                            {
-                                let src_dir = &progress.source_dirs[0];
-                                let moved: Vec<(PathBuf, PathBuf)> = progress
-                                    .created_paths
-                                    .iter()
-                                    .filter_map(|dst| {
-                                        dst.file_name()
-                                            .map(|n| (src_dir.join(n), dst.clone()))
-                                    })
-                                    .collect();
-                                if !moved.is_empty() {
-                                    eng.notify_paths_moved_for_tags(&moved);
-                                }
-                            }
-                            completed_transfers.push((dest, progress.created_paths.clone()));
-                        }
+                    }
+                    changed_dirs.extend(outcome.changed_dirs);
+                    if let Some(done) = outcome.completed_dest {
+                        completed_transfers.push(done);
                     }
                 }
                 FilesEvent::VolumesRefreshed {
@@ -196,7 +170,21 @@ impl FilesWindowController {
                 | FilesEvent::PortableDevicesUpdated(_)) => {
                     self.handle_fs_v2_event(ev, state, self_weak);
                 }
-                FilesEvent::UndoStackChanged { .. } | FilesEvent::ActionError { .. } => {}
+                ev @ (FilesEvent::ChildDirSizesComputed { .. }
+                | FilesEvent::SmartFoldersUpdated(_)) => {
+                    self.handle_search_v2_event(ev, state);
+                }
+                ev @ (FilesEvent::ActionError { .. }
+                | FilesEvent::FilePropertiesReady { .. }
+                | FilesEvent::FileHashProgress(_)
+                | FilesEvent::FileHashReady(_)
+                | FilesEvent::FolderCompareReady { .. }
+                | FilesEvent::ElevatedOpNeeded { .. }
+                | FilesEvent::AclTakeoverFinished { .. }
+                | FilesEvent::CustomCommandsUpdated { .. }) => {
+                    self.handle_op_v3_event(ev, state);
+                }
+                FilesEvent::UndoStackChanged { .. } => {}
             }
         }
         if !completed_transfers.is_empty() {
@@ -269,6 +257,10 @@ impl FilesWindowController {
             }
         }
 
+        if !unique_dirs.is_empty() {
+            self.invalidate_dir_size_caches(&unique_dirs);
+        }
+
         for pane_idx in 0..self.panes.len() {
             let active_idx = self.panes[pane_idx]
                 .active_tab
@@ -277,7 +269,9 @@ impl FilesWindowController {
                 if tab_idx == active_idx {
                     continue;
                 }
-                if tab
+                if tab.search.active && !changed_keys.is_empty() {
+                    tab.search.needs_rerun = true;
+                } else if tab
                     .location
                     .local_path()
                     .is_some_and(|p| changed_keys.contains(&normalize_win_path_key(p)))
@@ -497,6 +491,12 @@ impl FilesWindowController {
                     tab.loading = is_partial;
                     tab.is_streaming_partial = is_partial;
                     tab.load_error = None;
+                    if !is_partial && !is_search {
+                        state.acl_takeover_banner = None;
+                    }
+                    if is_search {
+                        tab.search.on_snapshot(is_partial, snap.is_similar_fallback);
+                    }
                     if completion.is_none() && !is_partial {
                         pending_outcome = tab.reconcile_selection(pending_sel.as_ref(), is_search);
                     }
@@ -527,21 +527,15 @@ impl FilesWindowController {
         if !is_network && self.prefs.show_thumbnails {
             self.enqueue_thumbnails_for_pane(pane_idx);
         }
-        if !is_network
-            && !is_search
-            && let Some(eng) = self.engine.as_ref()
-            && let Some(tab) = self.panes[pane_idx].current()
-        {
-            if let BrowseLocation::Local(dir) = &tab.location
+        if !is_network && !is_search {
+            if let Some(eng) = self.engine.as_ref()
+                && let Some(tab) = self.panes[pane_idx].current()
+                && let BrowseLocation::Local(dir) = &tab.location
                 && tab.location.is_os_shell_safe()
             {
                 eng.trigger_vcs_scan(dir.clone());
             }
-            if self.prefs.calculate_folder_sizes {
-                for entry in tab.raw_entries.iter().filter(|e| e.is_dir).take(16) {
-                    let _ = eng.request_folder_size(entry.path.clone());
-                }
-            }
+            self.request_child_dir_sizes_for_tab(pane_idx);
         }
         if let Some(reply) = completion {
             // Commit the loaded directory and its mount callback in a single UI update.
@@ -850,7 +844,7 @@ impl FilesWindowController {
             .collect();
         let title = tab_title_for_location(&tab.location, self.locale);
         let path_str = tab.location.to_string();
-        FilesTabState {
+        let mut ui_tab = FilesTabState {
             id: tab.id,
             title,
             path: path_str,
@@ -863,9 +857,6 @@ impl FilesWindowController {
             can_go_back: tab.can_go_back(),
             can_go_forward: tab.can_go_forward(),
             can_go_up: tab.can_go_up(),
-            scroll_offset: 0.0,
-            pending_reveal: None,
-            pending_scroll_to: None,
             loading: tab.loading,
             is_home: tab.location == BrowseLocation::Home,
             is_archive_view: matches!(tab.location, BrowseLocation::Archive(_)),
@@ -877,9 +868,10 @@ impl FilesWindowController {
             is_streaming_partial: tab.is_streaming_partial,
             load_error: tab.load_error.clone(),
             vcs_branch: tab.vcs_branch.clone(),
-            column_levels: Vec::new(),
-            column_preview: None,
-        }
+            ..Default::default()
+        };
+        self.apply_tab_search_ui_fields(tab, &mut ui_tab);
+        ui_tab
     }
 
     pub(super) fn build_ui_pane(&self) -> FilesPaneState {
@@ -972,6 +964,7 @@ impl FilesWindowController {
             new_file_templates: map_new_file_templates(&self.prefs.new_file_templates),
             compact_rows: self.prefs.compact_rows,
             sidebar_items: self.build_full_sidebar_entries(),
+            smart_folders: map_smart_folder_defs(&self.smart_folders),
             tag_defs: map_tag_defs(&self.tag_defs, self.locale),
             shelf_items: shelf,
             cut_paths: if self.clipboard_cut {
@@ -982,6 +975,9 @@ impl FilesWindowController {
             } else {
                 Vec::new()
             },
+            verify_after_copy: self.ops_v3.verify_after_copy,
+            custom_commands: self.ops_v3.custom_commands.clone(),
+            pinned_shell_labels: self.ops_v3.context_menu_pins.pinned_shell_items.clone(),
             primary_pane: p0,
         }
     }

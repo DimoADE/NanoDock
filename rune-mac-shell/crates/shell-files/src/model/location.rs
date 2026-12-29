@@ -113,6 +113,10 @@ impl ArchiveUri {
 
 /// Virtual URI identifying the NanoFiles LAN Network root ("网络").
 pub const NETWORK_LOCATION_URI: &str = "nanofiles:network";
+/// URI prefix for global all-drive searches (`nanofiles:search/`).
+pub const GLOBAL_SEARCH_PREFIX: &str = "nanofiles:search/";
+/// URI prefix for saved smart folders (`nanofiles:smart/`).
+pub const SMART_FOLDER_PREFIX: &str = "nanofiles:smart/";
 /// URI prefix for color-tag aggregate views (`nanofiles:tag/<tag_id>`).
 pub const TAG_LOCATION_PREFIX: &str = "nanofiles:tag/";
 
@@ -284,6 +288,7 @@ pub enum BrowseLocation {
     Portable(PortableUri),
     TagFilter { tag_id: String },
     SearchResults { root: PathBuf, query: String },
+    GlobalSearch { query: String },
 }
 
 impl BrowseLocation {
@@ -320,7 +325,10 @@ impl BrowseLocation {
     #[must_use]
     pub fn site_kind(&self) -> SiteKind {
         match self {
-            Self::Home | Self::TagFilter { .. } | Self::SearchResults { .. } => SiteKind::Virtual,
+            Self::Home
+            | Self::TagFilter { .. }
+            | Self::SearchResults { .. }
+            | Self::GlobalSearch { .. } => SiteKind::Virtual,
             Self::Network => SiteKind::Network,
             Self::Archive(_) => SiteKind::Archive,
             Self::Remote(_) => SiteKind::Remote,
@@ -346,7 +354,8 @@ impl BrowseLocation {
             | Self::Network
             | Self::Remote(_)
             | Self::Portable(_)
-            | Self::TagFilter { .. } => None,
+            | Self::TagFilter { .. }
+            | Self::GlobalSearch { .. } => None,
             Self::Local(p) => Some(p.as_path()),
             Self::Archive(uri) => uri.archive_path.parent(),
             Self::SearchResults { root, .. } => Some(root.as_path()),
@@ -367,6 +376,7 @@ impl fmt::Display for BrowseLocation {
             Self::SearchResults { root, query } => {
                 write!(f, "search:{query} in {}", root.display())
             }
+            Self::GlobalSearch { query } => write!(f, "{GLOBAL_SEARCH_PREFIX}{query}"),
         }
     }
 }

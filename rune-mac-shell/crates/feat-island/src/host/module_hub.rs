@@ -17,6 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use nano_config::NanoIslandPreferences;
+use nano_shell_api::SharedShelfHub;
 use rune::AppHandle;
 use shell_island_ai::AiHubService;
 use shell_island_core::{
@@ -45,6 +46,7 @@ use super::module_hub_snapshot::CachedSnapshotKey;
 use super::network_probe::NetworkRttProbe;
 use super::page_summary::{format_builtin_page_summary, should_offload_ui_action};
 use super::perf_bridge::PerfDiskHistory;
+use super::shared_shelf_sync::{SharedShelfHubRef, SharedShelfSync};
 
 const MAX_PENDING_STARTUP_IM: usize = 32;
 
@@ -134,7 +136,8 @@ pub struct IslandModuleHub {
     pub(super) snapshot_cache: Arc<IslandSnapshotCache>,
     pub(super) builtin_plugins: BuiltinIslandPlugins,
     pub(super) host_revision: Arc<AtomicU64>,
-    pub(super) self_weak: RwLock<Weak<Self>>,
+    pub(super) self_weak: Arc<RwLock<Weak<Self>>>,
+    pub(super) shared_shelf_sync: Mutex<Option<SharedShelfSync>>,
     pub(super) live_activities: Arc<LiveActivityBus>,
     pub(super) audio_bridge: Arc<IslandAudioBridge>,
     pub(super) bridge_server: Arc<IslandBridgeServer>,
@@ -250,6 +253,17 @@ impl IslandModuleHub {
             ai.approval_center(),
             Arc::clone(&live_activities),
         ));
+        let self_weak = Arc::new(RwLock::new(Weak::new()));
+        let shared_shelf_sync = if is_headless {
+            None
+        } else {
+            Some(Self::create_shared_shelf_sync(
+                SharedShelfHubRef::Global,
+                Arc::clone(&shelf),
+                Arc::clone(&builtin_plugins.shelf),
+                Arc::clone(&self_weak),
+            ))
+        };
 
         Self {
             is_headless,
@@ -262,7 +276,8 @@ impl IslandModuleHub {
             snapshot_cache,
             builtin_plugins,
             host_revision: Arc::new(AtomicU64::new(1)),
-            self_weak: RwLock::new(Weak::new()),
+            self_weak,
+            shared_shelf_sync: Mutex::new(shared_shelf_sync),
             live_activities,
             audio_bridge,
             bridge_server,
@@ -794,6 +809,67 @@ impl IslandModuleHub {
 
     pub(super) fn lock_state(&self) -> std::sync::MutexGuard<'_, HubMutableState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn create_shared_shelf_sync(
+        hub_ref: SharedShelfHubRef,
+        shelf: Arc<ShelfService>,
+        shelf_plugin: Arc<crate::plugins::ShelfPlugin>,
+        self_weak: Arc<RwLock<Weak<Self>>>,
+    ) -> SharedShelfSync {
+        let on_remote_sync: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let weak = self_weak
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(hub) = weak.upgrade() {
+                hub.push_snapshot_to_ui();
+            }
+        });
+        SharedShelfSync::attach(hub_ref, shelf, shelf_plugin, on_remote_sync)
+    }
+
+    /// Attaches bidirectional DropShelf sync to a specific [`SharedShelfHub`] instance.
+    pub fn attach_shared_shelf_hub(&self, shared_hub: Arc<SharedShelfHub>) {
+        let sync = Self::create_shared_shelf_sync(
+            SharedShelfHubRef::Custom(shared_hub),
+            Arc::clone(&self.shelf),
+            Arc::clone(&self.builtin_plugins.shelf),
+            Arc::clone(&self.self_weak),
+        );
+        *self
+            .shared_shelf_sync
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(sync);
+    }
+
+    /// Attaches bidirectional DropShelf sync to [`nano_shell_api::global_shared_shelf_hub`].
+    pub fn attach_global_shared_shelf_hub(&self) {
+        let sync = Self::create_shared_shelf_sync(
+            SharedShelfHubRef::Global,
+            Arc::clone(&self.shelf),
+            Arc::clone(&self.builtin_plugins.shelf),
+            Arc::clone(&self.self_weak),
+        );
+        *self
+            .shared_shelf_sync
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(sync);
+    }
+
+    pub(super) fn publish_shelf_to_shared_hub(&self) {
+        let guard = self
+            .shared_shelf_sync
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(sync) = guard.as_ref() {
+            let _ = sync.publish_from_shelf(&self.shelf);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shelf_files_for_test(&self) -> Vec<shell_island_core::ShelfFileEntry> {
+        self.shelf.snapshot().files
     }
 
     #[cfg(test)]

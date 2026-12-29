@@ -19,7 +19,6 @@ use super::controller::FilesWindowController;
 use super::mapping::map_shelf_item;
 use super::routing::{default_initial_directory, map_terminal_kind, unique_archive_name};
 use super::transfer_sync::PendingSelect;
-use super::workspace::PendingConflict;
 
 impl FilesWindowController {
     pub(super) fn handle_shelf_action(
@@ -36,6 +35,7 @@ impl FilesWindowController {
                 {
                     eng.shelf_mut().add_many(paths);
                     state.shelf_items = eng.shelf().items().iter().map(map_shelf_item).collect();
+                    self.push_shelf_to_shared_hub();
                 }
             }
             FilesShelfAction::AddSelected(pane) if self.prefs.show_drop_shelf => {
@@ -43,24 +43,28 @@ impl FilesWindowController {
                 if let Some(eng) = self.engine.as_mut() {
                     eng.shelf_mut().add_many(paths);
                     state.shelf_items = eng.shelf().items().iter().map(map_shelf_item).collect();
+                    self.push_shelf_to_shared_hub();
                 }
             }
             FilesShelfAction::DropPaths(paths) if self.prefs.show_drop_shelf => {
                 if let Some(eng) = self.engine.as_mut() {
                     eng.shelf_mut().add_many(paths.iter().map(PathBuf::from));
                     state.shelf_items = eng.shelf().items().iter().map(map_shelf_item).collect();
+                    self.push_shelf_to_shared_hub();
                 }
             }
             FilesShelfAction::Remove(raw) => {
                 if let Some(eng) = self.engine.as_mut() {
                     eng.shelf_mut().remove(Path::new(&raw));
                     state.shelf_items = eng.shelf().items().iter().map(map_shelf_item).collect();
+                    self.push_shelf_to_shared_hub();
                 }
             }
             FilesShelfAction::Clear => {
                 if let Some(eng) = self.engine.as_mut() {
                     eng.shelf_mut().clear();
                     state.shelf_items.clear();
+                    self.push_shelf_to_shared_hub();
                 }
             }
             FilesShelfAction::CopyToActive => {
@@ -103,8 +107,11 @@ impl FilesWindowController {
                 self.pending_conflict = None;
                 state.dialog = FilesDialogState::None;
             }
-            FilesDialogAction::ResolveConflict(choice) => {
-                self.resolve_conflict(choice, state, self_weak);
+            FilesDialogAction::ResolveConflict {
+                choice,
+                apply_to_all,
+            } => {
+                self.resolve_conflict_v3(choice, apply_to_all, state, self_weak);
             }
         }
     }
@@ -157,6 +164,7 @@ impl FilesWindowController {
                 if eng.shelf_mut().remove(Path::new(raw_path)) {
                     eng.shelf_mut().add_path(target);
                     state.shelf_items = eng.shelf().items().iter().map(map_shelf_item).collect();
+                    self.push_shelf_to_shared_hub();
                 }
                 self.reload_active_pane(pane);
             }
@@ -169,7 +177,9 @@ impl FilesWindowController {
         state: &mut NanoFilesState,
         self_weak: &Weak<Mutex<Self>>,
     ) {
-        if self.handle_fs_v2_file_op_action(&action, state) {
+        if self.handle_fs_v2_file_op_action(&action, state)
+            || self.handle_op_v3_file_op_action(&action, state, self_weak)
+        {
             return;
         }
         match action {
@@ -223,16 +233,27 @@ impl FilesWindowController {
                 suffix,
                 find,
                 replace,
+                sequence_template,
                 start_index,
-            } => self.submit_batch_rename(
-                &paths,
-                &prefix,
-                &suffix,
-                &find,
-                &replace,
-                start_index,
-                state,
-            ),
+                zero_pad_width,
+                case_sensitive,
+                use_regex,
+                preserve_extension,
+            } => {
+                let rule = BatchRenameRule {
+                    prefix,
+                    suffix,
+                    find,
+                    replace,
+                    case_sensitive,
+                    sequence_template: (!sequence_template.is_empty()).then_some(sequence_template),
+                    start_index: start_index as usize,
+                    zero_pad_width: usize::from(zero_pad_width),
+                    use_regex,
+                    preserve_extension,
+                };
+                self.submit_batch_rename_v3(&paths, rule, state);
+            }
             FilesFileOpAction::OpenNewFolder(_pane) => {
                 state.dialog = FilesDialogState::NewFolder {
                     name: String::new(),
@@ -346,34 +367,13 @@ impl FilesWindowController {
                 }
             }
             FilesFileOpAction::InvokeShellMenuCmd(cmd_id) => {
-                self.invoke_shell_menu_cmd(cmd_id, self_weak);
+                self.invoke_shell_menu_cmd_v3(cmd_id, self_weak);
             }
             FilesFileOpAction::ShowNativeContextMenu { path, x_dip, y_dip } => {
                 self.show_native_context_menu(path, x_dip, y_dip, self_weak);
             }
             _ => {}
         }
-    }
-
-    fn invoke_shell_menu_cmd(&self, cmd_id: u32, self_weak: &Weak<Mutex<Self>>) {
-        let (Some(target), Some(sta)) = (self.context_menu_target.clone(), self.sta_shell.clone())
-        else {
-            return;
-        };
-        let handle = self.handle.clone();
-        let weak = Weak::clone(self_weak);
-        let _ = std::thread::Builder::new()
-            .name("nanofiles-shell-cmd".into())
-            .spawn(move || {
-                if let Err(err) = sta.invoke_system_context_menu(target.clone(), cmd_id) {
-                    eprintln!(
-                        "[feat-files] NanoFiles invoke_system_context_menu(cmd={cmd_id}) failed for '{}': {err}",
-                        target.display()
-                    );
-                    return;
-                }
-                notify_dirs_after_shell_cmd(target, handle, weak);
-            });
     }
 
     fn show_native_context_menu(
@@ -517,7 +517,11 @@ impl FilesWindowController {
         self.active_local_dir(pane_idx)
     }
 
-    fn finish_cut_commit(&mut self, state: &mut NanoFilesState, self_weak: &Weak<Mutex<Self>>) {
+    pub(super) fn finish_cut_commit(
+        &mut self,
+        state: &mut NanoFilesState,
+        self_weak: &Weak<Mutex<Self>>,
+    ) {
         let prev_seq = self.clipboard_sequence;
         self.clear_local_cut_state(state);
         if self.hwnd != 0 && shell_win32::clear_clipboard_if_sequence(self.hwnd, prev_seq) {
@@ -562,71 +566,9 @@ impl FilesWindowController {
         state: &mut NanoFilesState,
         self_weak: &Weak<Mutex<Self>>,
     ) {
-        if !super::windows::valid_transfer(&self.clipboard_paths, &dest_dir, self.clipboard_cut) {
-            return;
-        }
-        let conflict = self.clipboard_paths.iter().find_map(|src| {
-            let name = src.file_name()?.to_string_lossy().into_owned();
-            let candidate = dest_dir.join(&name);
-            candidate.exists().then_some((name, candidate))
-        });
-        if let Some((source_name, dest_path)) = conflict {
-            self.pending_conflict = Some(PendingConflict {
-                sources: self.clipboard_paths.clone(),
-                dest_dir,
-                is_move: self.clipboard_cut,
-            });
-            state.dialog = FilesDialogState::Conflict {
-                source_name,
-                dest_path: dest_path.to_string_lossy().into_owned(),
-            };
-            return;
-        }
         let sources = self.clipboard_paths.clone();
         let is_move = self.clipboard_cut;
-        if self.engine.is_some() {
-            self.start_transfer(
-                sources,
-                dest_dir,
-                is_move,
-                ConflictPolicy::KeepBoth,
-                Some(state),
-                self_weak,
-            );
-            if is_move {
-                self.finish_cut_commit(state, self_weak);
-            }
-        }
-    }
-
-    fn resolve_conflict(
-        &mut self,
-        choice: u32,
-        state: &mut NanoFilesState,
-        self_weak: &Weak<Mutex<Self>>,
-    ) {
-        state.dialog = FilesDialogState::None;
-        let Some(pending) = self.pending_conflict.take() else {
-            return;
-        };
-        let policy = match choice {
-            0 => ConflictPolicy::Overwrite,
-            1 => ConflictPolicy::Skip,
-            _ => ConflictPolicy::KeepBoth,
-        };
-        if self.engine.is_some() {
-            self.start_transfer(
-                pending.sources,
-                pending.dest_dir,
-                pending.is_move,
-                policy,
-                Some(state),
-                self_weak,
-            );
-            if pending.is_move {
-                self.finish_cut_commit(state, self_weak);
-            }
-        }
+        self.start_transfer_with_conflict_check(sources, dest_dir, is_move, is_move, state, self_weak);
     }
 
     pub(super) fn request_delete(
@@ -753,50 +695,6 @@ impl FilesWindowController {
             });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn submit_batch_rename(
-        &mut self,
-        paths: &[String],
-        prefix: &str,
-        suffix: &str,
-        find: &str,
-        replace: &str,
-        start_index: u32,
-        state: &mut NanoFilesState,
-    ) {
-        let pbufs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-        let rule = BatchRenameRule {
-            prefix: prefix.to_owned(),
-            suffix: suffix.to_owned(),
-            find: find.to_owned(),
-            replace: replace.to_owned(),
-            start_index: start_index as usize,
-            ..BatchRenameRule::default()
-        };
-        if let Some(eng) = self.engine.as_mut()
-            && let Ok(items) = eng.batch_rename(&pbufs, &rule)
-        {
-            let moved_for_tags: Vec<(PathBuf, PathBuf)> = items
-                .iter()
-                .filter(|item| item.changed)
-                .map(|item| (item.original.clone(), item.target.clone()))
-                .collect();
-            if !moved_for_tags.is_empty() {
-                eng.notify_paths_moved_for_tags(&moved_for_tags);
-            }
-            let renamed: Vec<_> = items
-                .into_iter()
-                .filter(|item| item.changed && eng.shelf_mut().remove(&item.original))
-                .map(|item| item.target)
-                .collect();
-            if !renamed.is_empty() {
-                eng.shelf_mut().add_many(renamed);
-                state.shelf_items = eng.shelf().items().iter().map(map_shelf_item).collect();
-            }
-            self.reload_active_pane(self.active_pane);
-        }
-    }
-
     fn handle_drop_files_into_path(
         &mut self,
         target_path: &str,
@@ -810,17 +708,9 @@ impl FilesWindowController {
             return;
         }
         let dest_dir = PathBuf::from(target_path);
-        if !sources.is_empty()
-            && super::workspace::can_drop_paths_into_dir(&sources, &dest_dir)
-            && super::windows::valid_transfer(&sources, &dest_dir, is_move)
-        {
-            self.start_transfer(
-                sources,
-                dest_dir,
-                is_move,
-                ConflictPolicy::KeepBoth,
-                Some(state),
-                self_weak,
+        if !sources.is_empty() && super::workspace::can_drop_paths_into_dir(&sources, &dest_dir) {
+            self.start_transfer_with_conflict_check(
+                sources, dest_dir, is_move, false, state, self_weak,
             );
         }
     }
@@ -845,13 +735,14 @@ impl FilesWindowController {
             }
             if shelf_changed {
                 state.shelf_items = eng.shelf().items().iter().map(map_shelf_item).collect();
+                self.push_shelf_to_shared_hub();
             }
         }
         self.reload_active_pane(self.active_pane);
     }
 }
 
-fn notify_dirs_after_shell_cmd(
+pub(super) fn notify_dirs_after_shell_cmd(
     target: PathBuf,
     handle: rune::AppHandle<NanoFilesState>,
     weak: Weak<Mutex<FilesWindowController>>,

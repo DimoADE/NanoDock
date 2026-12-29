@@ -142,6 +142,13 @@ pub fn build_sidebar(state: &NanoFilesState, theme: &MacTheme, colors: &FilesCol
         }
     }
 
+    if let Some(smart_sec) =
+        super::search_highlight::build_smart_folders_sidebar_section(state, active_path, first, theme)
+    {
+        first = false;
+        sidebar = sidebar.section(smart_sec);
+    }
+
     if let Some(tags_sec) =
         super::fs_badges::build_tags_sidebar_section(state, active_path, first, theme, colors)
     {

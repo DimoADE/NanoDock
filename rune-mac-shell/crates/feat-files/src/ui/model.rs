@@ -219,6 +219,22 @@ pub struct FilesEntryItem {
     pub link_target: Option<String>,
     pub vcs_status: FilesVcsStatus,
     pub tag_ids: Vec<String>,
+    pub match_spans: Vec<(usize, usize)>,
+    pub content_snippet: Option<String>,
+    pub parent_location: Option<String>,
+}
+
+/// Saved dynamic Smart Folder pinned to the sidebar (`SR-P2-02`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilesSmartFolderItem {
+    pub id: String,
+    pub name: String,
+    pub query: String,
+    pub root: Option<String>,
+    pub scope: super::search_bar::SearchScope,
+    pub category: super::search_bar::SearchCategoryFilter,
+    pub use_regex: bool,
+    pub match_case: bool,
 }
 
 /// Semantic sidebar icon mapping onto `macos-kit` pure vector `MacIcon` glyphs.
@@ -346,8 +362,18 @@ pub struct FilesInternalDrag {
     pub pointer_y: f32,
 }
 
+/// Individual failed file inside a batch transfer (`OP-P0-02`, `OP-P1-04`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilesTransferFailureItem {
+    pub path: String,
+    pub name: String,
+    pub reason: String,
+    pub locking_processes: Vec<super::op_toasts::LockingProcessInfo>,
+    pub needs_elevation: bool,
+}
+
 /// Progress snapshot for an active or recently finished file transfer task.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FilesTransferStatus {
     pub task_id: u64,
     pub label: String,
@@ -357,6 +383,20 @@ pub struct FilesTransferStatus {
     pub progress: f32,
     pub finished: bool,
     pub error: Option<String>,
+    pub bytes_per_sec: u64,
+    pub eta_secs: Option<u64>,
+    pub paused: bool,
+    pub verify_after_copy: bool,
+    pub failed_items: Vec<FilesTransferFailureItem>,
+}
+
+/// Live before/after preview row rendered inside the Batch Rename dialog (`OP-P0-04`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BatchRenamePreviewRow {
+    pub original: String,
+    pub target: String,
+    pub changed: bool,
+    pub collision: bool,
 }
 
 /// One cascading column level in macOS Miller Columns view.
@@ -470,6 +510,8 @@ pub struct FilesContextMenuState {
     pub is_shelf_background: bool,
     pub from_shelf: bool,
     pub extra_shell_items: Vec<(u32, String)>,
+    /// Third-party Shell verbs pinned to top-level of the NanoFiles context menu (`OP-P2-03`).
+    pub pinned_shell_extensions: Vec<FilesShellMenuEntry>,
     /// Hierarchical Windows Shell context menu entries (including cascading submenus).
     pub shell_extensions: Vec<FilesShellMenuEntry>,
     /// Associated applications queried asynchronously for "Open With" (with extracted app icons).
@@ -495,11 +537,24 @@ pub enum FilesDialogState {
         suffix: String,
         find: String,
         replace: String,
+        sequence_template: String,
         start_index: u32,
+        zero_pad_width: u8,
+        case_sensitive: bool,
+        use_regex: bool,
+        preserve_extension: bool,
+        regex_error: Option<String>,
+        preview_rows: Vec<BatchRenamePreviewRow>,
     },
     Conflict {
         source_name: String,
         dest_path: String,
+        source_size: String,
+        source_modified: String,
+        dest_size: String,
+        dest_modified: String,
+        remaining_conflicts: usize,
+        apply_to_all: bool,
     },
     NewFolder {
         name: String,
@@ -520,6 +575,10 @@ pub enum FilesDialogState {
     CreateSymlink {
         parent_dir: String,
         is_dir: bool,
+    },
+    SaveSmartFolder {
+        name: String,
+        query: String,
     },
 }
 
@@ -586,6 +645,17 @@ pub struct FilesTabState {
     pub is_streaming_partial: bool,
     pub load_error: Option<FilesLoadErrorBanner>,
     pub vcs_branch: Option<String>,
+    pub search_active: bool,
+    pub search_query: String,
+    pub search_scope: super::search_bar::SearchScope,
+    pub search_category: super::search_bar::SearchCategoryFilter,
+    pub search_use_regex: bool,
+    pub search_match_case: bool,
+    pub search_tokens: Vec<super::search_bar::SearchFilterToken>,
+    pub search_is_similar: bool,
+    pub search_streaming: bool,
+    pub search_filter_menu_open: bool,
+    pub search_needs_rerun: bool,
     pub column_levels: Vec<FilesColumnLevel>,
     pub column_preview: Option<FilesColumnPreview>,
 }
@@ -638,6 +708,7 @@ pub enum FilesContextCommand {
     Rename,
     Terminal,
     OpenLinkTarget,
+    RevealInFolder,
 }
 
 /// Restrict the active directory listing without changing its sort order.

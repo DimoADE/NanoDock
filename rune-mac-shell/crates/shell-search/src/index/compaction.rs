@@ -68,6 +68,7 @@ impl VolumeIndex {
                 .unwrap_or(PARENT_ROOT);
             self.ext_ids[dst] = self.ext_ids[old_idx];
             self.attr_bits[dst] = self.attr_bits[old_idx];
+            self.char_masks[dst] = self.char_masks[old_idx];
             if has_usns {
                 self.node_usns[dst] = self.node_usns[old_idx];
             }
@@ -83,6 +84,7 @@ impl VolumeIndex {
         self.parent_ids.truncate(new_len);
         self.ext_ids.truncate(new_len);
         self.attr_bits.truncate(new_len);
+        self.char_masks.truncate(new_len);
         if has_usns {
             self.node_usns.truncate(new_len);
         }

@@ -12,15 +12,16 @@ use parking_lot::RwLock;
 use crate::fallback::walk_scanner::{default_fallback_roots, scan_fallback_roots};
 use crate::fallback::watcher::{FallbackWatcher, apply_fallback_path_event};
 use crate::hydrate::worker::hydrate_nodes_refs;
+use crate::index::dir_sizes::{IndexedChildDirSize, compute_child_dir_sizes};
 use crate::index::tree_path::{find_node_by_path, normalize_win_path_lower};
-use crate::index::volume_index::{ExcludeFilter, VolumeRef};
+use crate::index::volume_index::{ExcludeFilter, PARENT_ROOT, VolumeRef};
 use crate::query::executor::{execute_query_refs, execute_under_directory_refs};
 use crate::query::frecency::FrecencyStore;
 use crate::service::tier_a::run_tier_a_loop;
 use crate::service::tier_b::run_tier_b_loop;
 use crate::service::types::{
     IndexBackendTier, IndexStatusSnapshot, SearchCategory, SearchEngineConfig, SearchHit,
-    SearchQueryRequest, SearchResponse, SearchSortColumn, VolumeStatusEntry,
+    SearchQueryRequest, SearchQueryResponse, SearchResponse, SearchSortColumn, VolumeStatusEntry,
 };
 use crate::snapshot::codec::PublishedVolume;
 use crate::snapshot::store::{load_snapshot, save_published};
@@ -236,6 +237,46 @@ impl SearchEngine {
         )
     }
 
+    /// Executes a structured [`SearchQueryRequest`] and returns the full [`SearchQueryResponse`]
+    /// (including `is_similar_fallback` and per-hit highlight `name_spans`/`path_spans`).
+    #[inline]
+    pub fn query_with_request(&self, req: &SearchQueryRequest) -> SearchQueryResponse {
+        self.query(req)
+    }
+
+    /// Aggregates `(total_bytes, file_count, dir_count)` for every direct child directory of
+    /// `parent_dir` in a single in-memory pass with zero disk I/O (`SR-P2-01`).
+    ///
+    /// Returns `None` if `parent_dir` is not covered by a currently indexed volume or does not
+    /// resolve to a live directory node.
+    pub fn query_child_dir_sizes(&self, parent_dir: &Path) -> Option<Vec<IndexedChildDirSize>> {
+        let vols = self.volumes.read().clone();
+        if vols.is_empty() {
+            return None;
+        }
+        let mut best_match: Option<(usize, usize, u32)> = None;
+        for (idx, shared) in vols.iter().enumerate() {
+            let vol = shared.inner.read();
+            let Some(node_id) = find_node_by_path(&vol, parent_dir) else {
+                continue;
+            };
+            if node_id == PARENT_ROOT {
+                if vol.live_count == 0 {
+                    continue;
+                }
+            } else if !vol.is_dir(node_id) {
+                continue;
+            }
+            let specificity = vol.mount_point.len();
+            if best_match.is_none_or(|(_, best_len, _)| specificity > best_len) {
+                best_match = Some((idx, specificity, node_id));
+            }
+        }
+        let (vol_idx, _, node_id) = best_match?;
+        let vol = vols[vol_idx].inner.read();
+        Some(compute_child_dir_sizes(&vol, node_id))
+    }
+
     /// Fast bounded query tailored for Spotlight (`Alt+Q`) file results.
     pub fn query_spotlight(&self, query: &str, limit: usize, timeout_ms: u64) -> SearchResponse {
         let trimmed = query.trim();
@@ -249,6 +290,7 @@ impl SearchEngine {
                 needs_hydration: false,
                 timed_out: false,
                 cancelled: false,
+                is_similar_fallback: false,
             };
         }
         let cfg = self.config.read().clone();
@@ -259,6 +301,7 @@ impl SearchEngine {
             match_path: cfg.match_path_default,
             use_regex: false,
             show_hidden: cfg.show_hidden_files,
+            fuzzy: true,
             sort_by: SearchSortColumn::Relevance,
             sort_asc: false,
             offset: 0,
@@ -301,6 +344,7 @@ impl SearchEngine {
             match_path: false,
             use_regex: false,
             show_hidden,
+            fuzzy: true,
             sort_by: SearchSortColumn::Relevance,
             sort_asc: false,
             offset: 0,

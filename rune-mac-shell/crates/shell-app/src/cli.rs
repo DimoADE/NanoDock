@@ -65,6 +65,9 @@ pub fn attach_parent_console_on_demand() {
 /// Used at the very start of `fn main()` in Release `windows_subsystem = "windows"` builds to call
 /// `AttachConsole(ATTACH_PARENT_PROCESS)` strictly on demand so double-clicking `shell-app.exe`
 /// opens zero console window while CLI invocations still print to the invoking terminal.
+///
+/// Headless IPC/UAC helpers (`--files-shell-host`, `--files-elevated`) are intentionally excluded
+/// and early-dispatched in `main.rs` so they remain silent without attaching a console window.
 pub fn should_attach_parent_console<I, S>(args: I) -> bool
 where
     I: IntoIterator<Item = S>,

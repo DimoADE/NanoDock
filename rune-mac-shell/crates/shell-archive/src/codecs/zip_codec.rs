@@ -1,10 +1,12 @@
 //! Pure-Rust ZIP codec: list (preserving raw bytes & UTF-8 flags), preview, extract, create, test,
 //! and atomic Raw-Stream-Copy in-place editing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use zip::result::ZipError;
@@ -23,18 +25,22 @@ use crate::encoding::{
 };
 use crate::model::{
     ArchiveEntry, ArchiveError, ArchiveFormat, ArchiveIndex, ArchiveResult, Codepage,
-    CompressLevel, CompressSpec, EditOperation, ExtractOptions, ExtractSummary, TestIssue,
-    TestReport,
+    CompressLevel, CompressSpec, ConflictPolicy, EditOperation, ExtractOptions, ExtractPlan,
+    ExtractSummary, TestIssue, TestReport,
 };
 use crate::ops::queue::{CancelToken, PauseFlag, ProgressReporter};
 use crate::security::{
-    StreamBombGuard, check_zip_bomb, is_safe_symlink_target, resolve_safe_extract_path,
+    StreamBombGuard, check_zip_bomb, inherit_motw_zone, is_safe_symlink_target,
+    resolve_safe_extract_path,
 };
 use crate::smart_extract::{ConflictResolution, plan_smart_extract, resolve_conflict_path};
 use crate::volumes::{MultiVolumeReader, SplitWriter};
 
 const COPY_BUF_SIZE: usize = 64 * 1024;
 const GPBF_UTF8_FLAG: u16 = 1 << 11;
+const PARALLEL_MIN_FILE_ENTRIES: usize = 16;
+const PARALLEL_MAX_WORKERS: usize = 8;
+const PARALLEL_PROGRESS_FLUSH_BYTES: u64 = 256 * 1024;
 
 /// Opens a ZIP archive (including split `.zip.001` or `.z01`+`.zip`) and parses its directory index.
 pub fn open_zip(path: &Path, preferred_locale: &str) -> ArchiveResult<ArchiveIndex> {
@@ -136,10 +142,23 @@ pub fn extract_zip(
     }
     let plan = plan_smart_extract(path, &index.entries, options.mode, &options.dest_parent, options.ignore_os_junk);
     fs::create_dir_all(&plan.target_dir)?;
+    progress.set_totals(index.entries.len(), index.stats.total_uncompressed_bytes);
+
+    if let Some(parallel_plan) = build_parallel_zip_plan(&index, options, &plan) {
+        return extract_zip_parallel(
+            path,
+            &index,
+            options,
+            &plan,
+            parallel_plan,
+            cancel,
+            pause,
+            progress,
+        );
+    }
 
     let (reader, _) = MultiVolumeReader::open_discovered(path)?;
     let mut archive = ZipArchive::new(reader).map_err(map_zip_err)?;
-    progress.set_totals(index.entries.len(), index.stats.total_uncompressed_bytes);
 
     let mut summary = ExtractSummary { output_dir: plan.target_dir.clone(), ..ExtractSummary::default() };
     let mut buf = vec![0u8; COPY_BUF_SIZE];
@@ -191,6 +210,301 @@ pub fn extract_zip(
         progress.advance_item(&rel_str);
     }
     Ok(summary)
+}
+
+/// Returns `true` when `index` can be safely extracted in parallel without path-collision races,
+/// Windows 8.3 short-name aliasing hazards, symlink entries, or interactive conflict prompts.
+#[must_use]
+pub fn can_extract_zip_in_parallel(
+    index: &ArchiveIndex,
+    options: &ExtractOptions,
+    plan: &ExtractPlan,
+) -> bool {
+    build_parallel_zip_plan(index, options, plan).is_some()
+}
+
+struct ParallelFileTask {
+    entry_index: usize,
+    rel_str: String,
+    target: PathBuf,
+    compressed_bytes: Option<u64>,
+    modified_unix_secs: i64,
+}
+
+struct ParallelZipPlan {
+    dirs_to_create: Vec<(String, PathBuf)>,
+    parent_dirs: BTreeSet<PathBuf>,
+    files: Vec<ParallelFileTask>,
+}
+
+fn build_parallel_zip_plan(index: &ArchiveIndex, options: &ExtractOptions, plan: &ExtractPlan) -> Option<ParallelZipPlan> {
+    if !matches!(options.conflict_policy, ConflictPolicy::OverwriteAll | ConflictPolicy::SkipExisting) {
+        return None;
+    }
+    let (mut dirs_to_create, mut parent_dirs, mut files) = (Vec::new(), BTreeSet::new(), Vec::new());
+    let (mut file_keys, mut dir_keys, mut ancestor_keys) = (HashSet::new(), HashSet::new(), HashSet::new());
+
+    for meta in &index.entries {
+        let Some(rel_str) = should_extract_entry(&meta.path, options) else { continue };
+        if meta.is_symlink || has_potential_win83_short_name(&rel_str) { return None; }
+        let Ok(target) = resolve_safe_extract_path(&plan.target_dir, &rel_str) else { return None; };
+        let norm_key = normalize_collision_key(&rel_str);
+        if meta.is_dir {
+            dir_keys.insert(norm_key);
+            dirs_to_create.push((rel_str, target));
+        } else {
+            if !file_keys.insert(norm_key.clone()) { return None; }
+            record_ancestor_keys(&norm_key, &mut ancestor_keys);
+            if let Some(parent) = target.parent() { parent_dirs.insert(parent.to_path_buf()); }
+            files.push(ParallelFileTask {
+                entry_index: meta.index, rel_str, target,
+                compressed_bytes: meta.compressed_bytes, modified_unix_secs: meta.modified_unix_secs,
+            });
+        }
+    }
+    if files.len() < PARALLEL_MIN_FILE_ENTRIES || file_keys.iter().any(|k| dir_keys.contains(k) || ancestor_keys.contains(k)) {
+        return None;
+    }
+    Some(ParallelZipPlan { dirs_to_create, parent_dirs, files })
+}
+
+fn normalize_collision_key(rel_path: &str) -> String {
+    rel_path
+        .replace('\\', "/")
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .map(|seg| seg.trim_end_matches([' ', '.']).to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn record_ancestor_keys(norm_key: &str, out: &mut HashSet<String>) {
+    let mut cur = norm_key;
+    while let Some((parent, _)) = cur.rsplit_once('/') {
+        if parent.is_empty() || !out.insert(parent.to_string()) {
+            break;
+        }
+        cur = parent;
+    }
+}
+
+fn has_potential_win83_short_name(rel_path: &str) -> bool {
+    rel_path.replace('\\', "/").split('/').any(|seg| {
+        let trimmed = seg.trim_end_matches([' ', '.']);
+        let stem = trimmed.split('.').next().unwrap_or(trimmed);
+        stem.rfind('~').is_some_and(|pos| {
+            let suffix = &stem[pos + 1..];
+            !suffix.is_empty() && suffix.len() <= 6 && suffix.bytes().all(|b| b.is_ascii_digit())
+        })
+    })
+}
+
+struct ParallelExtractShared<'a> {
+    archive_path: &'a Path,
+    volume_paths: Vec<PathBuf>,
+    options: &'a ExtractOptions,
+    files: &'a [ParallelFileTask],
+    next_idx: AtomicUsize,
+    aborted: AtomicBool,
+    first_error: Mutex<Option<ArchiveError>>,
+    bomb_template: Option<StreamBombGuard>,
+    shared_bomb_guard: Mutex<Option<StreamBombGuard>>,
+    progress: Mutex<&'a mut ProgressReporter>,
+    extracted_files: AtomicUsize,
+    extracted_bytes: AtomicU64,
+    skipped_conflicts: AtomicUsize,
+    motw_tagged_files: AtomicUsize,
+}
+
+impl ParallelExtractShared<'_> {
+    fn record_error(&self, err: ArchiveError, pause: &PauseFlag) {
+        self.aborted.store(true, Ordering::Release);
+        let mut slot = self.first_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(err);
+        }
+        pause.wake_all();
+    }
+
+    fn check_global_bomb(&self, chunk_bytes: u64) -> ArchiveResult<()> {
+        let mut guard = self.shared_bomb_guard.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(bomb) = guard.as_mut() {
+            bomb.begin_entry(None);
+            bomb.check_and_record(chunk_bytes)
+                .map_err(|a| ArchiveError::SecurityBlocked(Box::new(a)))?;
+        }
+        Ok(())
+    }
+
+    fn flush_progress(&self, delta_bytes: u64, completed_entry: Option<&str>) {
+        if delta_bytes == 0 && completed_entry.is_none() { return; }
+        let mut rep = self.progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if delta_bytes > 0 { rep.add_bytes(delta_bytes); }
+        if let Some(rel) = completed_entry { rep.advance_item(rel); }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_zip_parallel(
+    path: &Path,
+    index: &ArchiveIndex,
+    options: &ExtractOptions,
+    plan: &ExtractPlan,
+    parallel_plan: ParallelZipPlan,
+    cancel: &CancelToken,
+    pause: &PauseFlag,
+    progress: &mut ProgressReporter,
+) -> ArchiveResult<ExtractSummary> {
+    let mut summary = ExtractSummary { output_dir: plan.target_dir.clone(), ..ExtractSummary::default() };
+    for (rel_str, dir_path) in &parallel_plan.dirs_to_create {
+        pause.wait_or_cancel(cancel)?;
+        fs::create_dir_all(dir_path)?;
+        summary.extracted_dirs += 1;
+        progress.advance_item(rel_str);
+    }
+    for parent in &parallel_plan.parent_dirs {
+        pause.wait_or_cancel(cancel)?;
+        fs::create_dir_all(parent)?;
+    }
+
+    let avail = std::thread::available_parallelism().map(usize::from).unwrap_or(4);
+    let workers = PARALLEL_MAX_WORKERS.min(avail).min(parallel_plan.files.len() / 8).max(2);
+    let bomb_template = options.zip_bomb_guard.then(|| {
+        StreamBombGuard::with_default_policy(path, index.stats.archive_file_bytes, &plan.target_dir)
+    });
+    let volume_paths = if index.volume_paths.is_empty() { vec![path.to_path_buf()] } else { index.volume_paths.clone() };
+
+    let shared = ParallelExtractShared {
+        archive_path: path, volume_paths, options, files: &parallel_plan.files,
+        next_idx: AtomicUsize::new(0), aborted: AtomicBool::new(false),
+        first_error: Mutex::new(None), bomb_template: bomb_template.clone(),
+        shared_bomb_guard: Mutex::new(bomb_template), progress: Mutex::new(progress),
+        extracted_files: AtomicUsize::new(0), extracted_bytes: AtomicU64::new(0),
+        skipped_conflicts: AtomicUsize::new(0), motw_tagged_files: AtomicUsize::new(0),
+    };
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| run_parallel_extract_worker(&shared, cancel, pause));
+        }
+    });
+
+    if let Some(err) = shared.first_error.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        return Err(err);
+    }
+    if cancel.is_cancelled() {
+        return Err(ArchiveError::Cancelled);
+    }
+    summary.extracted_files = shared.extracted_files.load(Ordering::Acquire);
+    summary.extracted_bytes = shared.extracted_bytes.load(Ordering::Acquire);
+    summary.skipped_conflicts = shared.skipped_conflicts.load(Ordering::Acquire);
+    summary.motw_tagged_files = shared.motw_tagged_files.load(Ordering::Acquire);
+    Ok(summary)
+}
+
+fn run_parallel_extract_worker(
+    shared: &ParallelExtractShared<'_>,
+    cancel: &CancelToken,
+    pause: &PauseFlag,
+) {
+    let reader = match MultiVolumeReader::open(shared.volume_paths.clone()) {
+        Ok(r) => r,
+        Err(err) => { shared.record_error(err, pause); return; }
+    };
+    let mut archive = match ZipArchive::new(reader).map_err(map_zip_err) {
+        Ok(a) => a,
+        Err(err) => { shared.record_error(err, pause); return; }
+    };
+    let mut buf = vec![0u8; COPY_BUF_SIZE];
+
+    loop {
+        if shared.aborted.load(Ordering::Acquire) { return; }
+        if let Err(err) = pause.wait_or_cancel(cancel) { shared.record_error(err, pause); return; }
+        let Some(task) = shared.files.get(shared.next_idx.fetch_add(1, Ordering::AcqRel)) else { return; };
+        if let Err(err) = extract_parallel_task(shared, &mut archive, task, &mut buf, cancel, pause) {
+            shared.record_error(err, pause);
+            return;
+        }
+    }
+}
+
+fn extract_parallel_task(
+    shared: &ParallelExtractShared<'_>,
+    archive: &mut ZipArchive<MultiVolumeReader>,
+    task: &ParallelFileTask,
+    buf: &mut [u8],
+    cancel: &CancelToken,
+    pause: &PauseFlag,
+) -> ArchiveResult<()> {
+    let write_path = match resolve_conflict_path(&task.target, shared.options.conflict_policy, task.modified_unix_secs) {
+        ConflictResolution::Write(p) => p,
+        ConflictResolution::Skip | ConflictResolution::AskUser => {
+            shared.skipped_conflicts.fetch_add(1, Ordering::Relaxed);
+            shared.flush_progress(0, Some(&task.rel_str));
+            return Ok(());
+        }
+    };
+
+    let mut entry = open_zip_entry(archive, task.entry_index, shared.options.password.as_deref())?;
+    let mut entry_guard = shared.bomb_template.clone();
+    if let Some(guard) = entry_guard.as_mut() {
+        guard.begin_entry(task.compressed_bytes);
+    }
+
+    let (entry_written, pending_bytes) = match stream_parallel_entry(
+        shared, &write_path, &mut entry, entry_guard.as_mut(), buf, cancel, pause,
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = fs::remove_file(&write_path);
+            return Err(err);
+        }
+    };
+
+    if shared.options.inherit_motw_zone && inherit_motw_zone(shared.archive_path, &write_path) {
+        shared.motw_tagged_files.fetch_add(1, Ordering::Relaxed);
+    }
+    shared.extracted_bytes.fetch_add(entry_written, Ordering::Relaxed);
+    shared.extracted_files.fetch_add(1, Ordering::Relaxed);
+    shared.flush_progress(pending_bytes, Some(&task.rel_str));
+    Ok(())
+}
+
+fn stream_parallel_entry(
+    shared: &ParallelExtractShared<'_>,
+    write_path: &Path,
+    entry: &mut dyn Read,
+    mut entry_guard: Option<&mut StreamBombGuard>,
+    buf: &mut [u8],
+    cancel: &CancelToken,
+    pause: &PauseFlag,
+) -> ArchiveResult<(u64, u64)> {
+    let mut out = File::create(write_path)?;
+    let (mut entry_written, mut pending_bytes) = (0u64, 0u64);
+    loop {
+        if shared.aborted.load(Ordering::Acquire) {
+            return Err(ArchiveError::Cancelled);
+        }
+        pause.wait_or_cancel(cancel)?;
+        let n = entry.read(buf)?;
+        if n == 0 {
+            break;
+        }
+        let chunk = n as u64;
+        if let Some(guard) = entry_guard.as_deref_mut() {
+            guard.check_and_record(chunk).map_err(|a| ArchiveError::SecurityBlocked(Box::new(a)))?;
+        }
+        shared.check_global_bomb(chunk)?;
+        out.write_all(&buf[..n])?;
+        entry_written = entry_written.saturating_add(chunk);
+        pending_bytes = pending_bytes.saturating_add(chunk);
+        if pending_bytes >= PARALLEL_PROGRESS_FLUSH_BYTES {
+            shared.flush_progress(pending_bytes, None);
+            pending_bytes = 0;
+        }
+    }
+    out.flush()?;
+    Ok((entry_written, pending_bytes))
 }
 
 /// Creates a new ZIP archive (single file or split `.001`/`.002` volumes) from `spec`.

@@ -254,6 +254,7 @@ pub fn aggregate_direct_children(
         is_network_path: false,
         truncated: false,
         is_partial: false,
+        is_similar_fallback: false,
     }
 }
 

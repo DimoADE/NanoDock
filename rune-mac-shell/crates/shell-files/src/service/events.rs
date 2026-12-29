@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use crate::fs_listing::FolderSizeResult;
 use crate::model::{
-    ArchiveUri, BrowseLocation, DirDeltaBatch, DirSnapshot, FileTagDef, KnownFolderInfo,
-    PreviewContent, RemoteConnectionProfile, TransferProgress, VcsFileStatus, VcsRepoSummary,
-    VolumeInfo,
+    ArchiveUri, BrowseLocation, ContextMenuPinConfig, CustomExternalCommand, DirDeltaBatch,
+    DirSnapshot, FileHashProgress, FileHashResult, FilePropertiesSummary, FileTagDef,
+    FolderCompareResult, KnownFolderInfo, PreviewContent, RemoteConnectionProfile, SmartFolderDef,
+    TransferKind, TransferProgress, VcsFileStatus, VcsRepoSummary, VolumeInfo,
 };
 
 /// Optional UI wakeup hook invoked whenever `FilesEngine` enqueues a new `FilesEvent`.
@@ -28,12 +29,22 @@ pub enum FilesEvent {
     DirectoryChanged(PathBuf),
     /// Incremental single-entry add/update/remove/rename batch from the IOCP watcher (`FS-P1-02`).
     DirDeltaApplied(DirDeltaBatch),
+    /// Streaming partial search result batch emitted while BFS/content search runs (`SR-P1-02`).
+    SearchSnapshotChunk(DirSnapshot),
     SearchCompleted(DirSnapshot),
     SearchError {
         generation: u64,
         error: String,
     },
     FolderSizeComputed(FolderSizeResult),
+    /// Batch subtree folder sizes aggregated from the memory index or volume LRU cache (`SR-P2-01`).
+    ChildDirSizesComputed {
+        parent: PathBuf,
+        sizes: Vec<FolderSizeResult>,
+        from_index: bool,
+    },
+    /// Emitted when saved Smart Folders change (`SR-P2-02`).
+    SmartFoldersUpdated(Vec<SmartFolderDef>),
     PreviewReady {
         request_id: u64,
         path: PathBuf,
@@ -45,6 +56,39 @@ pub enum FilesEvent {
         error: String,
     },
     TransferUpdated(TransferProgress),
+    /// Aggregated multi-selection properties summary ready for the Properties modal (`OP-P2-01`).
+    FilePropertiesReady {
+        request_id: u64,
+        summary: FilePropertiesSummary,
+    },
+    /// Streaming cryptographic hash progress update (`OP-P2-01`).
+    FileHashProgress(FileHashProgress),
+    /// Completed cryptographic hash result (`OP-P2-01`).
+    FileHashReady(FileHashResult),
+    /// Completed dual-pane folder comparison result (`OP-P2-02`).
+    FolderCompareReady {
+        request_id: u64,
+        result: FolderCompareResult,
+    },
+    /// Partial UAC elevation continuation needed for the `paths` that hit `ERROR_ACCESS_DENIED` (`OP-P1-04`).
+    ElevatedOpNeeded {
+        task_id: u64,
+        kind: TransferKind,
+        paths: Vec<PathBuf>,
+        dest_dir: Option<PathBuf>,
+        reason: String,
+    },
+    /// Result of an elevated directory ACL/ownership takeover request (`OP-P2-04`).
+    AclTakeoverFinished {
+        dir: PathBuf,
+        succeeded: bool,
+        error: Option<String>,
+    },
+    /// Updated custom external tool commands and pinned Shell menu config (`OP-P2-03`).
+    CustomCommandsUpdated {
+        commands: Vec<CustomExternalCommand>,
+        pins: ContextMenuPinConfig,
+    },
     UndoStackChanged {
         can_undo: bool,
         can_redo: bool,

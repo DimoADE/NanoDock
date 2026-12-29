@@ -9,14 +9,19 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use nano_config::{NanoSearchPreferences, ShellSettings};
 use nano_i18n::UiLocale;
 use nano_shell_api::{
-    AppCommand, CommandHandled, DirectorySearchHit, DirectorySearchRequest, DirectorySearchService,
-    FeatureError, FeatureId, FeatureInitCtx, FeatureRuntimeCtx, SettingsContributor, SettingsGroup,
-    SettingsNavItem, SettingsRenderCtx, ShellFeature, SpotlightHit, SpotlightHitKind,
-    SpotlightProvider, SpotlightQuery, WindowSurfaceKind,
+    AppCommand, ChildDirSizeSummary, CommandHandled, DirectorySearchCategory, DirectorySearchHit,
+    DirectorySearchMatchSpan, DirectorySearchRequest, DirectorySearchScope,
+    DirectorySearchService, DirectorySearchSort, FeatureError, FeatureId, FeatureInitCtx,
+    FeatureRuntimeCtx, SettingsContributor, SettingsGroup, SettingsNavItem, SettingsRenderCtx,
+    ShellFeature, SpotlightHit, SpotlightHitKind, SpotlightProvider, SpotlightQuery,
+    WindowSurfaceKind,
 };
 use rune::{El, el};
 use serde::{Deserialize, Serialize};
-use shell_search::service::{IndexStatusSnapshot, SearchEngine, SearchHit};
+use shell_search::service::{
+    IndexStatusSnapshot, SearchCategory, SearchEngine, SearchHit, SearchQueryRequest,
+    SearchSortColumn,
+};
 
 use crate::host::{SearchHostHandle, open_result_path};
 use crate::settings_view::{
@@ -45,8 +50,17 @@ pub const SEARCH_VERB_CLEAR_CACHE: &str = "clear_cache";
 pub const SEARCH_VERB_START_INDEXING: &str = "start_indexing";
 
 const DEFAULT_SPOTLIGHT_TIMEOUT_MS: u64 = 45;
+const DEFAULT_DIRECTORY_TIMEOUT_MS: u64 = 150;
+const DEFAULT_GLOBAL_TIMEOUT_MS: u64 = 300;
 const RECURSIVE_DIR_MAX_DEPTH: usize = 64;
 const SHALLOW_DIR_MAX_DEPTH: usize = 1;
+
+/// Result envelope returned by [`SearchIndexSource::query_advanced`].
+#[derive(Clone, Debug, Default)]
+pub struct IndexedQueryOutput {
+    pub hits: Vec<SearchHit>,
+    pub is_similar_fallback: bool,
+}
 
 /// Last command handled by [`SearchFeature`], observable in diagnostics and headless unit tests.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +95,31 @@ pub trait SearchIndexSource: Send + Sync {
         max_depth: usize,
         show_hidden: bool,
     ) -> Option<Vec<SearchHit>>;
+
+    /// Executes a full-fidelity scoped or global [`SearchQueryRequest`] against the index.
+    ///
+    /// Returns `None` when a scoped `parent_filter` is not covered by the index or when the query
+    /// times out / is cancelled.
+    fn query_advanced(&self, req: &SearchQueryRequest) -> Option<IndexedQueryOutput> {
+        let root = req.parent_filter.as_deref()?;
+        let hits = self.query_directory(
+            root,
+            &req.query,
+            req.limit,
+            req.max_depth.unwrap_or(RECURSIVE_DIR_MAX_DEPTH),
+            req.show_hidden,
+        )?;
+        Some(IndexedQueryOutput {
+            hits,
+            is_similar_fallback: false,
+        })
+    }
+
+    /// Aggregates recursive sizes of direct child directories under `parent_dir` directly from
+    /// the in-memory index with zero disk traversal (`SR-P2-01`).
+    fn query_child_dir_sizes(&self, _parent_dir: &Path) -> Option<Vec<ChildDirSizeSummary>> {
+        None
+    }
 
     /// Records a file or directory activation to boost future frecency ranking.
     fn record_open(&self, path: &Path);
@@ -134,6 +173,39 @@ impl SearchIndexSource for EngineIndexSource {
     ) -> Option<Vec<SearchHit>> {
         let engine = OnceLock::get(&self.slot)?;
         engine.query_under_directory(root, query, max_results, max_depth, show_hidden)
+    }
+
+    fn query_advanced(&self, req: &SearchQueryRequest) -> Option<IndexedQueryOutput> {
+        let engine = OnceLock::get(&self.slot)?;
+        if let Some(root) = req.parent_filter.as_deref()
+            && !engine.is_path_indexed(root)
+        {
+            return None;
+        }
+        let resp = engine.query(req);
+        if resp.timed_out || resp.cancelled {
+            return None;
+        }
+        Some(IndexedQueryOutput {
+            hits: resp.hits,
+            is_similar_fallback: resp.is_similar_fallback,
+        })
+    }
+
+    fn query_child_dir_sizes(&self, parent_dir: &Path) -> Option<Vec<ChildDirSizeSummary>> {
+        let engine = OnceLock::get(&self.slot)?;
+        let indexed = engine.query_child_dir_sizes(parent_dir)?;
+        Some(
+            indexed
+                .into_iter()
+                .map(|item| ChildDirSizeSummary {
+                    path: item.path.to_string_lossy().into_owned(),
+                    total_bytes: item.total_bytes,
+                    file_count: item.file_count,
+                    dir_count: item.dir_count,
+                })
+                .collect(),
+        )
     }
 
     fn record_open(&self, path: &Path) {
@@ -530,8 +602,9 @@ impl DirectorySearchService for SearchFeature {
         &self,
         req: &DirectorySearchRequest,
     ) -> Result<Vec<DirectorySearchHit>, FeatureError> {
+        let is_global = req.scope == DirectorySearchScope::GlobalAllDrives;
         let root_trimmed = req.root_dir.trim();
-        if root_trimmed.is_empty() {
+        if !is_global && root_trimmed.is_empty() {
             return Err(FeatureError::InvalidArgument(
                 "directory search root_dir must not be empty".to_owned(),
             ));
@@ -544,44 +617,131 @@ impl DirectorySearchService for SearchFeature {
                 "NanoSearch index is not ready for scoped directory queries".to_owned(),
             ));
         }
-        let prefs = self.latest_preferences();
-        let max_depth = if req.recursive {
-            RECURSIVE_DIR_MAX_DEPTH
-        } else {
-            SHALLOW_DIR_MAX_DEPTH
-        };
-        let hits = self
+        let engine_req = build_engine_query_request(req, root_trimmed);
+        let output = self
             .source_snapshot()
-            .query_directory(
-                Path::new(root_trimmed),
-                &req.query,
-                req.max_results,
-                max_depth,
-                prefs.show_hidden_files,
-            )
+            .query_advanced(&engine_req)
             .ok_or_else(|| {
-                FeatureError::Unavailable(format!(
-                    "directory `{root_trimmed}` is not covered by the active search index"
-                ))
+                if is_global {
+                    FeatureError::Unavailable(
+                        "global search query is unavailable or timed out".to_owned(),
+                    )
+                } else {
+                    FeatureError::Unavailable(format!(
+                        "directory `{root_trimmed}` is not covered by the active search index"
+                    ))
+                }
             })?;
 
-        Ok(hits
+        Ok(output
+            .hits
             .into_iter()
             .take(req.max_results)
-            .map(|hit| DirectorySearchHit {
-                path: hit.full_path.to_string_lossy().into_owned(),
-                name: hit.name,
-                is_dir: hit.is_dir,
-                size_bytes: if hit.is_dir {
-                    0
-                } else {
-                    hit.size_bytes.unwrap_or(0)
-                },
-                modified_unix_secs: hit
-                    .modified_epoch_secs
-                    .and_then(|secs| u64::try_from(secs).ok()),
-            })
+            .map(|hit| map_search_hit_to_directory_hit(hit, output.is_similar_fallback))
             .collect())
+    }
+
+    fn query_child_dir_sizes(&self, parent_dir: &str) -> Option<Vec<ChildDirSizeSummary>> {
+        let trimmed = parent_dir.trim();
+        if trimmed.is_empty() || !self.is_index_ready() {
+            return None;
+        }
+        self.source_snapshot()
+            .query_child_dir_sizes(Path::new(trimmed))
+    }
+}
+
+fn build_engine_query_request(
+    req: &DirectorySearchRequest,
+    root_trimmed: &str,
+) -> SearchQueryRequest {
+    let (parent_filter, max_depth, timeout_ms) = match req.scope {
+        DirectorySearchScope::GlobalAllDrives => (None, None, Some(DEFAULT_GLOBAL_TIMEOUT_MS)),
+        DirectorySearchScope::CurrentLevelOnly => (
+            Some(PathBuf::from(root_trimmed)),
+            Some(SHALLOW_DIR_MAX_DEPTH),
+            Some(DEFAULT_DIRECTORY_TIMEOUT_MS),
+        ),
+        DirectorySearchScope::CurrentFolder => {
+            let depth = if req.recursive {
+                RECURSIVE_DIR_MAX_DEPTH
+            } else {
+                SHALLOW_DIR_MAX_DEPTH
+            };
+            (
+                Some(PathBuf::from(root_trimmed)),
+                Some(depth),
+                Some(DEFAULT_DIRECTORY_TIMEOUT_MS),
+            )
+        }
+    };
+
+    SearchQueryRequest {
+        query: req.query.clone(),
+        category: map_dir_category(req.category),
+        match_case: req.match_case,
+        match_path: req.match_path,
+        use_regex: req.use_regex,
+        fuzzy: req.fuzzy,
+        show_hidden: req.show_hidden,
+        sort_by: map_dir_sort(req.sort_by),
+        sort_asc: req.sort_asc,
+        offset: req.offset,
+        limit: req.max_results,
+        timeout_ms,
+        parent_filter,
+        max_depth,
+    }
+}
+
+fn map_dir_category(category: DirectorySearchCategory) -> SearchCategory {
+    match category {
+        DirectorySearchCategory::All => SearchCategory::All,
+        DirectorySearchCategory::Folder => SearchCategory::Folder,
+        DirectorySearchCategory::Document => SearchCategory::Document,
+        DirectorySearchCategory::Picture => SearchCategory::Picture,
+        DirectorySearchCategory::Video => SearchCategory::Video,
+        DirectorySearchCategory::Audio => SearchCategory::Audio,
+        DirectorySearchCategory::Archive => SearchCategory::Archive,
+        DirectorySearchCategory::Application => SearchCategory::Application,
+    }
+}
+
+fn map_dir_sort(sort: DirectorySearchSort) -> SearchSortColumn {
+    match sort {
+        DirectorySearchSort::Relevance => SearchSortColumn::Relevance,
+        DirectorySearchSort::Name => SearchSortColumn::Name,
+        DirectorySearchSort::Path => SearchSortColumn::Path,
+        DirectorySearchSort::Size => SearchSortColumn::Size,
+        DirectorySearchSort::Modified => SearchSortColumn::Modified,
+    }
+}
+
+fn map_search_hit_to_directory_hit(
+    hit: SearchHit,
+    is_similar_fallback: bool,
+) -> DirectorySearchHit {
+    DirectorySearchHit {
+        path: hit.full_path.to_string_lossy().into_owned(),
+        name: hit.name,
+        is_dir: hit.is_dir,
+        size_bytes: if hit.is_dir {
+            0
+        } else {
+            hit.size_bytes.unwrap_or(0)
+        },
+        modified_unix_secs: hit
+            .modified_epoch_secs
+            .and_then(|secs| u64::try_from(secs).ok()),
+        match_spans: hit
+            .name_spans
+            .into_iter()
+            .map(|sp| DirectorySearchMatchSpan {
+                start: sp.start,
+                end: sp.end,
+            })
+            .collect(),
+        is_similar_fallback,
     }
 }
 

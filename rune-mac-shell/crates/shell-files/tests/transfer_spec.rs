@@ -462,3 +462,82 @@ fn copy_dir_recursive_blocks_cyclic_descendant_and_batch_rename_rolls_back_on_er
     assert_eq!(fs::read(&existing).unwrap(), b"keep-me");
     assert!(!rb_dir.join("renamed_first.txt").exists());
 }
+
+#[cfg(windows)]
+#[test]
+fn op_p0_01_cyclic_junction_and_reparse_measurement_and_copy_stay_bounded_and_cancellable() {
+    let tmp = TempDir::new("op-p0-01-junction-cycle");
+    let root = tmp.path().join("root");
+    let sub = root.join("nested");
+    let dst = tmp.path().join("dst");
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+    fs::write(root.join("top.txt"), b"top-data").unwrap();
+    fs::write(sub.join("inner.txt"), b"inner-data").unwrap();
+
+    // Create a real Windows directory junction `root/nested/loop_back -> root` via `cmd /C mklink /J`
+    // (does not require elevation on Windows NTFS).
+    let junction = sub.join("loop_back");
+    let status = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &junction.to_string_lossy(),
+            &root.to_string_lossy(),
+        ])
+        .status();
+    let junction_created = status.is_ok_and(|s| s.success()) && junction.exists();
+
+    if junction_created {
+        // 1. Copy of a tree containing a cyclic junction must NEVER infinite-loop during
+        //    `measure_sources` or `copy_dir_recursive`; it must cleanly refuse the junction.
+        let mut ticks = Vec::new();
+        let res = copy_items(
+            501,
+            std::slice::from_ref(&root),
+            &dst,
+            ConflictPolicy::Overwrite,
+            &CancelToken::new(),
+            |p| ticks.push(p),
+        );
+        assert!(
+            res.is_err(),
+            "copying a directory containing a cyclic junction must fail cleanly instead of looping"
+        );
+        assert_eq!(res.unwrap_err().kind(), ErrorKind::InvalidInput);
+        // `measure_sources` must have completed with bounded item count (2 files + 1 junction = 3).
+        assert!(!ticks.is_empty());
+        assert_eq!(ticks[0].items_total, 3);
+        assert_eq!(ticks[0].bytes_total, (b"top-data".len() + b"inner-data".len()) as u64);
+
+        // Remove junction before TempDir drop so cleanup is guaranteed safe.
+        let _ = fs::remove_dir(&junction);
+    }
+
+    // 2. Pre-cancelled token must abort `measure_sources` immediately before traversing deep dirs.
+    let deep = tmp.path().join("deep");
+    let mut cur = deep.clone();
+    for i in 0..20 {
+        cur = cur.join(format!("d{i}"));
+    }
+    fs::create_dir_all(&cur).unwrap();
+    fs::write(cur.join("leaf.txt"), b"leaf").unwrap();
+
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let mut cancel_ticks = Vec::new();
+    let err = copy_items(
+        502,
+        std::slice::from_ref(&deep),
+        &dst,
+        ConflictPolicy::Ask,
+        &cancel,
+        |p| cancel_ticks.push(p),
+    )
+    .expect_err("cancelled copy must abort during measurement");
+    assert_eq!(err.kind(), ErrorKind::Interrupted);
+    let last = cancel_ticks.last().expect("final cancel tick");
+    assert!(last.cancelled && last.finished);
+}
+

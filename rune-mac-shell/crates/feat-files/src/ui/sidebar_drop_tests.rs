@@ -147,6 +147,9 @@ fn pending_scroll_to_scrolls_out_of_view_highlighted_item_into_viewport() {
             link_target: None,
             vcs_status: Default::default(),
             tag_ids: Vec::new(),
+            match_spans: Vec::new(),
+            content_snippet: None,
+            parent_location: None,
         })
         .collect();
     if let Some(tab) = st.primary_pane.current_tab_mut() {

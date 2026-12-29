@@ -42,6 +42,7 @@ fn make_entry(idx: usize) -> FilesEntryItem {
         link_target: None,
         vcs_status: Default::default(),
         tag_ids: Vec::new(),
+        match_spans: Vec::new(), content_snippet: None, parent_location: None,
     }
 }
 
@@ -467,8 +468,7 @@ fn containerless_quick_look_and_context_menu_clamping() {
             items_done: 2,
             items_total: 4,
             progress: 0.52,
-            finished: false,
-            error: None,
+            ..Default::default()
         });
         s.show_transfer_popover = true;
         s.open_toolbar_menu = Some(FilesToolbarMenu::Sort);
@@ -482,11 +482,10 @@ fn containerless_quick_look_and_context_menu_clamping() {
         s.dismiss_popups();
         s.dialog = FilesDialogState::BatchRename {
             paths: vec![r"C:\Users\Alex\Downloads\profile-config.yaml".into()],
-            prefix: "2026-".into(),
-            suffix: String::new(),
-            find: "profile".into(),
-            replace: "nanofiles".into(),
-            start_index: 1,
+            prefix: "2026-".into(), suffix: String::new(), find: "profile".into(),
+            replace: "nanofiles".into(), sequence_template: String::new(), start_index: 1,
+            zero_pad_width: 0, case_sensitive: false, use_regex: false,
+            preserve_extension: true, regex_error: None, preview_rows: Vec::new(),
         };
         s.sync_dialog_edits();
     });
@@ -507,6 +506,9 @@ fn containerless_quick_look_and_context_menu_clamping() {
         s.dialog = FilesDialogState::Conflict {
             source_name: "profile-config.yaml".into(),
             dest_path: r"C:\Users\Alex\Documents\profile-config.yaml".into(),
+            source_size: "501 KB".into(), source_modified: "2026/12/01".into(),
+            dest_size: "480 KB".into(), dest_modified: "2026/11/28".into(),
+            remaining_conflicts: 1, apply_to_all: false,
         };
     });
     rt.frame(1.0 / 60.0);

@@ -4556,18 +4556,22 @@ name = "shell-files"
 version = "0.3.3"
 dependencies = [
  "base64 0.22.1",
+ "blake3",
  "encoding_rs",
  "flate2",
+ "nano-core",
  "native-tls",
  "percent-encoding",
  "roxmltree",
  "serde",
  "serde_json",
+ "sha2",
  "shell-archive",
  "time",
  "ureq",
  "windows",
  "windows-registry",
+ "zip",
 ]
 
 [[package]]

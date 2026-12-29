@@ -321,7 +321,7 @@ fn build_grid_tile_visuals(
             } else {
                 Color::TRANSPARENT
             })
-            .child(
+            .child(if entry.match_spans.is_empty() {
                 text(&entry.display_name)
                     .font(TextStyle::new(
                         11.5,
@@ -333,8 +333,30 @@ fn build_grid_tile_visuals(
                         palette.label_primary
                     })
                     .max_lines(2)
-                    .truncate(),
-            )
+                    .truncate()
+            } else {
+                let base_fg = if active_selection {
+                    Color::WHITE
+                } else {
+                    palette.label_primary
+                };
+                let (m_fg, m_bg) = if active_selection {
+                    (
+                        colors.search_match_selected_fg,
+                        colors.search_match_selected_bg,
+                    )
+                } else {
+                    (colors.search_match_fg, colors.search_match_bg)
+                };
+                super::search_highlight::build_highlighted_name(
+                    &entry.display_name,
+                    &entry.match_spans,
+                    TextStyle::new(11.5, if is_selected { 550.0 } else { 450.0 }),
+                    base_fg,
+                    m_fg,
+                    m_bg,
+                )
+            })
     };
     (thumb_well, label_pill)
 }

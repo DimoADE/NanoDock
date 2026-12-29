@@ -6,9 +6,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
-use std::thread;
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 pub use shell_archive::{ArchiveIndex, Codepage, ExtractMode, ExtractSummary};
 
@@ -40,7 +39,6 @@ use super::detect::{
 };
 
 const DEFAULT_LOCALE: &str = "zh-CN";
-const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// Maximum parsed archive indexes kept in the shared LRU cache.
 const MAX_CACHED_ARCHIVES: usize = 4;
 /// Maximum total entries retained across all cached archive indexes in the shared LRU cache.
@@ -578,7 +576,7 @@ fn write_motw_bytes_best_effort(target_file: &Path, motw_bytes: &[u8]) -> bool {
     }
 }
 
-fn snapshot_existing_files_if_motw(root: &Path, has_motw: bool) -> HashSet<PathBuf> {
+pub(super) fn snapshot_existing_files_if_motw(root: &Path, has_motw: bool) -> HashSet<PathBuf> {
     if !has_motw || !root.is_dir() {
         return HashSet::new();
     }
@@ -587,7 +585,7 @@ fn snapshot_existing_files_if_motw(root: &Path, has_motw: bool) -> HashSet<PathB
     existing
 }
 
-fn propagate_motw_to_extracted_tree(
+pub(super) fn propagate_motw_to_extracted_tree(
     output_dir: &Path,
     preexisting: &HashSet<PathBuf>,
     motw_bytes: Option<&[u8]>,
@@ -776,7 +774,7 @@ pub(crate) fn archive_error_to_io(err: ArchiveError) -> io::Error {
     }
 }
 
-fn snapshot_to_transfer_progress(
+pub(super) fn snapshot_to_transfer_progress(
     task_id: u64,
     kind: TransferKind,
     snap: &TaskSnapshot,
@@ -801,6 +799,12 @@ fn snapshot_to_transfer_progress(
         dest_dir: None,
         created_paths: Vec::new(),
         failed_or_skipped: cancelled || snap.state == TaskState::Failed,
+        bytes_per_sec: snap.speed_bytes_per_sec,
+        eta_secs: snap.eta_secs,
+        paused: snap.state == TaskState::Paused,
+        verify_after_copy: false,
+        failed_items: Vec::new(),
+        elevation_candidates: Vec::new(),
     }
 }
 
@@ -818,59 +822,16 @@ where
     F: FnMut(TransferProgress),
     Job: FnOnce(&ArchiveCancelToken, &PauseFlag, &mut ProgressReporter) -> ArchiveResult<T> + Send,
 {
-    if cancel.is_cancelled() {
-        let mut p = TransferProgress::started(task_id, transfer_kind, 0, 0);
-        p.cancelled = true;
-        p.finished = true;
-        on_progress(p);
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "archive operation cancelled",
-        ));
-    }
-
-    let sa_cancel = ArchiveCancelToken::new();
-    let pause = PauseFlag::new();
-    let (tx, rx) = mpsc::channel::<TaskSnapshot>();
-    let (res_tx, res_rx) = mpsc::sync_channel::<ArchiveResult<T>>(1);
-
-    thread::scope(|scope| {
-        let worker_cancel = sa_cancel.clone();
-        let worker_pause = pause.clone();
-        scope.spawn(move || {
-            let mut reporter =
-                ProgressReporter::new(task_id, archive_kind, title, String::new(), move |snap| {
-                    let _ = tx.send(snap.clone());
-                });
-            let res = job(&worker_cancel, &worker_pause, &mut reporter);
-            match &res {
-                Ok(_) => reporter.finish_ok(None),
-                Err(ArchiveError::Cancelled) => reporter.finish_cancelled(),
-                Err(err) => reporter.finish_err(err.to_string()),
-            }
-            let _ = res_tx.send(res);
-        });
-
-        loop {
-            if cancel.is_cancelled() {
-                sa_cancel.cancel();
-                pause.wake_all();
-            }
-            match rx.recv_timeout(CANCEL_POLL_INTERVAL) {
-                Ok(snap) => {
-                    on_progress(snapshot_to_transfer_progress(task_id, transfer_kind, &snap));
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-    });
-
-    let result = res_rx
-        .recv()
-        .unwrap_or_else(|_| Err(ArchiveError::Other("archive worker thread panicked".into())));
-
-    result.map_err(archive_error_to_io)
+    super::pause_bridge::run_with_bridged_progress_opt_pause(
+        task_id,
+        transfer_kind,
+        archive_kind,
+        title,
+        cancel,
+        None,
+        on_progress,
+        job,
+    )
 }
 
 #[cfg(test)]
@@ -972,5 +933,48 @@ mod tests {
         clear_archive_index_cache();
         let cache = archive_index_cache().lock().unwrap_or_else(|e| e.into_inner());
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn pause_bridge_compress_and_extract_supports_pause_resume_and_cancel() {
+        use crate::archive::{create_zip_from_paths_with_pause, extract_archive_with_pause};
+        use crate::ops::PauseFlag as FilesPauseFlag;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = std::env::temp_dir().join(format!("nanofiles-pause-bridge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src_dir = root.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        for i in 0..20 {
+            fs::write(src_dir.join(format!("f_{i:02}.bin")), vec![(i as u8).wrapping_mul(13); 4096]).unwrap();
+        }
+        let (zip_path, cancel, pause) = (root.join("pack.zip"), CancelToken::new(), FilesPauseFlag::new());
+        pause.pause();
+        let p_res = pause.clone();
+        let handle = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(50)); p_res.resume(); });
+        let mut saw_finished = false;
+        let created = create_zip_from_paths_with_pause(&[src_dir], &zip_path, 7, &cancel, &pause, |p| { saw_finished |= p.finished; }).unwrap();
+        let _ = handle.join();
+        assert!(created >= 20 && saw_finished);
+
+        let (pause2, saw_paused) = (FilesPauseFlag::new(), Arc::new(AtomicBool::new(false)));
+        pause2.pause();
+        let p2_res = pause2.clone();
+        let join_handle = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(50)); p2_res.resume(); });
+        let saw_cb = Arc::clone(&saw_paused);
+        let extracted = extract_archive_with_pause(&zip_path, &root.join("out"), 8, &cancel, &pause2, move |p| {
+            if p.paused { saw_cb.store(true, Ordering::Release); }
+        }).unwrap();
+        let _ = join_handle.join();
+        assert!(extracted >= 20 && saw_paused.load(Ordering::Acquire));
+
+        let (cancel3, pause3) = (CancelToken::new(), FilesPauseFlag::new());
+        pause3.pause();
+        let c3 = cancel3.clone();
+        let h = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(40)); c3.cancel(); });
+        let err = extract_archive_with_pause(&zip_path, &root.join("out_c"), 9, &cancel3, &pause3, |_| {}).unwrap_err();
+        let _ = h.join();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        let _ = fs::remove_dir_all(&root);
     }
 }

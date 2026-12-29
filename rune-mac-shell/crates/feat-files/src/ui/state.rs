@@ -7,14 +7,19 @@ use rune::TextEdit;
 use shell_ui::UiLocale;
 use shell_ui::i18n::files::files_strings;
 
+use super::compare_view::FolderCompareView;
+use super::keyboard_nav::TypeAheadBuffer;
 use super::model::{
     DEFAULT_MILLER_COLUMN_W_DIP, FilesAction, FilesColumnPreview, FilesContextMenuState,
     FilesCustomSidebarGroup, FilesDialogState, FilesInternalDrag, FilesMarqueeState,
     FilesNewTemplateItem, FilesPaneState, FilesQuickLookState, FilesSelectionAction,
-    FilesShelfItem, FilesSidebarEntry, FilesSortDir, FilesSortField, FilesTabState, FilesTagDef,
-    FilesToolbarMenu, FilesTransferStatus, FilesViewMode, INSPECTOR_MIN_W_DIP,
-    MAX_MILLER_COLUMN_W_DIP, MIN_MILLER_COLUMN_W_DIP, QuickLookPreviewKind,
+    FilesShelfItem, FilesSidebarEntry, FilesSmartFolderItem, FilesSortDir, FilesSortField,
+    FilesTabState, FilesTagDef, FilesToolbarMenu, FilesTransferStatus, FilesViewMode,
+    INSPECTOR_MIN_W_DIP, MAX_MILLER_COLUMN_W_DIP, MIN_MILLER_COLUMN_W_DIP, QuickLookPreviewKind,
 };
+use super::op_toasts::{AclTakeoverBannerView, OpToastItem, UacContinuationView};
+use super::palette::FilesPaletteState;
+use super::properties_window::PropertiesModalView;
 
 /// Returns the default set of localized "New" file templates for the command bar dropdown.
 pub fn default_new_file_templates(locale: UiLocale) -> Vec<FilesNewTemplateItem> {
@@ -59,6 +64,7 @@ pub struct NanoFilesState {
     pub primary_pane: FilesPaneState,
     pub sidebar_width: f32,
     pub sidebar_items: Vec<FilesSidebarEntry>,
+    pub smart_folders: Vec<FilesSmartFolderItem>,
     pub tag_defs: Vec<FilesTagDef>,
     pub show_drop_shelf: bool,
     pub show_cloud: bool,
@@ -103,6 +109,16 @@ pub struct NanoFilesState {
     pub cut_paths: Vec<String>,
     pub transfers: Vec<FilesTransferStatus>,
     pub show_transfer_popover: bool,
+    pub collapsed_failed_transfer_ids: Vec<u64>,
+    pub verify_after_copy: bool,
+    pub op_toasts: Vec<OpToastItem>,
+    pub uac_continuation: Option<UacContinuationView>,
+    pub acl_takeover_banner: Option<AclTakeoverBannerView>,
+    pub properties_modal: Option<PropertiesModalView>,
+    pub properties_expected_hash_input: TextEdit,
+    pub folder_compare: Option<FolderCompareView>,
+    pub custom_commands: Vec<shell_files::CustomExternalCommand>,
+    pub pinned_shell_labels: Vec<String>,
     pub quick_look: FilesQuickLookState,
     /// User-dragged widths in DIPs per Miller column level (`0.0` / missing uses default).
     pub column_widths: Vec<f32>,
@@ -119,6 +135,9 @@ pub struct NanoFilesState {
     pub batch_suffix_edit: TextEdit,
     pub batch_find_edit: TextEdit,
     pub batch_replace_edit: TextEdit,
+    pub batch_template_edit: TextEdit,
+    pub batch_start_index_edit: TextEdit,
+    pub batch_zero_pad_edit: TextEdit,
     pub archive_password_edit: TextEdit,
     pub remote_name_edit: TextEdit,
     pub remote_host_edit: TextEdit,
@@ -128,6 +147,10 @@ pub struct NanoFilesState {
     pub remote_root_edit: TextEdit,
     pub symlink_name_edit: TextEdit,
     pub symlink_target_edit: TextEdit,
+    pub smart_folder_name_edit: TextEdit,
+    pub palette: FilesPaletteState,
+    pub type_ahead: TypeAheadBuffer,
+    pub keyboard_scroll_nonce: u64,
     pub open_toolbar_menu: Option<FilesToolbarMenu>,
     pub inspector_visible: bool,
     pub viewport_height: f32,
@@ -151,6 +174,7 @@ impl Default for NanoFilesState {
             primary_pane: FilesPaneState::default(),
             sidebar_width: 214.0,
             sidebar_items: Vec::new(),
+            smart_folders: Vec::new(),
             tag_defs: super::fs_badges::default_ui_tag_defs(UiLocale::ZhCn),
             show_drop_shelf: true,
             show_cloud: true,
@@ -195,6 +219,16 @@ impl Default for NanoFilesState {
             cut_paths: Vec::new(),
             transfers: Vec::new(),
             show_transfer_popover: false,
+            collapsed_failed_transfer_ids: Vec::new(),
+            verify_after_copy: false,
+            op_toasts: Vec::new(),
+            uac_continuation: None,
+            acl_takeover_banner: None,
+            properties_modal: None,
+            properties_expected_hash_input: TextEdit::default(),
+            folder_compare: None,
+            custom_commands: Vec::new(),
+            pinned_shell_labels: Vec::new(),
             quick_look: FilesQuickLookState::default(),
             column_widths: Vec::new(),
             inline_preview: None,
@@ -209,6 +243,9 @@ impl Default for NanoFilesState {
             batch_suffix_edit: TextEdit::default(),
             batch_find_edit: TextEdit::default(),
             batch_replace_edit: TextEdit::default(),
+            batch_template_edit: TextEdit::default(),
+            batch_start_index_edit: TextEdit::new("1".to_owned()),
+            batch_zero_pad_edit: TextEdit::new("0".to_owned()),
             archive_password_edit: TextEdit::default(),
             remote_name_edit: TextEdit::default(),
             remote_host_edit: TextEdit::default(),
@@ -218,6 +255,10 @@ impl Default for NanoFilesState {
             remote_root_edit: TextEdit::new("/".to_owned()),
             symlink_name_edit: TextEdit::default(),
             symlink_target_edit: TextEdit::default(),
+            smart_folder_name_edit: TextEdit::default(),
+            palette: FilesPaletteState::default(),
+            type_ahead: TypeAheadBuffer::new(),
+            keyboard_scroll_nonce: 10_000,
             open_toolbar_menu: None,
             inspector_visible: false,
             viewport_height: 540.0,
@@ -296,6 +337,7 @@ impl NanoFilesState {
         self.open_context_submenu = None;
         self.open_toolbar_menu = None;
         self.show_transfer_popover = false;
+        self.palette.close();
     }
 
     /// Initializes inline rename for `path`, pre-selecting the filename stem (excluding the final
@@ -445,12 +487,18 @@ impl NanoFilesState {
                 suffix,
                 find,
                 replace,
+                sequence_template,
+                start_index,
+                zero_pad_width,
                 ..
             } => {
                 self.batch_prefix_edit = TextEdit::new(prefix.clone());
                 self.batch_suffix_edit = TextEdit::new(suffix.clone());
                 self.batch_find_edit = TextEdit::new(find.clone());
                 self.batch_replace_edit = TextEdit::new(replace.clone());
+                self.batch_template_edit = TextEdit::new(sequence_template.clone());
+                self.batch_start_index_edit = TextEdit::new(start_index.to_string());
+                self.batch_zero_pad_edit = TextEdit::new(zero_pad_width.to_string());
             }
             FilesDialogState::ArchivePassword { .. } => {
                 self.archive_password_edit = TextEdit::default();
@@ -465,6 +513,9 @@ impl NanoFilesState {
             }
             FilesDialogState::CreateSymlink { .. } => {
                 self.symlink_name_edit = TextEdit::default();
+            }
+            FilesDialogState::SaveSmartFolder { name, .. } => {
+                self.smart_folder_name_edit = TextEdit::new(name.clone());
             }
             _ => {}
         }

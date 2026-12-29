@@ -135,7 +135,9 @@ pub fn parent_browse_location(loc: &BrowseLocation) -> Option<BrowseLocation> {
         }
         BrowseLocation::Archive(uri) => Some(uri.parent_location()),
         BrowseLocation::Remote(uri) => uri.parent_uri().map(BrowseLocation::Remote),
-        BrowseLocation::Portable(_) | BrowseLocation::TagFilter { .. } => None,
+        BrowseLocation::Portable(_)
+        | BrowseLocation::TagFilter { .. }
+        | BrowseLocation::GlobalSearch { .. } => None,
         BrowseLocation::SearchResults { root, .. } => Some(BrowseLocation::Local(root.clone())),
     }
 }
@@ -173,6 +175,7 @@ pub fn enumerate_network_root(
         is_network_path: true,
         truncated: false,
         is_partial: false,
+        is_similar_fallback: false,
     })
 }
 
@@ -221,6 +224,7 @@ pub fn enumerate_unc_server_shares(
         is_network_path: true,
         truncated: false,
         is_partial: false,
+        is_similar_fallback: false,
     })
 }
 

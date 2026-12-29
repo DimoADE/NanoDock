@@ -5,7 +5,9 @@
 
 use macos_kit::MacTheme;
 use macos_kit::controls::{ButtonRole, CheckState, MacButton, MacCheckbox};
-use macos_kit::overlays::MacSheet;
+use macos_kit::icons::MacIcon;
+use macos_kit::overlays::{AlertAction, AlertLayout, MacAlert, MacSheet};
+use macos_kit::tokens::MacTextStyleExt;
 use rune::{Color, El, Key, KeyEvent, TextEdit, TextStyle, Tx, col, row, spacer, text, text_input};
 
 use shell_ui::colors::FilesColors;
@@ -536,6 +538,127 @@ fn dialog_input_row(
         )
 }
 
+/// Builds the Save Smart Folder sheet (`SR-P2-02`).
+pub(super) fn build_save_smart_folder_sheet(
+    state: &NanoFilesState,
+    query: &str,
+    s: &FilesStrings,
+    theme: &MacTheme,
+    colors: &FilesColors,
+) -> El {
+    let palette = theme.palette();
+
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(spacer())
+        .child(
+            MacButton::new(s.dlg_cancel)
+                .key("nanofiles-smart-cancel")
+                .cancel_button(true)
+                .on_press(|st: &mut NanoFilesState| {
+                    st.dialog = FilesDialogState::None;
+                    st.dispatch(FilesAction::Dialog(FilesDialogAction::Cancel));
+                })
+                .build(theme),
+        )
+        .child(
+            MacButton::new(s.dlg_confirm)
+                .key("nanofiles-smart-submit")
+                .role(ButtonRole::Prominent)
+                .default_button(true)
+                .on_press(|st: &mut NanoFilesState| {
+                    submit_save_smart_folder(st, None);
+                })
+                .build(theme),
+        );
+
+    let body = col()
+        .w_full()
+        .px(20.0)
+        .gap(8.0)
+        .child(
+            text(query)
+                .font(TextStyle::new(11.0, 480.0))
+                .color(palette.label_tertiary)
+                .truncate(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    text(s.dlg_remote_name)
+                        .w(68.0)
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(palette.label_secondary),
+                )
+                .child(
+                    row()
+                        .grow(1.0)
+                        .shrink()
+                        .h(26.0)
+                        .px(8.0)
+                        .radius(6.0)
+                        .center_y()
+                        .fill(colors.input_well_bg)
+                        .border(1.0, colors.input_well_border)
+                        .on_mount(|_st: &mut NanoFilesState, tx: &mut Tx| {
+                            tx.focus("nf-smart-name-input", true);
+                        })
+                        .child(
+                            text_input(&state.smart_folder_name_edit, TextStyle::new(12.5, 430.0))
+                                .key("nf-smart-name-input")
+                                .label(s.dlg_smart_folder_placeholder)
+                                .single_line()
+                                .grow(1.0)
+                                .shrink()
+                                .color(palette.label_primary)
+                                .placeholder(s.dlg_smart_folder_placeholder, palette.label_tertiary)
+                                .on_edit(|st: &mut NanoFilesState| &mut st.smart_folder_name_edit)
+                                .on_input_change(|_: &mut NanoFilesState, _tx: &mut Tx| {})
+                                .on_submit(|st: &mut NanoFilesState, tx: &mut Tx| {
+                                    submit_save_smart_folder(st, Some(tx));
+                                })
+                                .on_input_key(cancel_dialog_on_escape),
+                        ),
+                ),
+        );
+
+    let sheet = MacSheet::new()
+        .key("nanofiles-smart-folder-sheet")
+        .title(s.dlg_smart_folder_title)
+        .subtitle(s.smart_folder_save)
+        .width(420.0)
+        .no_shadow_margin()
+        .child(body)
+        .footer(footer)
+        .build(theme);
+
+    wrap_sheet_scrim("nanofiles-smart-folder-scrim", sheet, colors)
+}
+
+fn submit_save_smart_folder(st: &mut NanoFilesState, tx: Option<&mut Tx>) {
+    let name = st.smart_folder_name_edit.text.trim().to_owned();
+    let final_name = if name.is_empty() {
+        st.search_query.trim().to_owned()
+    } else {
+        name
+    };
+    st.dialog = FilesDialogState::None;
+    st.smart_folder_name_edit = TextEdit::default();
+    if let Some(tx) = tx {
+        tx.focus("nanofiles-root", false);
+    }
+    if !final_name.is_empty() {
+        st.dispatch(FilesAction::Nav(FilesNavAction::SaveSmartFolder {
+            name: final_name,
+        }));
+    }
+}
+
 fn cancel_dialog_on_escape(st: &mut NanoFilesState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Escape {
         st.dialog = FilesDialogState::None;
@@ -568,4 +691,161 @@ fn wrap_sheet_scrim(key: &'static str, sheet: El, colors: &FilesColors) -> El {
                 .on_background_press(|_: &mut NanoFilesState| {})
                 .child(sheet),
         )
+}
+
+pub(super) struct ConflictAlertProps<'a> {
+    pub(super) source_name: &'a str,
+    pub(super) dest_path: &'a str,
+    pub(super) source_size: &'a str,
+    pub(super) source_modified: &'a str,
+    pub(super) dest_size: &'a str,
+    pub(super) dest_modified: &'a str,
+    pub(super) remaining_conflicts: usize,
+    pub(super) apply_to_all: bool,
+}
+
+fn build_conflict_meta_card(
+    key: &'static str,
+    heading: &'static str,
+    size: &str,
+    modified: &str,
+    s: &FilesStrings,
+    theme: &MacTheme,
+    colors: &FilesColors,
+) -> El {
+    let palette = theme.palette();
+    col()
+        .key(key)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .padding(8.0)
+        .gap(3.0)
+        .radius(8.0)
+        .fill(colors.props_card_bg)
+        .border(theme.hairline_dip(), colors.props_card_border)
+        .child(
+            text(heading)
+                .font(TextStyle::new(11.0, 620.0))
+                .color(palette.label_primary),
+        )
+        .child(
+            text(format!(
+                "{}: {}",
+                s.conflict_size_label,
+                if size.is_empty() { "--" } else { size }
+            ))
+            .font(TextStyle::new(10.5, 450.0).tabular_nums())
+            .color(palette.label_secondary)
+            .truncate(),
+        )
+        .child(
+            text(format!(
+                "{}: {}",
+                s.conflict_modified_label,
+                if modified.is_empty() { "--" } else { modified }
+            ))
+            .font(TextStyle::new(10.5, 450.0).tabular_nums())
+            .color(palette.label_secondary)
+            .truncate(),
+        )
+}
+
+fn resolve_conflict_action(st: &mut NanoFilesState, choice: u32) {
+    let apply_to_all = matches!(
+        st.dialog,
+        FilesDialogState::Conflict {
+            apply_to_all: true,
+            ..
+        }
+    );
+    st.dialog = FilesDialogState::None;
+    st.dispatch(FilesAction::Dialog(FilesDialogAction::ResolveConflict {
+        choice,
+        apply_to_all,
+    }));
+}
+
+/// Builds the Conflict Resolution alert with source vs destination comparison cards and
+/// "Apply to all remaining conflicts" checkbox (`OP-P0-02`).
+pub(super) fn build_conflict_alert(
+    props: ConflictAlertProps<'_>,
+    s: &FilesStrings,
+    theme: &MacTheme,
+    colors: &FilesColors,
+) -> El {
+    let body = format!(
+        "{}\n{}\n{}",
+        s.dlg_conflict_body, props.source_name, props.dest_path
+    );
+    let cards = row()
+        .key("nanofiles-conflict-compare-cards")
+        .w_full()
+        .gap(8.0)
+        .child(build_conflict_meta_card(
+            "nanofiles-conflict-src-card",
+            s.conflict_source_label,
+            props.source_size,
+            props.source_modified,
+            s,
+            theme,
+            colors,
+        ))
+        .child(build_conflict_meta_card(
+            "nanofiles-conflict-dst-card",
+            s.conflict_dest_label,
+            props.dest_size,
+            props.dest_modified,
+            s,
+            theme,
+            colors,
+        ));
+    let apply_label = if props.remaining_conflicts > 1 {
+        format!("{} ({})", s.conflict_apply_all, props.remaining_conflicts)
+    } else {
+        s.conflict_apply_all.to_owned()
+    };
+    let checkbox = MacCheckbox::new(if props.apply_to_all {
+        CheckState::Checked
+    } else {
+        CheckState::Unchecked
+    })
+    .key("nanofiles-conflict-apply-all")
+    .label(apply_label)
+    .on_toggle(|st: &mut NanoFilesState| {
+        if let FilesDialogState::Conflict { apply_to_all, .. } = &mut st.dialog {
+            *apply_to_all = !*apply_to_all;
+        }
+    })
+    .build(theme);
+
+    let alert = MacAlert::new(s.dlg_conflict_title, body)
+        .key("nanofiles-conflict-alert")
+        .key_prefix("nf-conf")
+        .icon(&MacIcon::EXCLAMATION_TRIANGLE)
+        .layout(AlertLayout::Stacked)
+        .accessory(col().w_full().gap(8.0).pt(2.0).child(cards).child(checkbox))
+        .action(
+            AlertAction::primary(s.dlg_conflict_keep_both).on_press(|st: &mut NanoFilesState| {
+                resolve_conflict_action(st, 2);
+            }),
+        )
+        .action(
+            AlertAction::destructive(s.dlg_conflict_replace).on_press(|st: &mut NanoFilesState| {
+                resolve_conflict_action(st, 0);
+            }),
+        )
+        .action(
+            AlertAction::cancel(s.dlg_conflict_skip).on_press(|st: &mut NanoFilesState| {
+                resolve_conflict_action(st, 1);
+            }),
+        )
+        .build(theme);
+
+    col().key("nanofiles-conflict-scrim")
+        .w_full()
+        .h_full()
+        .fill(colors.modal_scrim)
+        .center()
+        .child(alert)
 }

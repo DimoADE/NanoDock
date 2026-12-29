@@ -21,9 +21,13 @@ use super::transfer_sync::{PendingSelect, PendingSelectOutcome};
 
 #[derive(Clone)]
 pub(super) struct PendingConflict {
-    pub(super) sources: Vec<PathBuf>,
     pub(super) dest_dir: PathBuf,
     pub(super) is_move: bool,
+    pub(super) from_cut: bool,
+    pub(super) resolved_overwrite: Vec<PathBuf>,
+    pub(super) resolved_keep_both: Vec<PathBuf>,
+    pub(super) remaining_sources: Vec<PathBuf>,
+    pub(super) current_source: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -47,6 +51,7 @@ pub(super) struct TabMeta {
     pub(super) is_streaming_partial: bool,
     pub(super) load_error: Option<FilesLoadErrorBanner>,
     pub(super) vcs_branch: Option<String>,
+    pub(super) search: super::search_v2::TabSearchSession,
 }
 
 impl TabMeta {
@@ -71,6 +76,7 @@ impl TabMeta {
             is_streaming_partial: false,
             load_error: None,
             vcs_branch: None,
+            search: super::search_v2::TabSearchSession::default(),
         }
     }
 
@@ -106,6 +112,7 @@ impl TabMeta {
         self.is_streaming_partial = false;
         self.load_error = None;
         self.vcs_branch = None;
+        self.search.reset_session();
     }
 
     /// Reconciles selection after a directory snapshot arrives, applying multi-path
@@ -730,10 +737,22 @@ impl FilesWindowController {
         self.context_menu_target = single_target.clone();
         state.context_menu = ctx;
 
-        let (Some(target), Some(sta)) = (single_target, self.sta_shell.clone()) else {
+        let Some(target) = single_target else {
             return;
         };
         if !self.is_path_os_shell_safe(&target) {
+            return;
+        }
+        if self.is_headless {
+            let (pinned, remaining) = self.query_shell_menu_partitioned_isolated(&target);
+            state.context_menu.pinned_shell_extensions = pinned;
+            state.context_menu.shell_extensions = remaining;
+            return;
+        }
+        let sta = self.sta_shell.clone();
+        let isolated = self.ops_v3.isolated_shell_host.clone();
+        let pins = self.ops_v3.context_menu_pins.clone();
+        if sta.is_none() && isolated.is_none() {
             return;
         }
         let handle = self.handle.clone();
@@ -743,7 +762,8 @@ impl FilesWindowController {
             .name("nanofiles-ctx-query".into())
             .spawn(move || {
                 if !target_clone.is_dir()
-                    && let Ok(apps) = sta.query_open_with_apps(target_clone.clone())
+                    && let Some(sta_ref) = sta.as_ref()
+                    && let Ok(apps) = sta_ref.query_open_with_apps(target_clone.clone())
                     && !apps.is_empty()
                 {
                     let mapped: Vec<FilesOpenWithApp> = apps
@@ -778,18 +798,18 @@ impl FilesWindowController {
                     });
                 }
 
-                let items = match sta.query_system_context_menu(target_clone.clone()) {
-                    Ok(items) => items,
-                    Err(err) => {
-                        eprintln!(
-                            "[feat-files] NanoFiles query_system_context_menu failed for '{}': {err}",
-                            target_clone.display()
-                        );
-                        return;
-                    }
-                };
-                let shell_extensions = map_shell_menu_entries(&items);
-                if shell_extensions.is_empty() {
+                let items = isolated
+                    .as_ref()
+                    .and_then(|client| client.query_context_menu(&target_clone).ok())
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| {
+                        sta.as_ref()
+                            .and_then(|w| w.query_system_context_menu(target_clone.clone()).ok())
+                    })
+                    .unwrap_or_default();
+                let (pinned_shell_extensions, shell_extensions) =
+                    super::ops_v3::partition_shell_menu_entries(&items, &pins);
+                if pinned_shell_extensions.is_empty() && shell_extensions.is_empty() {
                     return;
                 }
                 handle.update(move |st, _| {
@@ -802,6 +822,7 @@ impl FilesWindowController {
                         })
                         .unwrap_or(false);
                     if still_same && st.context_menu.open {
+                        st.context_menu.pinned_shell_extensions = pinned_shell_extensions;
                         st.context_menu.shell_extensions = shell_extensions;
                     }
                 });

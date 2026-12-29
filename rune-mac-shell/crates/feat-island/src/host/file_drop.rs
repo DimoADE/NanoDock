@@ -193,6 +193,7 @@ impl IslandModuleHub {
         let added = self.shelf.add_files(paths);
         if added > 0 {
             let _ = self.builtin_plugins.shelf.notify_changed();
+            self.publish_shelf_to_shared_hub();
         }
         self.push_snapshot_to_ui();
         added

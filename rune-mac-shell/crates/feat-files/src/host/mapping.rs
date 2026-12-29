@@ -14,7 +14,8 @@ use shell_ui::i18n::files::files_strings;
 use crate::ui::{
     FilesBreadcrumbItem, FilesCloudState, FilesDiskUsage, FilesEntryIconKind, FilesEntryItem,
     FilesShelfItem, FilesSidebarEntry, FilesSidebarIcon, FilesSidebarSectionKind,
-    FilesTransferStatus, FilesVcsStatus, QuickLookPreviewKind,
+    FilesTransferFailureItem, FilesTransferStatus, FilesVcsStatus, LockingProcessInfo,
+    QuickLookPreviewKind,
 };
 
 /// Maps `FileKind` + lowercase extension onto a semantic UI icon category.
@@ -266,6 +267,13 @@ pub fn map_file_entry(
         link_target: entry.link_target.clone(),
         vcs_status: map_vcs_status(entry.vcs_status),
         tag_ids: entry.tags.clone(),
+        match_spans: entry
+            .match_spans
+            .iter()
+            .map(|sp| (sp.start, sp.end))
+            .collect(),
+        content_snippet: entry.content_snippet.clone(),
+        parent_location: None,
     }
 }
 
@@ -341,6 +349,11 @@ pub fn build_breadcrumbs(location: &BrowseLocation, locale: UiLocale) -> Vec<Fil
             });
             items
         }
+        BrowseLocation::GlobalSearch { query } => vec![FilesBreadcrumbItem {
+            label: format!("{}: {query}", s.search_placeholder),
+            path: format!("{}{query}", shell_files::GLOBAL_SEARCH_PREFIX),
+            is_archive_root: false,
+        }],
     }
 }
 
@@ -573,6 +586,28 @@ pub fn map_transfer_progress(p: &TransferProgress, locale: UiLocale) -> FilesTra
     } else {
         0.0
     };
+    let failed_items: Vec<FilesTransferFailureItem> = p
+        .failed_items
+        .iter()
+        .map(|f| FilesTransferFailureItem {
+            path: f.path.to_string_lossy().into_owned(),
+            name: f
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| f.path.to_string_lossy().into_owned()),
+            reason: f.reason.clone(),
+            locking_processes: f
+                .locking_processes
+                .iter()
+                .map(|proc_info| LockingProcessInfo {
+                    name: proc_info.name.clone(),
+                    pid: proc_info.pid,
+                })
+                .collect(),
+            needs_elevation: f.needs_elevation,
+        })
+        .collect();
     FilesTransferStatus {
         task_id: p.task_id,
         label: label.to_owned(),
@@ -582,6 +617,11 @@ pub fn map_transfer_progress(p: &TransferProgress, locale: UiLocale) -> FilesTra
         progress,
         finished: p.finished || p.cancelled,
         error: p.error.clone(),
+        bytes_per_sec: p.bytes_per_sec,
+        eta_secs: p.eta_secs,
+        paused: p.paused,
+        verify_after_copy: p.verify_after_copy,
+        failed_items,
     }
 }
 
@@ -698,7 +738,7 @@ pub fn tab_title_for_location(location: &BrowseLocation, locale: UiLocale) -> St
         }
         BrowseLocation::Portable(uri) => uri.device_name.clone(),
         BrowseLocation::TagFilter { tag_id } => format!("#{tag_id}"),
-        BrowseLocation::SearchResults { query, .. } => {
+        BrowseLocation::SearchResults { query, .. } | BrowseLocation::GlobalSearch { query } => {
             format!("{}: {query}", s.search_placeholder)
         }
     }

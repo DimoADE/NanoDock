@@ -194,7 +194,8 @@ pub fn inspect_route(loc: &BrowseLocation) -> VfsRouteInfo {
         BrowseLocation::Home
         | BrowseLocation::Network
         | BrowseLocation::TagFilter { .. }
-        | BrowseLocation::SearchResults { .. } => false,
+        | BrowseLocation::SearchResults { .. }
+        | BrowseLocation::GlobalSearch { .. } => false,
     };
     let supports_write = match loc {
         BrowseLocation::Local(_) => true,
@@ -204,7 +205,8 @@ pub fn inspect_route(loc: &BrowseLocation) -> VfsRouteInfo {
         | BrowseLocation::Network
         | BrowseLocation::Portable(_)
         | BrowseLocation::TagFilter { .. }
-        | BrowseLocation::SearchResults { .. } => false,
+        | BrowseLocation::SearchResults { .. }
+        | BrowseLocation::GlobalSearch { .. } => false,
     };
     VfsRouteInfo {
         site_kind,

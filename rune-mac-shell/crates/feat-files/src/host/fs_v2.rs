@@ -327,6 +327,7 @@ impl FilesWindowController {
             message: error,
             is_network_offline,
         };
+        self.maybe_show_acl_takeover_banner(&location, &banner.message, state);
         for pane_idx in 0..self.panes.len() {
             if let Some(tab) = self.panes[pane_idx].current_mut()
                 && tab.generation == generation

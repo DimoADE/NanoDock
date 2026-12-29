@@ -1,8 +1,10 @@
-//! Named Pipe SDDL security descriptor construction and RAII handle helpers.
+//! Named Pipe SDDL security descriptor construction, client SID authentication, and RAII handle helpers.
 //!
-//! Enforces strict local-only ACL (`PIPE_SDDL`) and `PIPE_REJECT_REMOTE_CLIENTS` on every
-//! pipe instance created by `nanosearch-svc`.
+//! Enforces strict local-only ACL (`PIPE_SDDL`), `PIPE_REJECT_REMOTE_CLIENTS`, and per-client
+//! `ImpersonateNamedPipeClient` + `GetTokenInformation(TokenUser)` SID verification on every pipe
+//! session accepted by `nanosearch-svc`.
 
+use std::ffi::c_void;
 use std::io;
 use std::mem::size_of;
 
@@ -11,17 +13,24 @@ use windows::Win32::Foundation::{
     CloseHandle, FALSE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
-use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows::Win32::Security::{
+    GetTokenInformation, IsWellKnownSid, PSECURITY_DESCRIPTOR, RevertToSelf, SECURITY_ATTRIBUTES,
+    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser, WinAnonymousSid,
+    WinBuiltinAdministratorsSid, WinBuiltinGuestsSid, WinLocalSystemSid, WinNullSid,
+};
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    CreateNamedPipeW, GetNamedPipeClientProcessId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
-use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
-use windows::core::PCWSTR;
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentThread, OpenThreadToken, ResetEvent, SetEvent,
+};
+use windows::core::{PCWSTR, PWSTR};
 
 /// Maximum concurrent client instances allowed on the Named Pipe.
 pub const MAX_PIPE_INSTANCES: u32 = 16;
@@ -84,6 +93,12 @@ impl PipeSecurityDescriptor {
     /// Builds the default NanoSearch pipe ACL using the frozen [`PIPE_SDDL`] contract:
     /// `LocalSystem` (GA), `Administrators` (GA), and local interactive users `IU` (GRGW).
     pub fn default_pipe_acl() -> io::Result<Self> {
+        if !sddl_enforces_local_interactive_only(PIPE_SDDL) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pipe SDDL violates local-only privacy policy",
+            ));
+        }
         Self::from_sddl(PIPE_SDDL)
     }
 
@@ -197,4 +212,288 @@ pub fn reset_event(event: HANDLE) -> io::Result<()> {
 /// Encodes a Rust `&str` as NUL-terminated UTF-16.
 pub fn encode_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Verified security identity of a connected local Named Pipe client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipeClientIdentity {
+    pub sid: String,
+    pub client_pid: u32,
+    pub is_system_or_admin: bool,
+}
+
+impl PipeClientIdentity {
+    /// Returns `true` when this client is permitted to access resources owned by `owner_sid`
+    /// (same user SID, or `LocalSystem`/elevated Administrator).
+    #[inline]
+    pub fn allows_owner_sid(&self, owner_sid: &str) -> bool {
+        self.is_system_or_admin || is_same_user_sid(&self.sid, owner_sid)
+    }
+}
+
+struct ImpersonationGuard;
+
+impl Drop for ImpersonationGuard {
+    fn drop(&mut self) {
+        // SAFETY: Always reverts the thread impersonation token established by `ImpersonateNamedPipeClient`.
+        let _ = unsafe { RevertToSelf() };
+    }
+}
+
+/// Verifies that an SDDL DACL never grants access to Everyone (`WD`), Anonymous (`AN`),
+/// Network (`NU`), or Built-in Guests (`BG`).
+pub fn sddl_enforces_local_interactive_only(sddl: &str) -> bool {
+    let upper = sddl.to_ascii_uppercase();
+    upper.starts_with("D:")
+        && !upper.contains(";;;WD)")
+        && !upper.contains(";;;AN)")
+        && !upper.contains(";;;NU)")
+        && !upper.contains(";;;BG)")
+}
+
+/// Authenticates a connected Named Pipe client via `ImpersonateNamedPipeClient`,
+/// `OpenThreadToken`, `GetTokenInformation(TokenUser)`, and `GetNamedPipeClientProcessId`.
+///
+/// Must be called after at least one byte has been read from `pipe` so Windows has established
+/// the client's security context. Rejects anonymous, null, guest, and non-local/invalid SIDs.
+pub fn authenticate_pipe_client(pipe: HANDLE) -> io::Result<PipeClientIdentity> {
+    let mut client_pid = 0u32;
+    // SAFETY: `pipe` is a valid connected Named Pipe server handle.
+    unsafe { GetNamedPipeClientProcessId(pipe, &mut client_pid) }
+        .map_err(|e| io::Error::from_raw_os_error(e.code().0))?;
+    if client_pid == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "pipe client has invalid PID 0",
+        ));
+    }
+
+    // SAFETY: Establishes identification-level impersonation; `_revert` guarantees `RevertToSelf`.
+    unsafe { ImpersonateNamedPipeClient(pipe) }
+        .map_err(|e| io::Error::from_raw_os_error(e.code().0))?;
+    let _revert = ImpersonationGuard;
+
+    let mut raw_token = HANDLE::default();
+    // SAFETY: `open_as_self = true` works under `SECURITY_IDENTIFICATION` impersonation level.
+    unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut raw_token) }
+        .map_err(|e| io::Error::from_raw_os_error(e.code().0))?;
+    let token = OwnedHandle::new(raw_token)?;
+
+    let (sid, is_system_or_admin) = extract_token_user_sid(token.raw())?;
+    drop(token);
+    drop(_revert);
+
+    if !is_authorized_client_sid(&sid) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("unauthorized pipe client SID: {sid}"),
+        ));
+    }
+    Ok(PipeClientIdentity {
+        sid,
+        client_pid,
+        is_system_or_admin,
+    })
+}
+
+fn extract_token_user_sid(token: HANDLE) -> io::Result<(String, bool)> {
+    let mut needed = 0u32;
+    // SAFETY: First call probes the required buffer size for `TokenUser`.
+    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+    let needed_len = needed as usize;
+    if needed_len < size_of::<TOKEN_USER>() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "failed to query client TokenUser length",
+        ));
+    }
+
+    let mut aligned_buf = vec![0u64; needed_len.div_ceil(size_of::<u64>())];
+    // SAFETY: `aligned_buf` is 8-byte aligned and at least `needed` bytes long.
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(aligned_buf.as_mut_ptr().cast::<c_void>()),
+            needed,
+            &mut needed,
+        )
+    }
+    .map_err(|e| io::Error::from_raw_os_error(e.code().0))?;
+
+    // SAFETY: Buffer starts with a valid kernel-populated `TOKEN_USER` struct.
+    let user_sid = unsafe { (*(aligned_buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+    let is_forbidden_well_known = unsafe {
+        IsWellKnownSid(user_sid, WinAnonymousSid).as_bool()
+            || IsWellKnownSid(user_sid, WinNullSid).as_bool()
+            || IsWellKnownSid(user_sid, WinBuiltinGuestsSid).as_bool()
+    };
+    if is_forbidden_well_known {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "rejected anonymous, null, or guest pipe client",
+        ));
+    }
+
+    let is_well_known_priv = unsafe {
+        IsWellKnownSid(user_sid, WinLocalSystemSid).as_bool()
+            || IsWellKnownSid(user_sid, WinBuiltinAdministratorsSid).as_bool()
+    };
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut elev_len = 0u32;
+    let is_elevated = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast::<c_void>()),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut elev_len,
+        )
+    }
+    .is_ok()
+        && elevation.TokenIsElevated != 0;
+
+    let mut sid_ptr = PWSTR::null();
+    // SAFETY: `user_sid` points inside `aligned_buf`; returned string is freed via `LocalFree`.
+    unsafe { ConvertSidToStringSidW(user_sid, &mut sid_ptr) }
+        .map_err(|e| io::Error::from_raw_os_error(e.code().0))?;
+    let sid_res = unsafe { sid_ptr.to_string() }.map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-16 client SID")
+    });
+    // SAFETY: `sid_ptr` was allocated on the LocalAlloc heap by `ConvertSidToStringSidW`.
+    let _ = unsafe { LocalFree(Some(HLOCAL(sid_ptr.0.cast()))) };
+    let sid = sid_res?;
+
+    Ok((sid, is_well_known_priv || is_elevated))
+}
+
+/// Validates that a canonical Windows SID string represents an authorized local/domain user,
+/// Microsoft/Azure AD account, `LocalSystem`, or `Administrators` (rejecting Anonymous, Null,
+/// Everyone, Network, and Guest SIDs).
+pub fn is_authorized_client_sid(sid: &str) -> bool {
+    let trimmed = sid.trim();
+    if !is_valid_sid_syntax(trimmed) {
+        return false;
+    }
+    if matches!(
+        trimmed,
+        "S-1-0-0" | "S-1-1-0" | "S-1-5-2" | "S-1-5-7" | "S-1-5-32-546"
+    ) {
+        return false;
+    }
+    if matches!(trimmed, "S-1-5-18" | "S-1-5-32-544") {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("S-1-5-21-") {
+        let mut parts = rest.split('-');
+        let mut count = 0usize;
+        let mut last = "";
+        for p in &mut parts {
+            count += 1;
+            last = p;
+        }
+        // Standard local/domain SIDs have 3 domain sub-authorities + 1 RID (4+ parts).
+        // Explicitly reject domain Guest account (RID 501).
+        return count >= 4 && last != "501";
+    }
+    if let Some(rest) = trimmed.strip_prefix("S-1-12-1-") {
+        // Azure AD / Entra ID / Microsoft Account user SIDs on Windows 10/11.
+        return rest.split('-').count() >= 4;
+    }
+    false
+}
+
+/// Returns `true` when two canonical SID strings represent the exact same security principal.
+pub fn is_same_user_sid(owner_sid: &str, client_sid: &str) -> bool {
+    let a = owner_sid.trim();
+    let b = client_sid.trim();
+    is_valid_sid_syntax(a) && is_valid_sid_syntax(b) && a.eq_ignore_ascii_case(b)
+}
+
+/// Enforces cross-user privacy isolation: rejects access to resources owned by another user's SID
+/// unless the client owns the resource or holds `LocalSystem`/Administrator privilege.
+pub fn verify_user_profile_isolation(
+    client: &PipeClientIdentity,
+    target_owner_sid: &str,
+) -> io::Result<()> {
+    if client.allows_owner_sid(target_owner_sid) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "cross-user privacy isolation denied client SID {} access to owner SID {}",
+                client.sid, target_owner_sid
+            ),
+        ))
+    }
+}
+
+fn is_valid_sid_syntax(sid: &str) -> bool {
+    let Some(rest) = sid.strip_prefix("S-1-") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest
+            .split('-')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[cfg(test)]
+mod sid_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn authorized_sid_policy_accepts_users_and_rejects_low_trust_principals() {
+        assert!(is_authorized_client_sid("S-1-5-18"));
+        assert!(is_authorized_client_sid("S-1-5-32-544"));
+        assert!(is_authorized_client_sid(
+            "S-1-5-21-3623811015-3361044348-30300820-1001"
+        ));
+        assert!(is_authorized_client_sid(
+            "S-1-12-1-1234567890-1234567890-1234567890-1234567890"
+        ));
+
+        for denied in [
+            "",
+            "NOT-A-SID",
+            "S-1-0-0",
+            "S-1-1-0",
+            "S-1-5-2",
+            "S-1-5-7",
+            "S-1-5-32-546",
+            "S-1-5-21-3623811015-3361044348-30300820-501",
+        ] {
+            assert!(!is_authorized_client_sid(denied), "must deny {denied:?}");
+        }
+    }
+
+    #[test]
+    fn cross_user_profile_isolation_blocks_other_user_sids() {
+        let user_a = PipeClientIdentity {
+            sid: "S-1-5-21-100-200-300-1001".to_string(),
+            client_pid: 4242,
+            is_system_or_admin: false,
+        };
+        let user_b_sid = "S-1-5-21-100-200-300-1002";
+        assert!(verify_user_profile_isolation(&user_a, &user_a.sid).is_ok());
+        let err = verify_user_profile_isolation(&user_a, user_b_sid).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        let admin = PipeClientIdentity {
+            sid: "S-1-5-18".to_string(),
+            client_pid: 100,
+            is_system_or_admin: true,
+        };
+        assert!(verify_user_profile_isolation(&admin, user_b_sid).is_ok());
+    }
+
+    #[test]
+    fn pipe_sddl_policy_rejects_world_anonymous_network_and_guests() {
+        assert!(sddl_enforces_local_interactive_only(PIPE_SDDL));
+        assert!(!sddl_enforces_local_interactive_only("D:(A;;GRGW;;;WD)"));
+        assert!(!sddl_enforces_local_interactive_only("D:(A;;GRGW;;;AN)"));
+        assert!(!sddl_enforces_local_interactive_only("D:(A;;GRGW;;;NU)"));
+        assert!(!sddl_enforces_local_interactive_only("D:(A;;GRGW;;;BG)"));
+    }
 }

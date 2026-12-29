@@ -15,6 +15,7 @@ use shell_win32::open_path_safely;
 
 use super::ecosystem_bridge::{current_unix_secs, local_clock_and_lunar};
 use super::module_hub::{ActiveFlags, IslandModuleHub};
+use super::shared_shelf_sync::is_shelf_files_mutation;
 
 const COORDINATOR_TICK_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -89,10 +90,13 @@ impl IslandModuleHub {
             }
             IslandAction::MediaRetryLyrics => self.handle_media_retry_lyrics(),
             IslandAction::MediaLaunchPlayer => true,
-            IslandAction::Shelf(_) => {
+            IslandAction::Shelf(shelf_act) => {
                 let ok = self.shelf.handle_action(&action);
                 if ok {
                     let _ = self.builtin_plugins.shelf.notify_changed();
+                    if is_shelf_files_mutation(shelf_act) {
+                        self.publish_shelf_to_shared_hub();
+                    }
                 }
                 ok
             }
@@ -403,6 +407,10 @@ impl IslandModuleHub {
 
     /// Stops all background threads, persists service state, and clears transient activities.
     pub fn shutdown(&self) {
+        *self
+            .shared_shelf_sync
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         self.prefs_tx
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

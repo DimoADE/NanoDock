@@ -9,6 +9,7 @@ use crate::index::tree_path::{
 };
 use crate::index::volume_index::{LazyMeta, PARENT_ROOT, VolumeIndex, node_attr};
 use crate::query::ast::{QueryAtom, QueryExpr};
+use crate::query::fuzzy::ascii_char_mask;
 use crate::query::pinyin::{match_pinyin_query, score_pinyin_fast};
 use crate::service::types::{MatchSpan, SearchCategory};
 
@@ -74,6 +75,13 @@ pub(crate) enum CompiledVolumeQuery {
     Not(Box<Self>, bool),
     Parent(Option<u32>, String),
     Ext(Vec<u16>),
+    Text {
+        raw: String,
+        lower: String,
+        match_path: bool,
+        is_wildcard: bool,
+        char_mask: u32,
+    },
     Atom(QueryAtom),
 }
 
@@ -94,7 +102,45 @@ impl CompiledVolumeQuery {
                     .filter_map(|ext| vol.ext_table.find_id(ext))
                     .collect(),
             ),
+            QueryExpr::Atom(QueryAtom::Text {
+                raw,
+                lower,
+                match_path,
+                is_wildcard,
+                ..
+            }) => {
+                let char_mask = if !*match_path && !*is_wildcard && !lower.is_empty() {
+                    ascii_char_mask(lower)
+                } else {
+                    0
+                };
+                Self::Text {
+                    raw: raw.clone(),
+                    lower: lower.clone(),
+                    match_path: *match_path,
+                    is_wildcard: *is_wildcard,
+                    char_mask,
+                }
+            }
             QueryExpr::Atom(atom) => Self::Atom(atom.clone()),
+        }
+    }
+
+    /// Returns a conservative required 32-bit ASCII character bitmask that every matching ASCII
+    /// filename MUST satisfy, enabling single-instruction pre-filtering in `scan_chunk`.
+    #[inline]
+    pub(crate) fn required_char_mask(&self) -> u32 {
+        match self {
+            Self::Text {
+                match_path: false,
+                is_wildcard: false,
+                char_mask,
+                ..
+            } => *char_mask,
+            Self::And(children) => children
+                .iter()
+                .fold(0u32, |acc, c| acc | c.required_char_mask()),
+            _ => 0,
         }
     }
 }
@@ -207,6 +253,31 @@ fn eval_inner(
                     && full.len() > norm.len()
                     && (norm.ends_with('\\') || full.as_bytes().get(norm.len()) == Some(&b'\\')),
                 0,
+            )
+        }
+        CompiledVolumeQuery::Text {
+            raw,
+            lower,
+            match_path,
+            is_wildcard,
+            char_mask,
+        } => {
+            if *char_mask != 0
+                && (vol.attr_bits[local_id as usize] & node_attr::NON_ASCII) == 0
+                && (vol.char_mask_of(local_id) & *char_mask) != *char_mask
+            {
+                return (false, 0);
+            }
+            eval_text_atom(
+                vol,
+                local_id,
+                raw,
+                lower,
+                *match_path,
+                *is_wildcard,
+                opts,
+                scratch,
+                out,
             )
         }
         CompiledVolumeQuery::Atom(atom) => eval_atom(vol, local_id, atom, opts, scratch, out),

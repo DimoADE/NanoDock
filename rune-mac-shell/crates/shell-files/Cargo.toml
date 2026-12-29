@@ -6,17 +6,21 @@ license.workspace = true
 
 [dependencies]
 base64 = { workspace = true }
+blake3 = { workspace = true }
 encoding_rs = { workspace = true }
 flate2 = { workspace = true }
+nano-core = { workspace = true }
 native-tls = { workspace = true }
 percent-encoding = { workspace = true }
 roxmltree = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 shell-archive = { workspace = true }
 time = { workspace = true }
 ureq = { workspace = true }
 windows-registry = { workspace = true }
+zip = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Devices_PortableDevices",
     "Win32_Foundation",
@@ -24,6 +28,7 @@ windows = { workspace = true, features = [
     "Win32_NetworkManagement_NetManagement",
     "Win32_NetworkManagement_WNet",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -35,6 +40,7 @@ windows = { workspace = true, features = [
     "Win32_System_Ole",
     "Win32_System_Pipes",
     "Win32_System_Registry",
+    "Win32_System_RestartManager",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Shell",

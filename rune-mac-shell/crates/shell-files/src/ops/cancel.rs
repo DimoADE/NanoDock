@@ -3,10 +3,100 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use crate::model::{ConflictPolicy, UndoRecord};
+
+/// Thread-safe cooperative pause flag supporting suspend/resume and cancel-aware waiting (`OP-P0-03`).
+#[derive(Debug, Clone, Default)]
+pub struct PauseFlag {
+    inner: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl PauseFlag {
+    /// Creates an active (unpaused) flag.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pauses workers waiting on this flag.
+    pub fn pause(&self) {
+        let mut paused = self
+            .inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *paused = true;
+    }
+
+    /// Resumes all workers waiting on this flag.
+    pub fn resume(&self) {
+        let mut paused = self
+            .inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *paused = false;
+        self.inner.1.notify_all();
+    }
+
+    /// Toggles pause state and returns the new `is_paused` boolean.
+    pub fn toggle(&self) -> bool {
+        let mut paused = self
+            .inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *paused = !*paused;
+        let now = *paused;
+        if !now {
+            self.inner.1.notify_all();
+        }
+        now
+    }
+
+    /// Returns `true` when currently paused.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        *self
+            .inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Blocks while paused until resumed or `cancel` is triggered.
+    ///
+    /// Returns `true` if `cancel` became active while waiting.
+    pub fn wait_if_paused(&self, cancel: &CancelToken) -> bool {
+        if cancel.is_cancelled() {
+            return true;
+        }
+        if !self.is_paused() {
+            return false;
+        }
+        let mut paused = self
+            .inner
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *paused {
+            if cancel.is_cancelled() {
+                return true;
+            }
+            let (guard, _) = self
+                .inner
+                .1
+                .wait_timeout(paused, Duration::from_millis(50))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            paused = guard;
+        }
+        cancel.is_cancelled()
+    }
+}
 
 /// Thread-safe cooperative cancellation token shared across async file tasks.
 #[derive(Debug, Clone, Default)]

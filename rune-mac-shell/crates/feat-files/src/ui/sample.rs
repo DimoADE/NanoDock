@@ -102,6 +102,7 @@ impl NanoFilesState {
             vcs_branch: None,
             column_levels,
             column_preview: None,
+            ..Default::default()
         };
 
         let quick_look = if with_quick_look {
@@ -165,6 +166,9 @@ fn make_sample_dir(id: &str, path: &str, name: &str, kind: &str) -> FilesEntryIt
         link_target: None,
         vcs_status: super::model::FilesVcsStatus::None,
         tag_ids: Vec::new(),
+        match_spans: Vec::new(),
+        content_snippet: None,
+        parent_location: None,
     }
 }
 
@@ -200,6 +204,9 @@ fn make_sample_file(
         link_target: None,
         vcs_status: super::model::FilesVcsStatus::None,
         tag_ids: Vec::new(),
+        match_spans: Vec::new(),
+        content_snippet: None,
+        parent_location: None,
     }
 }
 

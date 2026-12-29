@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::index::arena::{NameSpan, StringArena};
 use crate::index::ext_table::{EXT_NONE, ExtTable, extract_ext_from_name};
+use crate::query::fuzzy::ascii_char_mask;
 use crate::usn::types::{Fid, Usn, VolumeFsKind, file_attr};
 
 /// Sentinel `parent_ids` value denoting a direct child of the volume root.
@@ -151,6 +152,8 @@ pub struct VolumeIndex {
     pub ext_table: ExtTable,
     pub ext_ids: Vec<u16>,
     pub attr_bits: Vec<u8>,
+    /// Precomputed 32-bit ASCII character presence bitmask per node (4 bytes/node) for O(1) pruning.
+    pub char_masks: Vec<u32>,
     /// Compact dynamically-shifted per-node USN (`0` = unset, `1 + (usn >> usn_shift)`).
     pub(super) node_usns: Vec<u32>,
     usn_shift: u8,
@@ -196,6 +199,7 @@ impl VolumeIndex {
             ext_table: ExtTable::new(),
             ext_ids: Vec::new(),
             attr_bits: Vec::new(),
+            char_masks: Vec::new(),
             node_usns: Vec::new(),
             usn_shift: 0,
             modified_secs: Vec::new(),
@@ -228,6 +232,7 @@ impl VolumeIndex {
             ext_table: self.ext_table.clone(),
             ext_ids: self.ext_ids.clone(),
             attr_bits: self.attr_bits.clone(),
+            char_masks: self.char_masks.clone(),
             node_usns: self.node_usns.clone(),
             usn_shift: self.usn_shift,
             modified_secs: self.modified_secs.clone(),
@@ -295,6 +300,7 @@ impl VolumeIndex {
         self.parent_ids.reserve(additional);
         self.ext_ids.reserve(additional);
         self.attr_bits.reserve(additional);
+        self.char_masks.reserve(additional);
         self.writer().fid_table.reserve(additional);
     }
 
@@ -305,6 +311,7 @@ impl VolumeIndex {
         self.parent_ids.reserve_exact(total);
         self.ext_ids.reserve_exact(total);
         self.attr_bits.reserve_exact(total);
+        self.char_masks.reserve_exact(total);
         self.writer().fid_table.reserve(total);
     }
 
@@ -362,7 +369,11 @@ impl VolumeIndex {
             self.parent_ids[idx] = parent;
             self.ext_ids[idx] = ext;
             self.attr_bits[idx] = attrs;
+            self.char_masks[idx] = ascii_char_mask(name);
             if let Some(slot) = self.node_usns.get_mut(idx) {
+                *slot = 0;
+            }
+            if let Some(slot) = self.char_masks.get_mut(idx) {
                 *slot = 0;
             }
             if let Some(slot) = self.modified_secs.get_mut(idx) {
@@ -382,6 +393,7 @@ impl VolumeIndex {
         self.parent_ids.push(parent);
         self.ext_ids.push(ext);
         self.attr_bits.push(attrs);
+        self.char_masks.push(ascii_char_mask(name));
         if !self.node_usns.is_empty() {
             self.node_usns.push(0);
         }
@@ -484,6 +496,7 @@ impl VolumeIndex {
         self.parent_ids.shrink_to_fit();
         self.ext_ids.shrink_to_fit();
         self.attr_bits.shrink_to_fit();
+        self.char_masks.shrink_to_fit();
         self.node_usns.shrink_to_fit();
         self.modified_secs.shrink_to_fit();
         self.size_bytes.shrink_to_fit();
@@ -519,6 +532,7 @@ impl VolumeIndex {
         shrink_vec_with_headroom(&mut self.parent_ids, headroom);
         shrink_vec_with_headroom(&mut self.ext_ids, headroom);
         shrink_vec_with_headroom(&mut self.attr_bits, headroom);
+        shrink_vec_with_headroom(&mut self.char_masks, headroom);
         shrink_vec_with_headroom(&mut self.node_usns, headroom);
         shrink_vec_with_headroom(&mut self.modified_secs, headroom);
         shrink_vec_with_headroom(&mut self.size_bytes, headroom);
@@ -580,6 +594,11 @@ impl VolumeIndex {
         let page = cache[idx / COMPAT_PAGE]
             .get_or_init(|| (0..COMPAT_PAGE).map(|_| OnceLock::new()).collect());
         page[idx % COMPAT_PAGE].get_or_init(|| s.to_ascii_lowercase().into_boxed_str())
+    }
+
+    #[inline]
+    pub fn char_mask_of(&self, local_id: u32) -> u32 {
+        self.char_masks.get(local_id as usize).copied().unwrap_or(0)
     }
 
     #[inline]
@@ -653,6 +672,9 @@ impl VolumeIndex {
         }
         if usn <= 0 {
             if let Some(slot) = self.node_usns.get_mut(idx) {
+                *slot = 0;
+            }
+            if let Some(slot) = self.char_masks.get_mut(idx) {
                 *slot = 0;
             }
             return;
@@ -766,6 +788,9 @@ impl VolumeIndex {
             if let Some(slot) = self.node_usns.get_mut(idx) {
                 *slot = 0;
             }
+            if let Some(slot) = self.char_masks.get_mut(idx) {
+                *slot = 0;
+            }
             let w = self.writer();
             if w.fid_table.on_delete(local_id) {
                 w.free_list.push(local_id);
@@ -806,10 +831,90 @@ impl VolumeIndex {
         self.name_offsets[idx] = span.offset;
         self.name_lens[idx] = span.len;
         self.attr_bits[idx] = attrs;
+        self.char_masks[idx] = ascii_char_mask(name);
         self.parent_ids[idx] = parent_local_id;
         self.ext_ids[idx] = ext;
         self.invalidate_known_meta(local_id);
         self.compact_if_needed();
+    }
+
+    /// Reconstructs a `VolumeIndex` directly from validated `NSIDX02M` memory-mapped columns.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_mapped_columns(
+        volume_id: u8,
+        mount_point: String,
+        volume_guid: String,
+        label: String,
+        fs_kind: VolumeFsKind,
+        usn_journal_id: u64,
+        last_usn: Usn,
+        parent_ids: &[u32],
+        attr_bits: &[u8],
+        ext_ids: &[u16],
+        char_masks: &[u32],
+        name_spans: &[NameSpan],
+        arena_bytes: &[u8],
+        ext_entries: Vec<String>,
+        fids: Option<Vec<Fid>>,
+    ) -> Self {
+        let count = name_spans.len();
+        let mut arena = StringArena::from_raw(arena_bytes.to_vec());
+        let mut name_offsets = Vec::with_capacity(count);
+        let mut name_lens = Vec::with_capacity(count);
+        let mut folded = FxHashMap::default();
+        for (idx, span) in name_spans.iter().enumerate() {
+            name_offsets.push(span.offset);
+            name_lens.push(span.len);
+            if (attr_bits[idx] & node_attr::NON_ASCII) != 0 {
+                let lower = arena.slice(*span).to_lowercase();
+                let folded_span = arena.push_str(&lower);
+                folded.insert(idx as u32, folded_span);
+            }
+        }
+        let mut writer = VolumeWriteState::new(fs_kind);
+        if let Some(fid_list) = fids {
+            writer.fid_table.reserve(fid_list.len());
+            for fid in fid_list {
+                writer.fid_table.push(fid, attr_bits);
+            }
+        }
+        Self {
+            volume_id,
+            mount_point: normalize_mount_point(&mount_point),
+            volume_guid,
+            label,
+            fs_kind,
+            usn_journal_id,
+            last_usn,
+            arena,
+            name_offsets,
+            name_lens,
+            folded,
+            ascii_compat: OnceLock::new(),
+            parent_ids: parent_ids.to_vec(),
+            ext_table: ExtTable::from_entries(ext_entries),
+            ext_ids: ext_ids.to_vec(),
+            attr_bits: attr_bits.to_vec(),
+            char_masks: char_masks.to_vec(),
+            node_usns: Vec::new(),
+            usn_shift: 0,
+            modified_secs: Vec::new(),
+            size_bytes: Vec::new(),
+            live_modified_secs: FxHashMap::default(),
+            writer: Some(Box::new(writer)),
+            pinyin_arena: StringArena::default(),
+            pinyin_spans: FxHashMap::default(),
+            meta_cache: Mutex::default(),
+            live_count: count,
+        }
+    }
+
+    /// Inserts sparse pinyin initials during `NSIDX02M` mapped snapshot loading.
+    pub(crate) fn set_mapped_pinyin(&mut self, local_id: u32, initials: &str) {
+        if !initials.is_empty() && (local_id as usize) < self.len() {
+            let span = self.pinyin_arena.push_str(initials);
+            self.pinyin_spans.insert(local_id, span);
+        }
     }
 
     /// Estimate allocated column, arena, and hash table capacities (including `hashbrown` slack).
@@ -820,7 +925,10 @@ impl VolumeIndex {
                 + w.free_list.capacity() * size_of::<u32>()
         });
         writer
-            + (self.name_offsets.capacity() + self.parent_ids.capacity() + self.node_usns.capacity())
+            + (self.name_offsets.capacity()
+                + self.parent_ids.capacity()
+                + self.char_masks.capacity()
+                + self.node_usns.capacity())
                 * size_of::<u32>()
             + (self.name_lens.capacity() + self.ext_ids.capacity()) * size_of::<u16>()
             + self.attr_bits.capacity()

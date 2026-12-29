@@ -29,15 +29,17 @@ pub use command::{
 pub use feature::ShellFeature;
 pub use island::{
     IslandCardDescriptor, IslandCardPlugin, IslandCardPriority, IslandCardSnapshot, IslandError,
-    IslandPluginAction, IslandRenderCtx,
+    IslandPluginAction, IslandRenderCtx, SharedShelfHub, SharedShelfItem, SharedShelfListener,
+    SharedShelfOrigin, SharedShelfSnapshot, global_shared_shelf_hub,
 };
 pub use menubar::{MenuBarClusterProvider, MenuBarClusterSide, MenuBarPillEntry, MenuBarRenderCtx};
 pub use minimize::{MinimizeArbitrator, MinimizeDecision, MinimizeSource};
 pub use registry::FeatureRegistry;
 pub use settings::{SettingsContributor, SettingsGroup, SettingsNavItem, SettingsRenderCtx};
 pub use spotlight::{
-    DirectorySearchHit, DirectorySearchRequest, DirectorySearchService, SpotlightHit,
-    SpotlightHitKind, SpotlightProvider, SpotlightQuery,
+    ChildDirSizeSummary, DirectorySearchCategory, DirectorySearchHit, DirectorySearchMatchSpan,
+    DirectorySearchRequest, DirectorySearchScope, DirectorySearchService, DirectorySearchSort,
+    SpotlightHit, SpotlightHitKind, SpotlightProvider, SpotlightQuery,
 };
 pub use telemetry::TelemetrySnapshot;
 pub use tool_ipc::{

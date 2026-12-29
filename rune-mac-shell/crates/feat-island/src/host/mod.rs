@@ -35,6 +35,7 @@ pub mod placement_surface;
 pub mod scenes;
 #[cfg(any(test, feature = "dev-tooling"))]
 mod scenes_dev;
+mod shared_shelf_sync;
 
 #[cfg(test)]
 mod host_tests;

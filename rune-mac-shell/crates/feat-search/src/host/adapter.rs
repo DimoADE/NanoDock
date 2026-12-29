@@ -7,16 +7,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use nano_config::NanoSearchPreferences;
 use nano_i18n::UiLocale;
-use shell_files::fs_listing::{IndexSearchProvider, SearchOptions};
-use shell_files::{FileEntry, FileKind};
+use shell_files::fs_listing::{FolderSizeResult, IndexSearchProvider, SearchOptions};
+use shell_files::{FileEntry, FileKind, SearchCategoryFilter, SearchMatchSpan, SearchScope};
 use shell_search::service::{
     IndexBackendTier, SearchCategory, SearchEngine, SearchEngineConfig, SearchHit,
-    SearchSortColumn,
+    SearchQueryRequest, SearchSortColumn,
 };
 
 use crate::ui::{
     NanoSearchCategory, NanoSearchRowItem, NanoSearchSortColumn, NanoSearchSpan, NanoSearchTier,
 };
+
+const FILES_SCOPED_SEARCH_TIMEOUT_MS: u64 = 150;
+const FILES_GLOBAL_SEARCH_TIMEOUT_MS: u64 = 300;
 
 /// Resolves the persistent `NSIDX01` snapshot path under `%LOCALAPPDATA%\rune-mac-shell\nanosearch\`.
 pub fn default_snapshot_path() -> Option<PathBuf> {
@@ -193,52 +196,150 @@ impl NanoFilesSearchAdapter {
         self.enabled.load(Ordering::Acquire)
             && OnceLock::get(&self.engine).is_some_and(|e| e.status().total_entries > 0)
     }
+
+    fn execute_files_query(&self, req: &SearchQueryRequest) -> Option<Vec<FileEntry>> {
+        if !self.is_ready() {
+            return None;
+        }
+        let engine = OnceLock::get(&self.engine)?;
+        if let Some(root) = req.parent_filter.as_deref()
+            && !engine.is_path_indexed(root)
+        {
+            return None;
+        }
+        let resp = engine.query(req);
+        if resp.timed_out || resp.cancelled {
+            return None;
+        }
+        Some(
+            resp.hits
+                .into_iter()
+                .map(map_search_hit_to_file_entry)
+                .collect(),
+        )
+    }
 }
 
 impl IndexSearchProvider for NanoFilesSearchAdapter {
     fn search_indexed(&self, root: &Path, options: &SearchOptions) -> Option<Vec<FileEntry>> {
-        if !self.enabled.load(Ordering::Acquire) {
+        let req = build_files_query_request(Some(root), options);
+        self.execute_files_query(&req)
+    }
+
+    fn search_global(&self, options: &SearchOptions) -> Option<Vec<FileEntry>> {
+        let req = build_files_query_request(None, options);
+        self.execute_files_query(&req)
+    }
+
+    fn query_child_dir_sizes(&self, parent: &Path) -> Option<Vec<FolderSizeResult>> {
+        if !self.is_ready() {
             return None;
         }
-        let hits = OnceLock::get(&self.engine)?.query_under_directory(
-            root,
-            &options.filter.query,
-            options.max_results.max(1),
-            options.max_depth.max(1),
-            options.filter.show_hidden,
-        )?;
-        let entries = hits
+        let engine = OnceLock::get(&self.engine)?;
+        let indexed = engine.query_child_dir_sizes(parent)?;
+        Some(
+            indexed
+                .into_iter()
+                .map(|item| FolderSizeResult {
+                    path: item.path,
+                    total_bytes: item.total_bytes,
+                    file_count: item.file_count,
+                    dir_count: item.dir_count,
+                    cancelled: false,
+                })
+                .collect(),
+        )
+    }
+
+    fn is_ready(&self) -> bool {
+        NanoFilesSearchAdapter::is_ready(self)
+    }
+}
+
+fn build_files_query_request(
+    root: Option<&Path>,
+    options: &SearchOptions,
+) -> SearchQueryRequest {
+    let (parent_filter, max_depth, timeout_ms) = match (root, options.scope) {
+        (None, _) | (_, SearchScope::Global) => (None, None, Some(FILES_GLOBAL_SEARCH_TIMEOUT_MS)),
+        (Some(dir), SearchScope::CurrentLevelOnly) => (
+            Some(dir.to_path_buf()),
+            Some(1),
+            Some(FILES_SCOPED_SEARCH_TIMEOUT_MS),
+        ),
+        (Some(dir), SearchScope::CurrentFolder) => (
+            Some(dir.to_path_buf()),
+            Some(options.max_depth.max(1)),
+            Some(FILES_SCOPED_SEARCH_TIMEOUT_MS),
+        ),
+    };
+
+    SearchQueryRequest {
+        query: options.filter.query.clone(),
+        category: map_files_category(options.category),
+        match_case: options.match_case,
+        match_path: options.match_path,
+        use_regex: options.use_regex,
+        fuzzy: options.fuzzy,
+        show_hidden: options.filter.show_hidden,
+        sort_by: SearchSortColumn::Relevance,
+        sort_asc: false,
+        offset: 0,
+        limit: options.max_results.max(1),
+        timeout_ms,
+        parent_filter,
+        max_depth,
+    }
+}
+
+fn map_files_category(cat: SearchCategoryFilter) -> SearchCategory {
+    match cat {
+        SearchCategoryFilter::All => SearchCategory::All,
+        SearchCategoryFilter::Folder => SearchCategory::Folder,
+        SearchCategoryFilter::Document => SearchCategory::Document,
+        SearchCategoryFilter::Picture => SearchCategory::Picture,
+        SearchCategoryFilter::Video => SearchCategory::Video,
+        SearchCategoryFilter::Audio => SearchCategory::Audio,
+        SearchCategoryFilter::Archive => SearchCategory::Archive,
+        SearchCategoryFilter::Application => SearchCategory::Application,
+    }
+}
+
+fn map_search_hit_to_file_entry(hit: SearchHit) -> FileEntry {
+    let kind = classify_file_kind(hit.is_dir, &hit.extension);
+    let is_archive = kind == FileKind::Archive;
+    let id = hit.full_path.to_string_lossy().into_owned();
+    FileEntry {
+        id,
+        path: hit.full_path,
+        name: hit.name,
+        extension: hit.extension,
+        kind,
+        size_bytes: hit.size_bytes,
+        modified_unix_secs: hit.modified_epoch_secs.unwrap_or(0),
+        created_unix_secs: hit.modified_epoch_secs.unwrap_or(0),
+        is_dir: hit.is_dir,
+        is_hidden: hit.is_hidden,
+        is_system: false,
+        is_readonly: false,
+        is_archive,
+        depth: 0,
+        expanded: false,
+        has_children: hit.is_dir,
+        child_count: None,
+        cloud_state: shell_files::CloudFileState::Local,
+        link_target: None,
+        vcs_status: shell_files::VcsFileStatus::None,
+        tags: Vec::new(),
+        match_spans: hit
+            .name_spans
             .into_iter()
-            .map(|hit| {
-                let kind = classify_file_kind(hit.is_dir, &hit.extension);
-                let is_archive = kind == FileKind::Archive;
-                let id = hit.full_path.to_string_lossy().into_owned();
-                FileEntry {
-                    id,
-                    path: hit.full_path,
-                    name: hit.name,
-                    extension: hit.extension,
-                    kind,
-                    size_bytes: hit.size_bytes,
-                    modified_unix_secs: hit.modified_epoch_secs.unwrap_or(0),
-                    created_unix_secs: hit.modified_epoch_secs.unwrap_or(0),
-                    is_dir: hit.is_dir,
-                    is_hidden: hit.is_hidden,
-                    is_system: false,
-                    is_readonly: false,
-                    is_archive,
-                    depth: 0,
-                    expanded: false,
-                    has_children: hit.is_dir,
-                    child_count: None,
-                    cloud_state: shell_files::CloudFileState::Local,
-                    link_target: None,
-                    vcs_status: shell_files::VcsFileStatus::None,
-                    tags: Vec::new(),
-                }
+            .map(|sp| SearchMatchSpan {
+                start: sp.start,
+                end: sp.end,
             })
-            .collect();
-        Some(entries)
+            .collect(),
+        content_snippet: None,
     }
 }
 

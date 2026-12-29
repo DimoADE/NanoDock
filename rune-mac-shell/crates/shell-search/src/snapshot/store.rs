@@ -1,7 +1,7 @@
 //! Atomic disk persistence for `NSIDX02` snapshots using Win32 `MoveFileExW`.
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -15,6 +15,7 @@ use crate::index::volume_index::VolumeIndex;
 use crate::snapshot::codec::{
     PublishedVolume, decode_snapshot_reader, encode_published_to_writer, encode_snapshot_to_writer,
 };
+use crate::snapshot::mmap_store::{MMAP_SNAPSHOT_MAGIC, load_mapped_snapshot};
 
 /// Atomically writes `volumes` to `path` via streaming Deflate into a temp file + `MoveFileExW`.
 pub fn save_snapshot_atomic(path: &Path, volumes: &[Arc<VolumeIndex>]) -> io::Result<()> {
@@ -48,17 +49,29 @@ where
     replace_file_atomic(&tmp_path, path)
 }
 
-/// Loads an `NSIDX02` snapshot from `path` using bounded 64 KiB streaming buffers.
+/// Loads an `NSIDX02` or zero-copy `NSIDX02M` snapshot from `path`.
 ///
-/// Missing or corrupted snapshot files safely return `Ok(None)` so the engine triggers a rebuild.
+/// Missing, legacy (`NSIDX01`), or corrupted snapshot files safely return `Ok(None)` so the
+/// engine triggers a clean rebuild.
 pub fn load_snapshot(path: &Path) -> io::Result<Option<Vec<VolumeIndex>>> {
-    let Ok(file) = File::open(path) else {
+    let Ok(mut file) = File::open(path) else {
         return Ok(None);
     };
+    let mut magic = [0u8; 8];
+    if file.read_exact(&mut magic).is_err() {
+        return Ok(None);
+    }
+    if &magic == MMAP_SNAPSHOT_MAGIC {
+        drop(file);
+        return Ok(load_mapped_snapshot(path).ok().flatten());
+    }
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return Ok(None);
+    }
     Ok(decode_snapshot_reader(file).ok().flatten())
 }
 
-fn replace_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn replace_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
     let src_w: Vec<u16> = src
         .as_os_str()
         .encode_wide()

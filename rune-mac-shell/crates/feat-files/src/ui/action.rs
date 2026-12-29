@@ -3,10 +3,15 @@
 //! Splits the legacy 96-variant flat `FilesAction` enum into 8 cohesive domain sub-enums
 //! so action routing, pattern matching, and unit testing stay structured and maintainable.
 
+use super::compare_view::FolderCompareEvent;
 use super::model::{
     FilesContextCommand, FilesContextMenuState, FilesFilter, FilesRemoteProtocol, FilesSortDir,
     FilesSortField, FilesViewMode,
 };
+use super::op_toasts::{AclTakeoverEvent, OpToastEvent, UacContinuationEvent};
+use super::palette::FilesPaletteMode;
+use super::properties_window::PropertiesModalEvent;
+use super::search_bar::{SearchCategoryFilter, SearchScope};
 
 /// Top-level semantic UI action emitted by NanoFiles views for host controller consumption.
 ///
@@ -44,6 +49,17 @@ pub enum FilesNavAction {
     ToggleExpand(usize, String),
     TriggerSearch(String),
     ClearSearch,
+    SetSearchScope(SearchScope),
+    SetSearchCategory(SearchCategoryFilter),
+    ToggleSearchRegex,
+    ToggleSearchMatchCase,
+    InsertQuickFilter(String),
+    RemoveSearchToken(String),
+    SaveSmartFolder { name: String },
+    ActivateSmartFolder(String),
+    RemoveSmartFolder(String),
+    RevealInFolder(String),
+    RunPaletteCommand(String),
     SetFilter(FilesFilter),
     ArchiveOpenCurrent(usize),
     ArchiveExtractCurrent(usize),
@@ -117,7 +133,12 @@ pub enum FilesFileOpAction {
         suffix: String,
         find: String,
         replace: String,
+        sequence_template: String,
         start_index: u32,
+        zero_pad_width: u8,
+        case_sensitive: bool,
+        use_regex: bool,
+        preserve_extension: bool,
     },
     OpenNewFolder(usize),
     SubmitNewFolder(usize, String),
@@ -150,6 +171,31 @@ pub enum FilesFileOpAction {
     },
     CancelTransfer(u64),
     DismissTransfer(u64),
+    TogglePauseTransfer(u64),
+    ToggleVerifyAfterCopy,
+    RetryTransferItem {
+        task_id: u64,
+        path: String,
+    },
+    SkipTransferItem {
+        task_id: u64,
+        path: String,
+    },
+    PropertiesEvent(PropertiesModalEvent),
+    FolderCompareEvent(FolderCompareEvent),
+    StartFolderCompare {
+        left_dir: String,
+        right_dir: String,
+    },
+    OpToastEvent(OpToastEvent),
+    UacContinuationEvent(UacContinuationEvent),
+    AclTakeoverEvent(AclTakeoverEvent),
+    InvokeCustomCommand {
+        command_id: String,
+        target_path: String,
+    },
+    TogglePinShellMenuItem(String),
+    SyncShelfToIsland(Vec<String>),
     DropFilesIntoPath {
         target_path: String,
         paths: Vec<String>,
@@ -214,6 +260,9 @@ pub enum FilesViewAction {
     ToggleToolbarMoreMenu,
     ToggleSortMenu,
     ToggleInspectorPreview,
+    ToggleSearchFilterMenu,
+    OpenPalette(FilesPaletteMode),
+    ClosePalette,
     UpdateScrollOffset(usize, f32),
     UpdateViewportHeight(f32),
 }
@@ -233,7 +282,10 @@ pub enum FilesDialogAction {
     Confirm,
     ConfirmDelete { dont_ask_again: bool },
     Cancel,
-    ResolveConflict(u32),
+    ResolveConflict {
+        choice: u32,
+        apply_to_all: bool,
+    },
 }
 
 /// Window lifecycle, caption control, and Settings navigation actions.

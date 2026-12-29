@@ -31,6 +31,8 @@ use super::state::NanoFilesState;
 
 const ROW_HEIGHT_REGULAR_DIP: f32 = 28.0;
 const ROW_HEIGHT_COMPACT_DIP: f32 = 24.0;
+const ROW_HEIGHT_SEARCH_REGULAR_DIP: f32 = 44.0;
+const ROW_HEIGHT_SEARCH_COMPACT_DIP: f32 = 38.0;
 const ROW_ZEBRA_RADIUS_DIP: f32 = 8.0;
 
 /// Fast O(1) membership lookup over `tab.selected_ids` (uses a borrowed `HashSet<&str>` when
@@ -69,6 +71,21 @@ pub const fn list_row_height_dip(compact: bool) -> f32 {
         ROW_HEIGHT_COMPACT_DIP
     } else {
         ROW_HEIGHT_REGULAR_DIP
+    }
+}
+
+/// Returns the logical row stride in DIPs, expanding slightly when search results show a
+/// parent-directory or content-match subline.
+#[inline]
+pub const fn list_row_height_for_tab(compact: bool, has_search_subline: bool) -> f32 {
+    if has_search_subline {
+        if compact {
+            ROW_HEIGHT_SEARCH_COMPACT_DIP
+        } else {
+            ROW_HEIGHT_SEARCH_REGULAR_DIP
+        }
+    } else {
+        list_row_height_dip(compact)
     }
 }
 
@@ -136,7 +153,8 @@ fn build_virtual_rows(
     colors: &FilesColors,
 ) -> El {
     const LIST_PRELOAD_OVERSCAN_ROWS: usize = 36;
-    let row_h = list_row_height_dip(state.compact_rows);
+    let has_subline = super::search_highlight::tab_has_search_subline(tab);
+    let row_h = list_row_height_for_tab(state.compact_rows, has_subline);
     let slice = compute_virtual_slice(
         VirtualViewportSpec::new(tab.entries.len(), row_h, tab.scroll_offset, body_h)
             .with_overscan(LIST_PRELOAD_OVERSCAN_ROWS),
@@ -268,15 +286,39 @@ fn build_list_row_columns(
     let name_widget = if is_renaming {
         build_inline_rename_input(state, pane_idx, &entry.path, theme, colors)
     } else {
-        text(&entry.display_name)
-            .font(TextStyle::new(
-                12.5,
-                if entry.is_dir { 520.0 } else { 440.0 },
-            ))
-            .color(primary_fg)
-            .truncate()
-            .grow(1.0)
-            .shrink()
+        let base_style = TextStyle::new(12.5, if entry.is_dir { 520.0 } else { 440.0 });
+        let (match_fg, match_bg) = if active_selection {
+            (
+                colors.search_match_selected_fg,
+                colors.search_match_selected_bg,
+            )
+        } else {
+            (colors.search_match_fg, colors.search_match_bg)
+        };
+        let title_el = super::search_highlight::build_highlighted_name(
+            &entry.display_name,
+            &entry.match_spans,
+            base_style,
+            primary_fg,
+            match_fg,
+            match_bg,
+        );
+        if let Some(subline) = super::search_highlight::build_search_result_subline(
+            entry,
+            active_selection,
+            theme,
+            colors,
+        ) {
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(1.0)
+                .child(title_el)
+                .child(subline)
+        } else {
+            title_el
+        }
     };
     let mut name_col = row()
         .grow(1.0)

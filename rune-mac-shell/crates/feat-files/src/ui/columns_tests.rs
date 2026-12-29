@@ -142,6 +142,9 @@ fn inline_quick_look_renders_image_text_and_archive_without_outer_container() {
                 link_target: None,
                 vcs_status: Default::default(),
                 tag_ids: Vec::new(),
+                match_spans: Vec::new(),
+                content_snippet: None,
+                parent_location: None,
             },
         );
         tab.selected_ids = vec!["img-0".into()];

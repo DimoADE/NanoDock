@@ -7,16 +7,22 @@ pub mod path_ext;
 mod system;
 
 pub use entries::{
-    CloudFileState, DirSnapshot, FileEntry, FileKind, FilterSpec, SortColumn, SortOrder, SortSpec,
-    VcsFileStatus, classify_extension, extract_lowercase_ext, is_archive_extension,
+    CloudFileState, DirSnapshot, FileEntry, FileKind, FilterSpec, SearchCategoryFilter,
+    SearchFilterToken, SearchMatchSpan, SearchScope, SearchTokenKind, SmartFolderDef, SortColumn,
+    SortOrder, SortSpec, VcsFileStatus, classify_extension, extract_lowercase_ext,
+    is_archive_extension,
 };
 pub use location::{
-    ArchiveUri, BrowseLocation, NETWORK_LOCATION_URI, PortableUri, RemoteProtocol, RemoteUri,
-    SiteKind, TAG_LOCATION_PREFIX, classify_local_path_site, is_wsl_path, normalize_remote_path,
+    ArchiveUri, BrowseLocation, GLOBAL_SEARCH_PREFIX, NETWORK_LOCATION_URI, PortableUri,
+    RemoteProtocol, RemoteUri, SMART_FOLDER_PREFIX, SiteKind, TAG_LOCATION_PREFIX,
+    classify_local_path_site, is_wsl_path, normalize_remote_path,
 };
 pub use operations::{
-    BatchRenameItem, BatchRenameRule, ConflictPolicy, CreatedFileIdentity, OverwrittenBackup,
-    ShelfItem, TransferKind, TransferProgress, UndoRecord,
+    BatchRenameItem, BatchRenameRule, ConflictPolicy, ContextMenuPinConfig, CreatedFileIdentity,
+    CustomExternalCommand, FileHashAlgorithm, FileHashProgress, FileHashResult,
+    FilePropertiesSummary, FolderCompareDiffKind, FolderCompareItem, FolderCompareResult,
+    LockingProcessInfo, OverwrittenBackup, RecycledItemRecord, ShelfItem, TransferItemFailure,
+    TransferKind, TransferProgress, UndoRecord,
 };
 pub use path_ext::{
     EXTENDED_PATH_THRESHOLD, encode_wide_extended_path, encode_wide_raw, needs_extended_prefix,

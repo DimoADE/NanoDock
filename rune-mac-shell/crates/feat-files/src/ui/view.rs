@@ -8,6 +8,7 @@ use rune::{Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row};
 use shell_ui::colors::{FilesColors, files_colors};
 
 use super::command_bar::build_command_bar;
+use super::compare_view::build_folder_compare_panel;
 use super::content_columns::{build_columns_view, build_inspector_panel};
 use super::content_grid::build_grid_view;
 use super::content_list::build_list_view;
@@ -19,6 +20,12 @@ use super::menus::build_toolbar_menu_overlay;
 use super::model::{
     FilesAction, FilesDialogAction, FilesFileOpAction, FilesNavAction, FilesSelectionAction, FilesShelfAction, FilesTabAction, FilesViewAction, FilesWindowAction, FilesContextCommand, FilesDialogState, FilesViewMode, NANOFILES_COMMAND_BAR_HEIGHT_DIP,
     NANOFILES_TAB_BAR_HEIGHT_DIP, NANOFILES_TOOLBAR_HEIGHT_DIP,
+};
+use super::op_toasts::{
+    build_acl_takeover_banner, build_op_toast_stack, build_uac_continuation_banner,
+};
+use super::properties_window::{
+    PropertiesExpectedHashInput, PropertiesModalEvent, build_properties_overlay_with_input,
 };
 use super::quick_look::build_quick_look_overlay;
 use super::sidebar::{build_sidebar, build_sidebar_expand_button};
@@ -99,38 +106,40 @@ pub fn files_view(state: &NanoFilesState, cx: &mut Cx<NanoFilesState>) -> El {
     main_col = main_col.child(toolbar_el);
     if show_commands {
         main_col = main_col.child(build_command_bar(state, &theme, &colors));
+        if let Some(search_bar_el) = build_active_search_bar(state, &theme, &colors) {
+            main_col = main_col.child(search_bar_el);
+        }
     }
     if state.active_tab().is_some_and(|t| t.is_archive_view)
         && (state.archive_enabled || state.active_tab().is_some_and(|t| t.is_archive_writable))
     {
         main_col = main_col.child(build_archive_browse_banner(state, &theme, &colors));
     }
-    main_col = main_col.child(workspace);
+    if let Some(uac) = state.uac_continuation.as_ref().and_then(|u| {
+        build_uac_continuation_banner(u, &theme, &colors, state.locale, |st: &mut NanoFilesState, ev| {
+            st.dispatch(FilesAction::FileOp(FilesFileOpAction::UacContinuationEvent(ev)));
+        })
+    }) {
+        main_col = main_col.child(row().w_full().px(12.0).pt(8.0).child(uac));
+    }
+    if let Some(cmp) = state.folder_compare.as_ref().and_then(|c| {
+        build_folder_compare_panel(c, &theme, &colors, state.locale, |st: &mut NanoFilesState, ev| {
+            st.dispatch(FilesAction::FileOp(FilesFileOpAction::FolderCompareEvent(ev)));
+        })
+    }) {
+        main_col = main_col.child(cmp);
+    } else if let Some(acl) = state.acl_takeover_banner.as_ref().and_then(|a| {
+        build_acl_takeover_banner(a, &theme, &colors, state.locale, |st: &mut NanoFilesState, ev| {
+            st.dispatch(FilesAction::FileOp(FilesFileOpAction::AclTakeoverEvent(ev)));
+        })
+    }) {
+        main_col = main_col.child(acl);
+    } else {
+        main_col = main_col.child(workspace);
+    }
 
     let shell = build_window_shell(state, sidebar_el, main_col, &theme, &colors);
-
-    let mut overlays = DualPlaneOverlayHost::new(header_h);
-    if let Some(dialog_el) = build_dialog_overlay(state, &theme, &colors) {
-        overlays.push_dialog_modal(dialog_el);
-    }
-    if let Some(ql_el) = build_quick_look_overlay(state, win_w, win_h, &theme, &colors) {
-        overlays.push_dialog_modal(ql_el);
-    }
-    if let Some(xfer_el) = build_transfer_popover_overlay(state, win_w, win_h, &theme, &colors) {
-        overlays.push_topmost(xfer_el);
-    }
-    if let Some(menu_el) = build_toolbar_menu_overlay(state, win_w, win_h, &theme) {
-        overlays.push_topmost(menu_el);
-    }
-    if let Some(ctx_el) = build_context_menu_overlay(state, win_w, win_h, &theme) {
-        overlays.push_topmost(ctx_el);
-    }
-    if let Some(marquee_el) = build_marquee_overlay(state, &colors) {
-        overlays.push_topmost(marquee_el);
-    }
-    if let Some(drag_el) = build_internal_drag_overlay(state, win_w, win_h, &theme, &colors) {
-        overlays.push_topmost(drag_el);
-    }
+    let overlays = build_files_overlays(state, header_h, win_w, win_h, &theme, &colors);
 
     shell_ui::settings_window::window_frame(shell, overlays.build_layers(), &theme)
         .key("nanofiles-root")
@@ -140,6 +149,125 @@ pub fn files_view(state: &NanoFilesState, cx: &mut Cx<NanoFilesState>) -> El {
             tx.focus("nanofiles-root", false);
         })
         .on_key_preview(handle_files_key_shortcut)
+}
+
+fn build_files_overlays(
+    state: &NanoFilesState,
+    header_h: f32,
+    win_w: f32,
+    win_h: f32,
+    theme: &MacTheme,
+    colors: &FilesColors,
+) -> DualPlaneOverlayHost {
+    let mut overlays = DualPlaneOverlayHost::new(header_h);
+    if let Some(dialog_el) = build_dialog_overlay(state, theme, colors) {
+        overlays.push_dialog_modal(dialog_el);
+    }
+    if let Some(props_el) = state.properties_modal.as_ref().and_then(|p| {
+        build_properties_overlay_with_input(
+            p,
+            (win_w, win_h),
+            theme,
+            colors,
+            state.locale,
+            PropertiesExpectedHashInput {
+                edit: &state.properties_expected_hash_input,
+                lens: |st: &mut NanoFilesState| &mut st.properties_expected_hash_input,
+            },
+            |st: &mut NanoFilesState, ev| {
+                st.dispatch(FilesAction::FileOp(FilesFileOpAction::PropertiesEvent(ev)));
+            },
+        )
+    }) {
+        overlays.push_dialog_modal(props_el);
+    }
+    if let Some(ql_el) = build_quick_look_overlay(state, win_w, win_h, theme, colors) {
+        overlays.push_dialog_modal(ql_el);
+    }
+    if let Some(pal_el) = super::palette::build_palette_overlay(
+        &state.palette,
+        state.locale,
+        theme,
+        colors,
+        |st: &mut NanoFilesState| &mut st.palette.input_edit,
+        super::search_highlight::handle_palette_event,
+    ) {
+        overlays.push_dialog_modal(pal_el);
+    }
+    if let Some(xfer_el) = build_transfer_popover_overlay(state, win_w, win_h, theme, colors) {
+        overlays.push_topmost(xfer_el);
+    }
+    if let Some(toast_el) = build_op_toast_stack(
+        &state.op_toasts,
+        win_w,
+        win_h,
+        theme,
+        colors,
+        state.locale,
+        |st: &mut NanoFilesState, ev| {
+            st.dispatch(FilesAction::FileOp(FilesFileOpAction::OpToastEvent(ev)));
+        },
+    ) {
+        overlays.push_topmost(toast_el);
+    }
+    if let Some(menu_el) = build_toolbar_menu_overlay(state, win_w, win_h, theme) {
+        overlays.push_topmost(menu_el);
+    }
+    if let Some(ctx_el) = build_context_menu_overlay(state, win_w, win_h, theme) {
+        overlays.push_topmost(ctx_el);
+    }
+    if let Some(marquee_el) = build_marquee_overlay(state, colors) {
+        overlays.push_topmost(marquee_el);
+    }
+    if let Some(drag_el) = build_internal_drag_overlay(state, win_w, win_h, theme, colors) {
+        overlays.push_topmost(drag_el);
+    }
+    overlays
+}
+
+fn build_active_search_bar(
+    state: &NanoFilesState,
+    theme: &MacTheme,
+    colors: &FilesColors,
+) -> Option<El> {
+    let show_search_bar = state.search_active
+        || !state.search_query.is_empty()
+        || state.active_tab().is_some_and(|t| t.search_active);
+    if !show_search_bar {
+        return None;
+    }
+    let empty_tokens: &[super::search_bar::SearchFilterToken] = &[];
+    let props = match state.active_tab() {
+        Some(tab) => super::search_bar::FilesSearchBarProps {
+            scope: tab.search_scope,
+            category: tab.search_category,
+            tokens: &tab.search_tokens,
+            use_regex: tab.search_use_regex,
+            match_case: tab.search_match_case,
+            is_similar_fallback: tab.search_is_similar,
+            is_streaming: tab.search_streaming,
+            filter_menu_open: tab.search_filter_menu_open,
+            can_save_smart_folder: !state.search_query.trim().is_empty(),
+        },
+        None => super::search_bar::FilesSearchBarProps {
+            scope: super::search_bar::SearchScope::CurrentFolder,
+            category: super::search_bar::SearchCategoryFilter::All,
+            tokens: empty_tokens,
+            use_regex: false,
+            match_case: false,
+            is_similar_fallback: false,
+            is_streaming: false,
+            filter_menu_open: false,
+            can_save_smart_folder: false,
+        },
+    };
+    Some(super::search_bar::build_search_bar(
+        &props,
+        state.locale,
+        theme,
+        colors,
+        super::search_highlight::handle_search_bar_event,
+    ))
 }
 
 fn build_archive_browse_banner(
@@ -479,7 +607,10 @@ fn scroll_target_for_index(
         FilesViewMode::List => (
             format!("nanofiles-list-scroll-p{pane_idx}"),
             index,
-            super::list_row_height_dip(state.compact_rows),
+            super::list_row_height_for_tab(
+                state.compact_rows,
+                super::search_highlight::tab_has_search_subline(tab),
+            ),
             (viewport_h - super::model::NANOFILES_LIST_HEADER_HEIGHT_DIP).max(1.0),
         ),
         FilesViewMode::Grid => (
@@ -523,6 +654,23 @@ pub fn handle_files_key_shortcut(state: &mut NanoFilesState, ev: &KeyEvent, tx: 
     // toolbar text field or context menu currently holds focus.
     if ctrl && !alt && !shift && shortcut_letter(ev) == Some('w') {
         close_active_tab_or_window(state, pane, tx);
+        return true;
+    }
+
+    if ctrl
+        && !alt
+        && shortcut_letter(ev) == Some('p')
+        && matches!(state.dialog, FilesDialogState::None)
+        && state.inline_rename_path.is_none()
+        && !state.path_bar_editing
+    {
+        let mode = if shift {
+            super::palette::FilesPaletteMode::Command
+        } else {
+            super::palette::FilesPaletteMode::Location
+        };
+        super::search_highlight::trigger_open_palette(state, mode);
+        tx.focus("nanofiles-palette-input", true);
         return true;
     }
 
@@ -573,6 +721,9 @@ pub fn handle_files_key_shortcut(state: &mut NanoFilesState, ev: &KeyEvent, tx: 
                 state.dispatch(FilesAction::Nav(FilesNavAction::GoUp(pane)));
                 return true;
             }
+            Key::Enter if !shift => {
+                return super::search_highlight::handle_keyboard_nav_and_type_ahead(state, ev, pane);
+            }
             _ => {}
         }
     }
@@ -612,7 +763,7 @@ pub fn handle_files_key_shortcut(state: &mut NanoFilesState, ev: &KeyEvent, tx: 
             state.dispatch(FilesAction::Nav(FilesNavAction::GoUp(pane)));
             true
         }
-        _ => false,
+        _ => super::search_highlight::handle_keyboard_nav_and_type_ahead(state, ev, pane),
     }
 }
 
@@ -651,6 +802,19 @@ fn handle_escape_shortcut(state: &mut NanoFilesState, tx: &mut Tx) -> bool {
     }
     if state.open_toolbar_menu.is_some() || state.show_transfer_popover {
         state.dismiss_popups();
+        return true;
+    }
+    if state.palette.open {
+        state.palette.close();
+        state.dispatch(FilesAction::View(FilesViewAction::ClosePalette));
+        tx.focus("nanofiles-root", false);
+        return true;
+    }
+    if state.properties_modal.as_ref().is_some_and(|p| p.visible) {
+        state.properties_modal = None;
+        state.dispatch(FilesAction::FileOp(FilesFileOpAction::PropertiesEvent(
+            PropertiesModalEvent::Close,
+        )));
         return true;
     }
     if state.dialog != FilesDialogState::None {
@@ -751,7 +915,9 @@ fn handle_ctrl_shortcut(
     shift: bool,
     tx: &mut Tx,
 ) -> bool {
-    let Some(ch) = shortcut_letter(ev) else { return false };
+    let Some(ch) = shortcut_letter(ev) else {
+        return super::search_highlight::handle_keyboard_nav_and_type_ahead(state, ev, pane);
+    };
     match ch {
         'a' => {
             state.dispatch(FilesAction::Selection(FilesSelectionAction::SelectAll(pane)));
@@ -815,7 +981,7 @@ fn handle_ctrl_shortcut(
             tx.focus("nanofiles-cmd-search-input", true);
             true
         }
-        _ => false,
+        _ => super::search_highlight::handle_keyboard_nav_and_type_ahead(state, ev, pane),
     }
 }
 

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Weak};
 
 use shell_files::archive::is_supported_archive;
-use shell_files::fs_listing::{SearchOptions, list_directory};
-use shell_files::{BrowseLocation, FilterSpec};
+use shell_files::fs_listing::list_directory;
+use shell_files::BrowseLocation;
 
 use crate::ui::{
     FilesAction, FilesNavAction, FilesSelectionAction, FilesTabAction, FilesToolbarMenu,
@@ -33,9 +33,7 @@ impl FilesWindowController {
                     | FilesNavAction::GoBack(_)
                     | FilesNavAction::GoForward(_)
                     | FilesNavAction::GoUp(_)
-            ) | FilesAction::Tab(
-                FilesTabAction::New(_) | FilesTabAction::Close(..) | FilesTabAction::Switch(..)
-            )
+            ) | FilesAction::Tab(FilesTabAction::New(_) | FilesTabAction::Close(..))
         ) {
             Self::reset_navigation_ui(state);
         }
@@ -60,7 +58,9 @@ impl FilesWindowController {
         state: &mut NanoFilesState,
         self_weak: &Weak<Mutex<Self>>,
     ) {
-        if self.handle_fs_v2_nav_action(&action, state) {
+        if self.handle_fs_v2_nav_action(&action, state)
+            || self.handle_search_v2_nav_action(&action, state, self_weak)
+        {
             return;
         }
         match action {
@@ -76,16 +76,7 @@ impl FilesWindowController {
                 self.toggle_expand_dir(pane, &raw_path, state, self_weak);
             }
             FilesNavAction::TriggerSearch(q) => self.trigger_search(&q, state),
-            FilesNavAction::ClearSearch => {
-                state.search_query.clear();
-                state.search_active = false;
-                if let Some(eng) = self.engine.as_mut() {
-                    eng.cancel_search();
-                }
-                let pane = self.active_pane;
-                self.reload_active_pane(pane);
-                self.sync_pane_into_ui(pane, state);
-            }
+            FilesNavAction::ClearSearch => self.clear_active_search(state),
             FilesNavAction::SetFilter(filter) => {
                 let pane = state.active_pane;
                 if let Some(tab) = self.panes[pane].current_mut() {
@@ -134,7 +125,18 @@ impl FilesWindowController {
             | FilesNavAction::RetryOfflineHost { .. }
             | FilesNavAction::UnlockArchive { .. }
             | FilesNavAction::SaveRemoteConnection { .. }
-            | FilesNavAction::RemoveRemoteConnection(_) => {}
+            | FilesNavAction::RemoveRemoteConnection(_)
+            | FilesNavAction::SetSearchScope(_)
+            | FilesNavAction::SetSearchCategory(_)
+            | FilesNavAction::ToggleSearchRegex
+            | FilesNavAction::ToggleSearchMatchCase
+            | FilesNavAction::InsertQuickFilter(_)
+            | FilesNavAction::RemoveSearchToken(_)
+            | FilesNavAction::SaveSmartFolder { .. }
+            | FilesNavAction::ActivateSmartFolder(_)
+            | FilesNavAction::RemoveSmartFolder(_)
+            | FilesNavAction::RevealInFolder(_)
+            | FilesNavAction::RunPaletteCommand(_) => {}
         }
     }
 
@@ -171,6 +173,9 @@ impl FilesWindowController {
     }
 
     fn handle_view_action(&mut self, action: FilesViewAction, state: &mut NanoFilesState) {
+        if self.handle_search_v2_view_action(&action, state) {
+            return;
+        }
         match action {
             FilesViewAction::SetViewMode(mode) => {
                 self.view_mode = mode;
@@ -182,14 +187,28 @@ impl FilesWindowController {
                 self.sort_dir = dir;
                 state.sort_field = field;
                 state.sort_dir = dir;
-                self.reload_active_pane(self.active_pane);
-                self.sync_pane_into_ui(self.active_pane, state);
+                if self.panes[self.active_pane]
+                    .current()
+                    .is_some_and(|t| t.search.active)
+                {
+                    self.run_tab_search(self.active_pane, state);
+                } else {
+                    self.reload_active_pane(self.active_pane);
+                    self.sync_pane_into_ui(self.active_pane, state);
+                }
             }
             FilesViewAction::ToggleFoldersFirst => {
                 self.folders_first = !self.folders_first;
                 state.folders_first = self.folders_first;
-                self.reload_active_pane(self.active_pane);
-                self.sync_pane_into_ui(self.active_pane, state);
+                if self.panes[self.active_pane]
+                    .current()
+                    .is_some_and(|t| t.search.active)
+                {
+                    self.run_tab_search(self.active_pane, state);
+                } else {
+                    self.reload_active_pane(self.active_pane);
+                    self.sync_pane_into_ui(self.active_pane, state);
+                }
             }
             FilesViewAction::ToggleQuickLook(pane) => self.toggle_quick_look(pane, state),
             FilesViewAction::CloseQuickLook => {
@@ -229,7 +248,10 @@ impl FilesWindowController {
             | FilesViewAction::ToggleShowLocations
             | FilesViewAction::ToggleConfirmEjectDisk
             | FilesViewAction::SetSidebarOnRight(_)
-            | FilesViewAction::ToggleSidebarCollapsed => {}
+            | FilesViewAction::ToggleSidebarCollapsed
+            | FilesViewAction::ToggleSearchFilterMenu
+            | FilesViewAction::OpenPalette(_)
+            | FilesViewAction::ClosePalette => {}
         }
     }
 
@@ -623,6 +645,9 @@ impl FilesWindowController {
             self.panes[pane].active_tab = tab_idx;
             self.active_pane = pane;
             state.active_pane = pane;
+            if self.on_tab_switched_search_sync(pane, state) {
+                return;
+            }
             if changed
                 || self.panes[pane]
                     .current()
@@ -638,38 +663,7 @@ impl FilesWindowController {
     }
 
     pub(super) fn trigger_search(&mut self, query: &str, state: &mut NanoFilesState) {
-        let trimmed = query.trim().to_owned();
-        state.search_query = trimmed.clone();
-        let pane = self.active_pane;
-        if trimmed.is_empty() {
-            state.search_active = false;
-            self.reload_active_pane(pane);
-            self.sync_pane_into_ui(pane, state);
-            return;
-        }
-        let root = self.panes[pane]
-            .current()
-            .and_then(|t| t.location.local_path().map(Path::to_path_buf))
-            .unwrap_or_else(default_initial_directory);
-        let opts = SearchOptions {
-            filter: FilterSpec {
-                query: trimmed,
-                show_hidden: self.prefs.show_hidden_files,
-                ..FilterSpec::default()
-            },
-            sort: to_engine_sort(self.sort_field, self.sort_dir, self.folders_first),
-            ..SearchOptions::default()
-        };
-        if let Some(eng) = self.engine.as_mut() {
-            let gen_id = eng.search(root, opts);
-            if let Some(tab) = self.panes[pane].current_mut() {
-                tab.search_generation = gen_id;
-                tab.loading = true;
-            }
-            state.search_active = true;
-            self.sync_pane_into_ui(pane, state);
-            self.sync_inline_preview(state);
-        }
+        self.trigger_search_v2(query, state);
     }
 }
 

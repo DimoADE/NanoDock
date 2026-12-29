@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nano_i18n::{AppUserError, UiLocale};
+use nano_shell_api::{SharedShelfOrigin, global_shared_shelf_hub};
 use shell_archive::ops::{CancelToken, PauseFlag, ProgressReporter, run_compress};
 use shell_archive::{CompressFormat, CompressLevel, CompressSpec, SplitPreset, TaskKind};
 use shell_capture::{RgbaBuffer, copy_image_to_clipboard, recognize_rgba};
@@ -30,6 +31,7 @@ use shell_win32::{
 use super::bridge_api::IslandHostBridge;
 use super::live_activity::LiveActivityBus;
 use super::network_probe::{NetworkProbeSnapshot, read_windows_system_proxy_server};
+use super::shared_shelf_sync::paths_to_shared_shelf_items;
 
 const PROTECTED_EXTRA_EXE_NAMES: &[&str] = &[
     "system",
@@ -219,6 +221,11 @@ impl ShelfEcosystemBridge for NanoDockShelfBridge {
             .collect();
         if buf_paths.is_empty() {
             return Err(AppUserError::IslandShelfEmptyNothingToSync.localize(locale));
+        }
+        let shared_items = paths_to_shared_shelf_items(paths);
+        if !shared_items.is_empty() {
+            let _ = global_shared_shelf_hub()
+                .replace_items(SharedShelfOrigin::NanoIsland, shared_items);
         }
         let copied = write_clipboard_file_paths(0, &buf_paths, false);
         if let Some(host) = self.host_bridge() {

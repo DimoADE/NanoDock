@@ -12,7 +12,7 @@ use rune::{AppHandle, Pixels, WindowHandle};
 use shell_files::archive::{clear_archive_index_cache, is_supported_archive};
 use shell_files::{
     BrowseLocation, FileTagDef, FilesEngine, FilterSpec, KnownFolderInfo, RemoteConnectionProfile,
-    StaShellWorker, VolumeInfo,
+    SmartFolderDef, StaShellWorker, VolumeInfo,
 };
 use shell_win32::{FileThumbnailLoader, OleDropTargetGuard};
 
@@ -72,6 +72,7 @@ pub struct FilesWindowController {
     pub(super) volumes: Vec<VolumeInfo>,
     pub(super) portable_devices: Vec<VolumeInfo>,
     pub(super) remote_connections: Vec<RemoteConnectionProfile>,
+    pub(super) smart_folders: Vec<SmartFolderDef>,
     pub(super) tag_defs: Vec<FileTagDef>,
     pub(super) known_folders: Vec<KnownFolderInfo>,
     pub(super) clipboard_paths: Vec<PathBuf>,
@@ -100,6 +101,7 @@ pub struct FilesWindowController {
     pub(super) group_hover: Option<String>,
     pub(super) thumb_pixels: HashMap<PathBuf, (i64, Option<u64>, Pixels)>,
     pub(super) pending_pref_commits: Vec<PendingFilesPrefCommit>,
+    pub(super) ops_v3: super::ops_v3::OpsV3ControllerState,
 }
 
 impl FilesWindowController {
@@ -151,6 +153,7 @@ impl FilesWindowController {
             volumes: Vec::new(),
             portable_devices: Vec::new(),
             remote_connections: Vec::new(),
+            smart_folders: Vec::new(),
             tag_defs: shell_files::tags::default_tag_defs(),
             known_folders: Vec::new(),
             clipboard_paths: Vec::new(),
@@ -178,6 +181,7 @@ impl FilesWindowController {
             group_hover: None,
             thumb_pixels: HashMap::new(),
             pending_pref_commits: Vec::new(),
+            ops_v3: super::ops_v3::OpsV3ControllerState::default(),
         }
     }
 
@@ -307,6 +311,8 @@ impl FilesWindowController {
                         engine.set_index_search_provider(Some(provider));
                     }
                     self.init_engine_fs_v2(&mut engine);
+                    self.init_engine_search_v2(&engine);
+                    self.init_engine_op_v3(&engine, self_weak);
                     engine.refresh_volumes();
                     self.sta_shell = Some(engine.sta_worker());
                     self.engine = Some(engine);
@@ -488,6 +494,7 @@ impl FilesWindowController {
         state.dismiss_popups();
         state.inline_rename_path = None;
         state.quick_look.visible = false;
+        state.acl_takeover_banner = None;
         state.search_active = false;
         state.search_query.clear();
         state.search_edit = rune::TextEdit::default();
@@ -525,6 +532,7 @@ impl FilesWindowController {
         self.inline_preview_path = None;
         self.inline_preview_stamp = None;
         self.context_menu_target = None;
+        self.reset_ops_v3_on_close();
         self.thumb_pixels.clear();
         clear_archive_index_cache();
         for pane in &mut self.panes {
@@ -536,6 +544,7 @@ impl FilesWindowController {
                 tab.last_anchor_index = None;
                 tab.generation = 0;
                 tab.search_generation = 0;
+                tab.search.clear_cached_entries();
             }
         }
         self.handle.update_if(|state, _| {
@@ -557,6 +566,11 @@ impl FilesWindowController {
             state.inline_preview = None;
             state.recent_files.clear();
             state.transfers.clear();
+            state.op_toasts.clear();
+            state.uac_continuation = None;
+            state.acl_takeover_banner = None;
+            state.properties_modal = None;
+            state.folder_compare = None;
             state.dismiss_popups();
             state.context_menu = FilesContextMenuState::default();
             state.dialog = FilesDialogState::None;

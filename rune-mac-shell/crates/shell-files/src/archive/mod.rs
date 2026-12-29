@@ -3,6 +3,7 @@
 
 mod bridge;
 mod detect;
+mod pause_bridge;
 
 pub(crate) use bridge::open_archive_index_cached;
 pub use bridge::{
@@ -21,3 +22,4 @@ pub use detect::{
     is_split_archive_first_volume, is_split_archive_member, is_supported_archive,
     parse_archive_penetration_path, resolve_safe_extract_path, sanitize_archive_rel_path,
 };
+pub use pause_bridge::{create_zip_from_paths_with_pause, extract_archive_with_pause};

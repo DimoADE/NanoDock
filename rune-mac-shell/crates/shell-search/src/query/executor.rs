@@ -37,10 +37,10 @@ struct ScoredCandidate {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct VolumePreFilter {
-    ancestor_local_id: Option<u32>,
-    max_depth: Option<usize>,
-    skip_volume: bool,
+pub(crate) struct VolumePreFilter {
+    pub(crate) ancestor_local_id: Option<u32>,
+    pub(crate) max_depth: Option<usize>,
+    pub(crate) skip_volume: bool,
 }
 
 /// Executes a query request across all mounted `volumes` with chunked parallelism,
@@ -180,8 +180,7 @@ fn execute_filtered(
     }
 
     // Phase A on-demand metadata hydration outside volume read locks.
-    let mut needs_hydration = false;
-    let (mut metadata, mut total_matched_override) = if needs_meta {
+    let (mut metadata, total_matched_override) = if needs_meta {
         match hydrate_candidates_lock_free(
             volumes,
             &mut candidates,
@@ -211,34 +210,65 @@ fn execute_filtered(
     });
 
     if needs_meta && (expr.needs_metadata() || req.sort_by != SearchSortColumn::Modified) {
-        let strict_opts = MatchOptions {
-            optimistic_missing_meta: false,
-            ..scan_opts
-        };
-        let mut scratch = MatchScratch::default();
-        let strict = expr.needs_metadata();
-        let mut checked = 0usize;
-        candidates.retain(|cand| {
-            checked += 1;
-            if (checked & 63) == 0 && is_cancelled(generation_counter, my_generation, deadline) {
-                return false;
-            }
-            let vol = vol_slices[cand.vol_idx];
-            let id = cand.local_id;
-            if let Some(meta) = vol.meta_of(id) {
-                metadata.insert((cand.vol_idx, id), meta);
-            }
-            !strict
-                || eval_compiled(vol, id, &plans[cand.vol_idx], strict_opts, &mut scratch).matched
-        });
+        retain_strict_metadata(
+            &vol_slices,
+            &mut candidates,
+            &plans,
+            &mut metadata,
+            scan_opts,
+            expr.needs_metadata(),
+            (generation_counter, my_generation, deadline),
+        );
     }
 
     if let Some((cancelled, timed_out)) = check_abort(generation_counter, my_generation, deadline) {
         return empty_response(my_generation, started, cancelled, timed_out);
     }
 
-    // Apply frecency boost after narrowing large candidate pools to Top-4096 by base score
-    // so path reconstruction & frecency lookups remain O(1)-bounded even on broad queries.
+    if candidates.is_empty() && req.fuzzy && !req.use_regex {
+        drop(guards);
+        if let Some(resp) = crate::query::fuzzy::try_similar_fallback(
+            volumes, prefilters, req, &expr, frecency, match_pinyin, generation_counter,
+            my_generation, started, deadline, offset, end_limit,
+        ) {
+            return resp;
+        }
+        return empty_response(my_generation, started, false, false);
+    }
+
+    finalize_exact_response(
+        &vol_slices,
+        &mut candidates,
+        omitted,
+        total_matched_override,
+        &plans,
+        &metadata,
+        req,
+        frecency,
+        match_pinyin,
+        my_generation,
+        started,
+        offset,
+        end_limit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_exact_response(
+    vol_slices: &[&VolumeIndex],
+    candidates: &mut Vec<ScoredCandidate>,
+    omitted: usize,
+    mut total_matched_override: Option<usize>,
+    plans: &[Arc<CompiledVolumeQuery>],
+    metadata: &Metadata,
+    req: &SearchQueryRequest,
+    frecency: &FrecencyStore,
+    match_pinyin: bool,
+    my_generation: u64,
+    started: Instant,
+    offset: usize,
+    end_limit: usize,
+) -> SearchResponse {
     const FRECENCY_PRE_TRUNCATE_CAP: usize = 4_096;
     if !frecency.is_empty() && !candidates.is_empty() {
         let total_before_frecency = total_matched_override.unwrap_or(candidates.len() + omitted);
@@ -249,7 +279,7 @@ fn execute_filtered(
             candidates.truncate(FRECENCY_PRE_TRUNCATE_CAP);
             total_matched_override = Some(total_before_frecency);
         }
-        apply_frecency_boost(&vol_slices, &mut candidates, frecency);
+        apply_frecency_boost(vol_slices, candidates, frecency);
     }
 
     let total_matched = total_matched_override.unwrap_or(candidates.len() + omitted);
@@ -257,12 +287,12 @@ fn execute_filtered(
     let truncated = total_matched > take_n;
 
     sort_candidates(
-        &vol_slices,
-        &mut candidates,
+        vol_slices,
+        candidates,
         req.sort_by,
         req.sort_asc,
         take_n,
-        &metadata,
+        metadata,
     );
     let slice_start = offset.min(take_n);
     let span_opts = MatchOptions {
@@ -271,11 +301,12 @@ fn execute_filtered(
         collect_spans: true,
         optimistic_missing_meta: false,
     };
+    let mut needs_hydration = false;
     let hits = materialize_hits(
-        &vol_slices,
+        vol_slices,
         &candidates[slice_start..take_n],
-        &plans,
-        &metadata,
+        plans,
+        metadata,
         span_opts,
         &mut needs_hydration,
     );
@@ -289,7 +320,40 @@ fn execute_filtered(
         needs_hydration,
         timed_out: false,
         cancelled: false,
+        is_similar_fallback: false,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn retain_strict_metadata(
+    vol_slices: &[&VolumeIndex],
+    candidates: &mut Vec<ScoredCandidate>,
+    plans: &[Arc<CompiledVolumeQuery>],
+    metadata: &mut Metadata,
+    scan_opts: MatchOptions,
+    strict: bool,
+    abort: (&AtomicU64, u64, Option<Instant>),
+) {
+    let (generation_counter, my_generation, deadline) = abort;
+    let strict_opts = MatchOptions {
+        optimistic_missing_meta: false,
+        ..scan_opts
+    };
+    let mut scratch = MatchScratch::default();
+    let mut checked = 0usize;
+    candidates.retain(|cand| {
+        checked += 1;
+        if (checked & 63) == 0 && is_cancelled(generation_counter, my_generation, deadline) {
+            return false;
+        }
+        let vol = vol_slices[cand.vol_idx];
+        let id = cand.local_id;
+        if let Some(meta) = vol.meta_of(id) {
+            metadata.insert((cand.vol_idx, id), meta);
+        }
+        !strict
+            || eval_compiled(vol, id, &plans[cand.vol_idx], strict_opts, &mut scratch).matched
+    });
 }
 
 fn build_volume_prefilters(
@@ -493,6 +557,7 @@ fn scan_chunk(
     out: &mut Vec<ScoredCandidate>,
 ) {
     let hidden_mask = node_attr::HIDDEN | node_attr::SYSTEM;
+    let required_mask = expr.required_char_mask();
     for idx in range {
         if (idx & CANCEL_CHECK_MASK) == 0 && is_cancelled(gen_counter, my_gen, deadline) {
             return;
@@ -502,6 +567,12 @@ fn scan_chunk(
             continue;
         }
         if !show_hidden && (bits & hidden_mask) != 0 {
+            continue;
+        }
+        if required_mask != 0
+            && (bits & node_attr::NON_ASCII) == 0
+            && (vol.char_masks[idx] & required_mask) != required_mask
+        {
             continue;
         }
         let local_id = idx as u32;
@@ -796,6 +867,7 @@ fn empty_response(
         needs_hydration: false,
         timed_out,
         cancelled,
+        is_similar_fallback: false,
     }
 }
 

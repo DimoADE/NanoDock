@@ -18,21 +18,47 @@ pub mod win_shell;
 
 pub use archive::{
     ArchiveListResult, ArchiveVolumeSet, add_paths_to_archive, clear_archive_index_cache,
-    clear_archive_password, delete_archive_entries, detect_archive_volume_set, is_archive_writable,
+    clear_archive_password, create_zip_from_paths_with_pause, delete_archive_entries,
+    detect_archive_volume_set, extract_archive_with_pause, is_archive_writable,
     rename_archive_entry, set_archive_password,
 };
-pub use fs_listing::{IndexSearchProvider, list_directory_handle, list_directory_progressive};
+pub use fs_listing::content_search::{ContentSearchMatch, search_file_content};
+pub use fs_listing::dir_size_cache::{
+    DirSizeCache, MAX_DIR_SIZE_CACHE_ENTRIES, shared_dir_size_cache, volume_has_seek_penalty,
+};
+pub use fs_listing::query_dsl::{
+    CompiledQuery, QueryCompileOptions, append_search_token, extract_pinyin_initials,
+    fuzzy_score_and_spans, parse_search_tokens, remove_search_token,
+};
+pub use fs_listing::smart_folders::SmartFolderStore;
+pub use fs_listing::{
+    FolderSizeResult, IndexSearchProvider, SearchOptions, list_directory_handle,
+    list_directory_progressive, search_archive_entries, search_directory_streaming,
+    search_entries_in_memory, search_global_with_provider,
+};
 pub use model::{
     ArchivePreviewEntry, ArchiveUri, BatchRenameItem, BatchRenameRule, BrowseLocation,
-    CloudFileState, ConflictPolicy, CreatedFileIdentity, DirDeltaBatch, DirDeltaOp, DirSnapshot,
-    FileEntry, FileKind, FileTagDef, FilterSpec, KnownFolderInfo, KnownFolderKind,
-    NETWORK_LOCATION_URI, OpenWithApp, OverwrittenBackup, PortableUri, PreviewContent,
-    RemoteConnectionProfile, RemoteProtocol, RemoteUri, ShelfItem, ShellMenuItem, SiteKind,
-    SortColumn, SortOrder, SortSpec, TAG_LOCATION_PREFIX, TagColor, TerminalKind, TransferKind,
-    TransferProgress, UndoRecord, VcsFileStatus, VcsKind, VcsRepoSummary, VolumeInfo, VolumeKind,
-    classify_local_path_site, is_wsl_path, normalize_remote_path,
+    CloudFileState, ConflictPolicy, ContextMenuPinConfig, CreatedFileIdentity,
+    CustomExternalCommand, DirDeltaBatch, DirDeltaOp, DirSnapshot, FileEntry, FileHashAlgorithm,
+    FileHashProgress, FileHashResult, FileKind, FilePropertiesSummary, FileTagDef, FilterSpec,
+    FolderCompareDiffKind, FolderCompareItem, FolderCompareResult, GLOBAL_SEARCH_PREFIX,
+    KnownFolderInfo, KnownFolderKind, LockingProcessInfo, NETWORK_LOCATION_URI, OpenWithApp,
+    OverwrittenBackup, PortableUri, PreviewContent, RecycledItemRecord, RemoteConnectionProfile,
+    RemoteProtocol, RemoteUri, SMART_FOLDER_PREFIX, SearchCategoryFilter, SearchFilterToken,
+    SearchMatchSpan, SearchScope, SearchTokenKind, ShelfItem, ShellMenuItem, SiteKind,
+    SmartFolderDef, SortColumn, SortOrder, SortSpec, TAG_LOCATION_PREFIX, TagColor, TerminalKind,
+    TransferItemFailure, TransferKind, TransferProgress, UndoRecord, VcsFileStatus, VcsKind,
+    VcsRepoSummary, VolumeInfo, VolumeKind, classify_local_path_site, is_wsl_path,
+    normalize_remote_path,
 };
-pub use ops::{CancelToken, UndoStack};
+pub use ops::{
+    CancelToken, DiskConcurrencyPlan, PauseFlag, SpeedMeter, TransferMediaKind,
+    TransferRunOptions, UndoStack, apply_batch_rename, can_use_fast_recycle,
+    collect_properties_summary, compare_folders, compute_file_hash, decode_recycle_info_v2,
+    encode_recycle_info_v2, fast_copy_items, fast_permanent_delete, fast_recycle_items,
+    preview_batch_rename, probe_transfer_concurrency, restore_recycled_item,
+    validate_batch_rename_regex, verify_copied_file_bytes,
+};
 pub use portable::{PortableDeviceInfo, PortableHostClient, PortableHostConfig};
 pub use preview::{
     ArchivePreviewMetadata, load_archive_preview_metadata, load_preview, preview_entry_bytes,
@@ -51,6 +77,11 @@ pub use vfs::{
 };
 pub use watcher::DebouncedDirWatcher;
 pub use win_shell::{
-    StaShellWorker, create_symlink, invalidate_host, is_unc_server_root, parent_browse_location,
-    probe_smb_host, read_reparse_target, unc_server_name,
+    CustomCommandsStore, ElevatedOpRequest, ElevatedOpResponse, FILES_ELEVATED_FLAG,
+    FILES_SHELL_HOST_FLAG, IsolatedShellHostClient, ShellHostConfig, StaShellWorker,
+    StaWorkerStats, TaskbarProgressState, apply_shell_menu_pins_and_order, apply_taskbar_progress,
+    create_symlink, dispatch_files_elevated_cli, dispatch_files_shell_host_cli,
+    expand_command_args, invalidate_host, is_access_denied, is_sharing_or_lock_violation,
+    is_unc_server_root, matching_commands_for_entry, parent_browse_location, probe_smb_host,
+    query_locking_processes, read_reparse_target, unc_server_name, validate_acl_takeover_target,
 };

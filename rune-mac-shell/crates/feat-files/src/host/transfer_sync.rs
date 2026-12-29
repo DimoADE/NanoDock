@@ -115,12 +115,25 @@ impl FilesWindowController {
             );
         }
 
+        let verify = self.ops_v3.verify_after_copy;
+        let dest_for_retry = dest_dir.clone();
         if let Some(eng) = self.engine.as_ref() {
-            if is_move {
-                eng.move_items_async(sources, dest_dir, policy);
+            let task_id = if is_move {
+                eng.move_items_with_options_async(sources, dest_dir, policy, verify)
             } else {
-                eng.copy_items_async(sources, dest_dir, policy);
-            }
+                eng.copy_items_with_options_async(sources, dest_dir, policy, verify)
+            };
+            self.ops_v3.transfer_retry_meta.insert(
+                task_id,
+                super::ops_v3::TransferRetryMeta {
+                    kind: if is_move {
+                        shell_files::TransferKind::Move
+                    } else {
+                        shell_files::TransferKind::Copy
+                    },
+                    dest_dir: Some(dest_for_retry),
+                },
+            );
         }
     }
 

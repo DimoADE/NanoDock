@@ -25,8 +25,9 @@ use crate::pipe_io::{
     AcceptOutcome, DEFAULT_IO_POLL_MS, PipeWriter, accept_client, read_client_frame_overlapped,
 };
 use crate::security::{
-    MAX_PIPE_INSTANCES, OwnedHandle, PipeSecurityDescriptor, create_manual_reset_event,
-    create_secure_pipe_instance, signal_event,
+    MAX_PIPE_INSTANCES, OwnedHandle, PipeClientIdentity, PipeSecurityDescriptor,
+    authenticate_pipe_client, create_manual_reset_event, create_secure_pipe_instance, signal_event,
+    verify_user_profile_isolation,
 };
 use crate::volume_actor::{ServiceVolumeSource, UsnPollOutcome};
 use crate::volume_whitelist::canonical_volume_key;
@@ -115,6 +116,7 @@ struct ClientRegistryEntry {
     pipe: Arc<OwnedHandle>,
     writer: Arc<PipeWriter>,
     client_cancel: Arc<AtomicBool>,
+    owner_sid: Option<String>,
     subscriptions: HashMap<String, ActiveSubscription>,
 }
 
@@ -323,6 +325,7 @@ impl PipeServer {
                     pipe: Arc::clone(&pipe),
                     writer: Arc::clone(&writer),
                     client_cancel: Arc::clone(&client_cancel),
+                    owner_sid: None,
                     subscriptions: HashMap::new(),
                 },
             );
@@ -333,6 +336,7 @@ impl PipeServer {
             pipe,
             writer,
             client_cancel,
+            client_identity: None,
             source: Arc::clone(&self.source),
             clients: Arc::clone(&self.clients),
             stop: Arc::clone(&self.stop),
@@ -359,13 +363,14 @@ struct ClientSessionCtx {
     pipe: Arc<OwnedHandle>,
     writer: Arc<PipeWriter>,
     client_cancel: Arc<AtomicBool>,
+    client_identity: Option<PipeClientIdentity>,
     source: Arc<dyn ServiceVolumeSource>,
     clients: ClientRegistry,
     stop: Arc<AtomicBool>,
     stop_event: Arc<OwnedHandle>,
 }
 
-fn run_client_session(ctx: ClientSessionCtx, permit: ConnectionPermit) {
+fn run_client_session(mut ctx: ClientSessionCtx, permit: ConnectionPermit) {
     if let Ok(read_event) = create_manual_reset_event() {
         while !ctx.stop.load(Ordering::Acquire) && !ctx.client_cancel.load(Ordering::Acquire) {
             let frame = match read_client_frame_overlapped(
@@ -377,6 +382,22 @@ fn run_client_session(ctx: ClientSessionCtx, permit: ConnectionPermit) {
                 Ok(f) => f,
                 Err(_) => break,
             };
+            if ctx.client_identity.is_none() {
+                match authenticate_pipe_client(ctx.pipe.raw()) {
+                    Ok(identity) => {
+                        let mut reg = ctx.clients.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(entry) = reg.get_mut(&ctx.client_id) {
+                            entry.owner_sid = Some(identity.sid.clone());
+                        }
+                        drop(reg);
+                        ctx.client_identity = Some(identity);
+                    }
+                    Err(err) => {
+                        let _ = send_io_error(&ctx.writer, &err);
+                        break;
+                    }
+                }
+            }
             if dispatch_client_frame(&ctx, frame).is_err() {
                 break;
             }
@@ -425,13 +446,27 @@ fn dispatch_client_frame(ctx: &ClientSessionCtx, frame: ClientFrame) -> io::Resu
             start_usn,
         } => handle_subscribe_usn(ctx, volume_guid, journal_id, start_usn),
         ClientFrame::Unsubscribe { volume_guid } => {
-            cancel_single_subscription(&ctx.clients, ctx.client_id, &volume_guid);
+            if let Some(identity) = ctx.client_identity.as_ref() {
+                cancel_single_subscription(&ctx.clients, ctx.client_id, identity, &volume_guid);
+            }
             Ok(())
         }
     }
 }
 
 fn handle_enum_mft(ctx: &ClientSessionCtx, volume_guid: &str) -> io::Result<()> {
+    let Some(identity) = ctx.client_identity.as_ref() else {
+        return send_io_error(
+            &ctx.writer,
+            &io::Error::new(io::ErrorKind::PermissionDenied, "unauthenticated pipe client"),
+        );
+    };
+    if identity.client_pid == 0 {
+        return send_io_error(
+            &ctx.writer,
+            &io::Error::new(io::ErrorKind::PermissionDenied, "invalid client PID"),
+        );
+    }
     if let Err(err) = ctx.source.authorize_volume(volume_guid) {
         return send_io_error(&ctx.writer, &err);
     }
@@ -488,6 +523,12 @@ fn handle_subscribe_usn(
     journal_id: u64,
     start_usn: Usn,
 ) -> io::Result<()> {
+    let Some(identity) = ctx.client_identity.as_ref() else {
+        return send_io_error(
+            &ctx.writer,
+            &io::Error::new(io::ErrorKind::PermissionDenied, "unauthenticated pipe client"),
+        );
+    };
     let canonical_path = match ctx.source.authorize_volume(&volume_guid) {
         Ok(path) => path,
         Err(err) => return send_io_error(&ctx.writer, &err),
@@ -501,6 +542,12 @@ fn handle_subscribe_usn(
         let Some(entry) = reg.get_mut(&ctx.client_id) else {
             return Ok(());
         };
+        if let Some(owner_sid) = entry.owner_sid.as_deref()
+            && let Err(err) = verify_user_profile_isolation(identity, owner_sid)
+        {
+            drop(reg);
+            return send_io_error(&ctx.writer, &err);
+        }
         if let Some(prev) = entry.subscriptions.remove(&canonical_key) {
             Some(prev)
         } else if entry.subscriptions.len() >= MAX_USN_SUBSCRIPTIONS_PER_CLIENT {
@@ -613,12 +660,23 @@ fn run_usn_pump(args: UsnPumpArgs) {
     }
 }
 
-fn cancel_single_subscription(clients: &ClientRegistry, client_id: u64, volume_guid: &str) {
+fn cancel_single_subscription(
+    clients: &ClientRegistry,
+    client_id: u64,
+    identity: &PipeClientIdentity,
+    volume_guid: &str,
+) {
     let key = canonical_volume_key(volume_guid);
     let removed = {
         let mut reg = clients.lock().unwrap_or_else(|e| e.into_inner());
-        reg.get_mut(&client_id)
-            .and_then(|entry| entry.subscriptions.remove(&key))
+        reg.get_mut(&client_id).and_then(|entry| {
+            if let Some(owner_sid) = entry.owner_sid.as_deref()
+                && verify_user_profile_isolation(identity, owner_sid).is_err()
+            {
+                return None;
+            }
+            entry.subscriptions.remove(&key)
+        })
     };
     if let Some(mut sub) = removed {
         sub.cancel.store(true, Ordering::Release);

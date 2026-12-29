@@ -11,5 +11,6 @@ mod tests;
 pub use engine::SearchEngine;
 pub use types::{
     IndexBackendTier, IndexStatusSnapshot, MatchSpan, SearchCategory, SearchEngineConfig,
-    SearchHit, SearchQueryRequest, SearchResponse, SearchSortColumn, VolumeStatusEntry,
+    SearchHit, SearchQueryRequest, SearchQueryResponse, SearchResponse, SearchSortColumn,
+    VolumeStatusEntry,
 };

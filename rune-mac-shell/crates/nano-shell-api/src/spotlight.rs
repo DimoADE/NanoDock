@@ -82,21 +82,85 @@ pub trait SpotlightProvider: Send + Sync {
     fn activate(&self, hit: &SpotlightHit, ctx: &FeatureRuntimeCtx) -> Result<(), FeatureError>;
 }
 
-/// Scoped in-directory search request routed through Layer 2 (e.g. from NanoFiles to `feat-search`).
+/// Search scope requested for a [`DirectorySearchRequest`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DirectorySearchScope {
+    /// Recursive search rooted at `root_dir`.
+    #[default]
+    CurrentFolder,
+    /// Direct children of `root_dir` only (depth 1).
+    CurrentLevelOnly,
+    /// Global search across all indexed drives ("This PC").
+    GlobalAllDrives,
+}
+
+/// File category filter chip synchronized with Everything-style DSL type macros.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DirectorySearchCategory {
+    #[default]
+    All,
+    Folder,
+    Document,
+    Picture,
+    Video,
+    Audio,
+    Archive,
+    Application,
+}
+
+/// Sort column for indexed directory or global search results.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DirectorySearchSort {
+    #[default]
+    Relevance,
+    Name,
+    Path,
+    Size,
+    Modified,
+}
+
+/// UTF-8 byte offset span highlighting a matched substring inside a hit name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DirectorySearchMatchSpan {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Scoped in-directory or global search request routed through Layer 2 (e.g. from NanoFiles to `feat-search`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectorySearchRequest {
-    /// Root directory path to constrain search hits within.
+    /// Root directory path to constrain search hits within (ignored for `GlobalAllDrives`).
     pub root_dir: String,
-    /// Free-text or DSL query string entered by the user.
+    /// Free-text or Everything-style DSL query string entered by the user.
     pub query: String,
     /// Maximum number of hits to return.
     pub max_results: usize,
     /// Whether subdirectories under `root_dir` should be searched recursively.
     pub recursive: bool,
+    /// Explicit search scope (CurrentFolder / CurrentLevelOnly / GlobalAllDrives).
+    pub scope: DirectorySearchScope,
+    /// Optional top-level file category filter chip.
+    pub category: DirectorySearchCategory,
+    /// Case-sensitive matching flag.
+    pub match_case: bool,
+    /// Match against full path instead of filename only.
+    pub match_path: bool,
+    /// Interpret query as regular expression.
+    pub use_regex: bool,
+    /// Allow fuzzy subsequence scoring and similar-result fallback when exact matching yields zero hits.
+    pub fuzzy: bool,
+    /// Include hidden/system entries when `true`.
+    pub show_hidden: bool,
+    /// Result sort column.
+    pub sort_by: DirectorySearchSort,
+    /// Ascending sort direction (`false` = descending, e.g. highest relevance first).
+    pub sort_asc: bool,
+    /// Pagination offset into sorted results.
+    pub offset: usize,
 }
 
 impl DirectorySearchRequest {
-    /// Creates a new scoped [`DirectorySearchRequest`].
+    /// Creates a new scoped [`DirectorySearchRequest`] with sensible defaults.
     #[must_use]
     pub fn new(root_dir: impl Into<String>, query: impl Into<String>, max_results: usize) -> Self {
         Self {
@@ -104,6 +168,16 @@ impl DirectorySearchRequest {
             query: query.into(),
             max_results,
             recursive: true,
+            scope: DirectorySearchScope::CurrentFolder,
+            category: DirectorySearchCategory::All,
+            match_case: false,
+            match_path: false,
+            use_regex: false,
+            fuzzy: true,
+            show_hidden: false,
+            sort_by: DirectorySearchSort::Relevance,
+            sort_asc: false,
+            offset: 0,
         }
     }
 }
@@ -121,17 +195,36 @@ pub struct DirectorySearchHit {
     pub size_bytes: u64,
     /// Last modification timestamp in Unix seconds when available.
     pub modified_unix_secs: Option<u64>,
+    /// UTF-8 byte spans in `name` that matched the query for UI highlighting.
+    pub match_spans: Vec<DirectorySearchMatchSpan>,
+    /// `true` when returned via fuzzy/similar fallback after zero exact matches.
+    pub is_similar_fallback: bool,
 }
 
-/// Layer 2 contract for instant scoped directory search consumed by file managers without
-/// directly depending on a Layer 3 search feature crate.
+/// Aggregated subtree size for a direct child directory computed from the in-memory index (`SR-P2-01`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChildDirSizeSummary {
+    pub path: String,
+    pub total_bytes: u64,
+    pub file_count: usize,
+    pub dir_count: usize,
+}
+
+/// Layer 2 contract for instant scoped/global directory search and indexed folder-size aggregation
+/// consumed by file managers without directly depending on a Layer 3 search feature crate.
 pub trait DirectorySearchService: Send + Sync {
     /// Returns `true` when the underlying index is ready to answer instant queries.
     fn is_index_ready(&self) -> bool;
 
-    /// Executes a scoped directory search, returning `Ok(hits)` or `Err(FeatureError)`.
+    /// Executes a scoped or global directory search, returning `Ok(hits)` or `Err(FeatureError)`.
     fn search_directory(
         &self,
         req: &DirectorySearchRequest,
     ) -> Result<Vec<DirectorySearchHit>, FeatureError>;
+
+    /// Aggregates recursive sizes of direct child directories under `parent_dir` directly from
+    /// the in-memory index with zero disk traversal. Returns `None` when `parent_dir` is unindexed.
+    fn query_child_dir_sizes(&self, _parent_dir: &str) -> Option<Vec<ChildDirSizeSummary>> {
+        None
+    }
 }

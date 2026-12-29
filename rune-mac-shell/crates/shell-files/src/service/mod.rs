@@ -2,6 +2,8 @@
 
 mod engine;
 mod events;
+mod ops_v3;
+mod search_ops;
 mod transfers;
 mod vfs_ops;
 

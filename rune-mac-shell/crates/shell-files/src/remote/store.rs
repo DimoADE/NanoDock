@@ -352,5 +352,6 @@ pub fn list_remote_snapshot(
         is_network_path: true,
         truncated: false,
         is_partial: false,
+        is_similar_fallback: false,
     })
 }

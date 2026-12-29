@@ -30,6 +30,12 @@ fn main() {
     if let Some(code) = shell_appmgr::elevated::dispatch_elevated_worker_cli(&early_args) {
         std::process::exit(code);
     }
+    if let Some(code) = shell_files::dispatch_files_shell_host_cli(&early_args) {
+        std::process::exit(code);
+    }
+    if let Some(code) = shell_files::dispatch_files_elevated_cli(&early_args) {
+        std::process::exit(code);
+    }
     if let Some(code) = shell_app::dispatch_monitor_inspection_helper() {
         std::process::exit(code);
     }

@@ -1,4 +1,4 @@
-//! High-throughput 256 KiB streaming copy/move, permanent delete, and batch rename.
+//! High-throughput 256 KiB streaming copy/move, permanent delete, and cancellation-aware measurement.
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -14,11 +14,17 @@ use crate::model::{
 };
 
 use super::cancel::{
-    CancelToken, resolve_conflict_path, unique_keep_both_path, validate_file_name,
+    CancelToken, PauseFlag, resolve_conflict_path, unique_keep_both_path, validate_file_name,
 };
+use super::fast_copy::{
+    SpeedMeter, TransferRunOptions, is_access_denied_error, is_sharing_violation_error,
+    record_item_failure, wait_if_paused_with_progress,
+};
+use super::hash_and_compare::verify_copied_file_bytes;
 
 /// Streaming I/O copy buffer size (256 KiB) for high-throughput disk transfers.
 pub const STREAM_BUFFER_SIZE: usize = 256 * 1024;
+pub(crate) const MAX_DIR_COPY_DEPTH: usize = 64;
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -49,9 +55,8 @@ fn unique_keep_both_long(target: &Path) -> PathBuf {
     restore_display_prefix(target, unique_keep_both_path(&io_path(target)))
 }
 
-fn resolve_conflict_long(target: &Path, policy: ConflictPolicy) -> io::Result<Option<PathBuf>> {
-    Ok(resolve_conflict_path(&io_path(target), policy)?
-        .map(|resolved| restore_display_prefix(target, resolved)))
+pub(crate) fn resolve_conflict_long(target: &Path, policy: ConflictPolicy) -> io::Result<Option<PathBuf>> {
+    Ok(resolve_conflict_path(&io_path(target), policy)?.map(|r| restore_display_prefix(target, r)))
 }
 
 #[derive(Default)]
@@ -62,15 +67,19 @@ struct CopyJournal {
     overwritten: Vec<OverwrittenBackup>,
 }
 
-/// Creates a new empty file of the given type inside `parent`, automatically resolving name
-/// collisions with `unique_keep_both_path` (e.g. `新建文本文档.txt`, `新建文本文档 (2).txt`).
+struct CopyContext<'a> {
+    options: &'a TransferRunOptions,
+    cancel: &'a CancelToken,
+    buf: &'a mut [u8],
+    speed: &'a mut SpeedMeter,
+    progress: &'a mut TransferProgress,
+}
+
+/// Creates a new empty file of the given type inside `parent`, resolving collisions automatically.
 pub fn create_new_file(parent: &Path, stem: &str, extension: &str) -> io::Result<PathBuf> {
     let clean_stem = stem.trim();
     if clean_stem.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "file stem cannot be empty",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "file stem cannot be empty"));
     }
     let clean_ext = extension.trim().trim_start_matches('.');
     let file_name = if clean_ext.is_empty() {
@@ -95,22 +104,13 @@ pub fn create_new_file(parent: &Path, stem: &str, extension: &str) -> io::Result
     ))
 }
 
-// Different windows can reach the same directory through different junctions
-// or casing. Check the resolved paths on the transfer worker before any writes.
-fn validate_destination(sources: &[PathBuf], dir: &Path, policy: ConflictPolicy) -> io::Result<()> {
-    // A caller may request a new destination. Resolve the existing parent so
-    // an uncreated child of a junction is checked against its real source.
+pub(crate) fn validate_destination(sources: &[PathBuf], dir: &Path, policy: ConflictPolicy) -> io::Result<()> {
     let absolute = std::path::absolute(dir)?;
     let mut parent = absolute.as_path();
     let dest = loop {
         match fs::canonicalize(io_path(parent)) {
-            Ok(resolved) => {
-                let suffix = absolute.strip_prefix(parent).map_err(io::Error::other)?;
-                break resolved.join(suffix);
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                parent = parent.parent().ok_or(error)?;
-            }
+            Ok(resolved) => break resolved.join(absolute.strip_prefix(parent).map_err(io::Error::other)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => parent = parent.parent().ok_or(error)?,
             Err(error) => return Err(error),
         }
     };
@@ -121,9 +121,10 @@ fn validate_destination(sources: &[PathBuf], dir: &Path, policy: ConflictPolicy)
         }
         let source = fs::canonicalize(io_path(src))?;
         let recursive = dest.ancestors().any(|p| p.as_os_str().eq_ignore_ascii_case(source.as_os_str()));
-        let same_target = overwrite && src.file_name().is_some_and(|name| {
-            fs::canonicalize(io_path(&dest.join(name))).is_ok_and(|target| target == source)
-        });
+        let same_target = overwrite
+            && src.file_name().is_some_and(|name| {
+                fs::canonicalize(io_path(&dest.join(name))).is_ok_and(|target| target == source)
+            });
         if recursive || same_target {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "destination overlaps source"));
         }
@@ -132,73 +133,86 @@ fn validate_destination(sources: &[PathBuf], dir: &Path, policy: ConflictPolicy)
 }
 
 /// Copies files and directories into `dest_dir` using 256 KiB streaming buffers.
-///
-/// New files are written into a same-volume staging file before atomic commit so cancellation
-/// or mid-transfer I/O errors never truncate or destroy an existing destination. Preexisting
-/// overwritten files are backed up for lossless undo, and merged directories only record newly
-/// created subdirectories.
-pub fn copy_items<F>(
+pub fn copy_items<F: FnMut(TransferProgress)>(
     task_id: u64,
     sources: &[PathBuf],
     dest_dir: &Path,
     policy: ConflictPolicy,
     cancel: &CancelToken,
+    on_progress: F,
+) -> io::Result<UndoRecord> {
+    let options = TransferRunOptions {
+        policy,
+        pause: PauseFlag::new(),
+        verify_after_copy: false,
+    };
+    copy_items_with_options(task_id, sources, dest_dir, &options, cancel, on_progress)
+}
+
+/// Copies files and directories into `dest_dir` with speed/ETA metering, cooperative pause,
+/// optional post-copy byte verification, and failure/elevation reporting (`OP-P0-03`).
+pub fn copy_items_with_options<F: FnMut(TransferProgress)>(
+    task_id: u64,
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    options: &TransferRunOptions,
+    cancel: &CancelToken,
     mut on_progress: F,
-) -> io::Result<UndoRecord>
-where
-    F: FnMut(TransferProgress),
-{
-    validate_destination(sources, dest_dir, policy)?;
-    let (items_total, bytes_total) = measure_sources(sources);
+) -> io::Result<UndoRecord> {
+    validate_destination(sources, dest_dir, options.policy)?;
+    let (items_total, bytes_total) = match measure_sources(sources, cancel) {
+        Ok(totals) => totals,
+        Err(err) => {
+            let mut p = TransferProgress::started(task_id, TransferKind::Copy, sources.len(), 0);
+            p.dest_dir = Some(dest_dir.to_path_buf());
+            p.verify_after_copy = options.verify_after_copy;
+            p.cancelled = cancel.is_cancelled() || err.kind() == io::ErrorKind::Interrupted;
+            p.failed_or_skipped = true;
+            p.finished = true;
+            on_progress(p);
+            return Err(err);
+        }
+    };
+
     let mut progress = TransferProgress::started(task_id, TransferKind::Copy, items_total, bytes_total);
     progress.dest_dir = Some(dest_dir.to_path_buf());
+    progress.verify_after_copy = options.verify_after_copy;
     on_progress(progress.clone());
 
     let mut buf = vec![0u8; STREAM_BUFFER_SIZE];
+    let mut speed = SpeedMeter::new();
+    speed.record(0);
     let mut journal = CopyJournal::default();
     let mut created_paths = Vec::with_capacity(sources.len());
 
     for src in sources {
-        if cancel.is_cancelled() {
-            progress.cancelled = true;
-            progress.failed_or_skipped = true;
-            progress.created_paths = created_paths;
-            progress.finished = true;
-            on_progress(progress);
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "copy cancelled"));
+        if wait_if_paused_with_progress(&options.pause, cancel, &mut speed, &mut progress, &mut on_progress) {
+            return abort_transfer(&mut progress, created_paths, "copy cancelled", &mut on_progress);
         }
         let Some(name) = src.file_name() else {
             progress.failed_or_skipped = true;
             continue;
         };
-        let desired = dest_dir.join(name);
-        let Some(dest) = resolve_conflict_long(&desired, policy)? else {
+        let Some(dest) = resolve_conflict_long(&dest_dir.join(name), options.policy)? else {
             progress.failed_or_skipped = true;
             continue;
         };
 
         let existed_before = path_exists(&dest);
-        if path_is_dir(src) {
-            copy_dir_recursive(
-                src,
-                &dest,
-                policy,
-                cancel,
-                &mut buf,
-                &mut progress,
-                &mut on_progress,
-                Some(&mut journal),
-            )?;
+        let mut ctx = CopyContext {
+            options,
+            cancel,
+            buf: &mut buf,
+            speed: &mut speed,
+            progress: &mut progress,
+        };
+        let res = if path_is_dir(src) {
+            copy_dir_recursive(src, &dest, &mut ctx, &mut on_progress, Some(&mut journal))
         } else {
-            copy_file_stream(
-                src,
-                &dest,
-                cancel,
-                &mut buf,
-                &mut progress,
-                &mut on_progress,
-                Some(&mut journal),
-            )?;
+            copy_file_stream(src, &dest, &mut ctx, &mut on_progress, Some(&mut journal))
+        };
+        if let Err(err) = res {
+            return fail_or_cancel_transfer(src, err, &mut progress, created_paths, &mut on_progress);
         }
         created_paths.push(dest.clone());
         if !existed_before {
@@ -206,6 +220,8 @@ where
         }
     }
 
+    speed.record(progress.bytes_done);
+    speed.apply_to_progress(&mut progress);
     progress.created_paths = created_paths;
     progress.finished = true;
     on_progress(progress);
@@ -217,42 +233,50 @@ where
     })
 }
 
-/// Moves files and directories into `dest_dir`, using O(1) `fs::rename` on same-volume moves
-/// and falling back to staged 256 KiB streaming copy + commit + source removal strictly on
-/// confirmed cross-device errors.
-///
-/// Defers recursive source size measurement so same-volume renames remain strictly O(1), and
-/// preserves any existing destination until the replacement has been safely committed.
-pub fn move_items<F>(
+/// Moves files and directories into `dest_dir`, using O(1) rename on same-volume moves.
+pub fn move_items<F: FnMut(TransferProgress)>(
     task_id: u64,
     sources: &[PathBuf],
     dest_dir: &Path,
     policy: ConflictPolicy,
     cancel: &CancelToken,
+    on_progress: F,
+) -> io::Result<UndoRecord> {
+    let options = TransferRunOptions {
+        policy,
+        pause: PauseFlag::new(),
+        verify_after_copy: false,
+    };
+    move_items_with_options(task_id, sources, dest_dir, &options, cancel, on_progress)
+}
+
+/// Moves files and directories into `dest_dir` with cooperative pause, speed/ETA metering,
+/// optional cross-volume verification, and failure/elevation reporting (`OP-P0-03`).
+pub fn move_items_with_options<F: FnMut(TransferProgress)>(
+    task_id: u64,
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    options: &TransferRunOptions,
+    cancel: &CancelToken,
     mut on_progress: F,
-) -> io::Result<UndoRecord>
-where
-    F: FnMut(TransferProgress),
-{
-    validate_destination(sources, dest_dir, policy)?;
+) -> io::Result<UndoRecord> {
+    validate_destination(sources, dest_dir, options.policy)?;
     let mut progress = TransferProgress::started(task_id, TransferKind::Move, sources.len(), 0);
     progress.source_dirs = collect_unique_parents(sources);
     progress.dest_dir = Some(dest_dir.to_path_buf());
+    progress.verify_after_copy = options.verify_after_copy;
     on_progress(progress.clone());
 
     let mut copy_buf: Option<Vec<u8>> = None;
+    let mut speed = SpeedMeter::new();
+    speed.record(0);
     let mut pairs = Vec::with_capacity(sources.len());
     let mut created_paths = Vec::with_capacity(sources.len());
     let mut overwritten = Vec::new();
 
     for src in sources {
-        if cancel.is_cancelled() {
-            progress.cancelled = true;
-            progress.failed_or_skipped = true;
-            progress.created_paths = created_paths;
-            progress.finished = true;
-            on_progress(progress);
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "move cancelled"));
+        if wait_if_paused_with_progress(&options.pause, cancel, &mut speed, &mut progress, &mut on_progress) {
+            return abort_transfer(&mut progress, created_paths, "move cancelled", &mut on_progress);
         }
         let Some(name) = src.file_name() else {
             progress.failed_or_skipped = true;
@@ -263,7 +287,7 @@ where
             progress.failed_or_skipped = true;
             continue;
         }
-        let Some(dest) = resolve_conflict_long(&desired, policy)? else {
+        let Some(dest) = resolve_conflict_long(&desired, options.policy)? else {
             progress.failed_or_skipped = true;
             continue;
         };
@@ -272,27 +296,72 @@ where
         }
 
         progress.current_item = name.to_string_lossy().into_owned();
-        let overwrite_existing = policy == ConflictPolicy::Overwrite && path_exists(&dest);
-        if let Some(backup) = move_single_item(
+        let overwrite_existing = options.policy == ConflictPolicy::Overwrite && path_exists(&dest);
+        match move_single_item(
             src,
             &dest,
             overwrite_existing,
-            policy,
+            options,
             cancel,
             &mut copy_buf,
+            &mut speed,
             &mut progress,
             &mut on_progress,
-        )? {
-            overwritten.push(backup);
+        ) {
+            Ok(Some(backup)) => overwritten.push(backup),
+            Ok(None) => {}
+            Err(err) => {
+                return fail_or_cancel_transfer(src, err, &mut progress, created_paths, &mut on_progress);
+            }
         }
         created_paths.push(dest.clone());
         pairs.push((src.clone(), dest));
     }
 
+    speed.record(progress.bytes_done);
+    speed.apply_to_progress(&mut progress);
     progress.created_paths = created_paths;
     progress.finished = true;
     on_progress(progress);
     Ok(UndoRecord::Move { pairs, overwritten })
+}
+
+fn abort_transfer<F: FnMut(TransferProgress), T>(
+    progress: &mut TransferProgress,
+    created_paths: Vec<PathBuf>,
+    msg: &str,
+    on_progress: &mut F,
+) -> io::Result<T> {
+    progress.cancelled = true;
+    progress.failed_or_skipped = true;
+    progress.paused = false;
+    progress.created_paths = created_paths;
+    progress.finished = true;
+    on_progress(progress.clone());
+    Err(io::Error::new(io::ErrorKind::Interrupted, msg))
+}
+
+fn fail_or_cancel_transfer<F: FnMut(TransferProgress), T>(
+    src: &Path,
+    err: io::Error,
+    progress: &mut TransferProgress,
+    created_paths: Vec<PathBuf>,
+    on_progress: &mut F,
+) -> io::Result<T> {
+    if err.kind() == io::ErrorKind::Interrupted {
+        return abort_transfer(progress, created_paths, "transfer cancelled", on_progress);
+    }
+    if is_access_denied_error(&err) || is_sharing_violation_error(&err) {
+        record_item_failure(progress, src, &err);
+    } else {
+        progress.failed_or_skipped = true;
+    }
+    progress.error = Some(err.to_string());
+    progress.paused = false;
+    progress.created_paths = created_paths;
+    progress.finished = true;
+    on_progress(progress.clone());
+    Err(err)
 }
 
 fn collect_unique_parents(paths: &[PathBuf]) -> Vec<PathBuf> {
@@ -302,11 +371,7 @@ fn collect_unique_parents(paths: &[PathBuf]) -> Vec<PathBuf> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            let key = parent
-                .to_string_lossy()
-                .replace('/', "\\")
-                .trim_end_matches('\\')
-                .to_ascii_lowercase();
+            let key = parent.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
             if seen.insert(key) {
                 out.push(parent.to_path_buf());
             }
@@ -316,15 +381,12 @@ fn collect_unique_parents(paths: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// Permanently deletes the provided files or directories (bypassing Recycle Bin).
-pub fn permanent_delete<F>(
+pub fn permanent_delete<F: FnMut(TransferProgress)>(
     task_id: u64,
     paths: &[PathBuf],
     cancel: &CancelToken,
     mut on_progress: F,
-) -> io::Result<usize>
-where
-    F: FnMut(TransferProgress),
-{
+) -> io::Result<usize> {
     let mut progress = TransferProgress::started(task_id, TransferKind::PermanentDelete, paths.len(), 0);
     on_progress(progress.clone());
 
@@ -336,10 +398,7 @@ where
             on_progress(progress);
             return Err(io::Error::new(io::ErrorKind::Interrupted, "delete cancelled"));
         }
-        progress.current_item = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        progress.current_item = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         remove_path(path)?;
         removed += 1;
         progress.items_done = removed;
@@ -352,44 +411,36 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn move_single_item<F>(
+fn move_single_item<F: FnMut(TransferProgress)>(
     src: &Path,
     dest: &Path,
     overwrite_existing: bool,
-    policy: ConflictPolicy,
+    options: &TransferRunOptions,
     cancel: &CancelToken,
     copy_buf: &mut Option<Vec<u8>>,
+    speed: &mut SpeedMeter,
     progress: &mut TransferProgress,
     on_progress: &mut F,
-) -> io::Result<Option<OverwrittenBackup>>
-where
-    F: FnMut(TransferProgress),
-{
+) -> io::Result<Option<OverwrittenBackup>> {
     if overwrite_existing {
         let staged_old = unique_sibling_path(dest, "old")?;
         fs::rename(io_path(dest), io_path(&staged_old))?;
         match fs::rename(io_path(src), io_path(dest)) {
             Ok(()) => {
-                let backup_path = relocate_backup_to_undo_store(&staged_old);
-                let (replaced_len, replaced_modified_nanos) =
-                    capture_file_identity(dest).unwrap_or((0, None));
+                let backup = relocate_backup_to_undo_store(&staged_old);
+                let (replaced_len, replaced_modified_nanos) = capture_file_identity(dest).unwrap_or((0, None));
                 progress.items_done += 1;
                 on_progress(progress.clone());
                 return Ok(Some(OverwrittenBackup {
                     target: dest.to_path_buf(),
-                    backup: backup_path,
+                    backup,
                     replaced_len,
                     replaced_modified_nanos,
                 }));
             }
             Err(err) => {
-                // Immediately restore the original destination before inspecting the error.
                 if let Err(rb_err) = fs::rename(io_path(&staged_old), io_path(dest)) {
-                    eprintln!(
-                        "[shell-files::transfer] rollback staged_old {} -> {}: {rb_err}",
-                        staged_old.display(),
-                        dest.display()
-                    );
+                    eprintln!("[shell-files::transfer] rollback {} -> {}: {rb_err}", staged_old.display(), dest.display());
                 }
                 if !is_cross_device_error(&err) {
                     return Err(err);
@@ -408,48 +459,28 @@ where
         }
     }
 
-    // Confirmed cross-device move: stage the complete copy on the target volume first so
-    // cancellation or I/O errors leave both the source and any existing destination untouched.
-    let (cnt, sz) = measure_single(src);
-    progress.items_total = progress
-        .items_total
-        .saturating_sub(1)
-        .saturating_add(cnt.max(1));
+    let (cnt, sz) = measure_single(src, cancel)?;
+    progress.items_total = progress.items_total.saturating_sub(1).saturating_add(cnt.max(1));
     progress.bytes_total = progress.bytes_total.saturating_add(sz);
     on_progress(progress.clone());
 
     let buf = copy_buf.get_or_insert_with(|| vec![0u8; STREAM_BUFFER_SIZE]);
-    cross_volume_move_with_staging(
-        src,
-        dest,
-        overwrite_existing,
-        policy,
-        cancel,
-        buf,
-        progress,
-        on_progress,
-    )
+    let mut ctx = CopyContext { options, cancel, buf, speed, progress };
+    cross_volume_move_with_staging(src, dest, overwrite_existing, &mut ctx, on_progress)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn cross_volume_move_with_staging<F>(
+fn cross_volume_move_with_staging<F: FnMut(TransferProgress)>(
     src: &Path,
     dest: &Path,
     overwrite_existing: bool,
-    policy: ConflictPolicy,
-    cancel: &CancelToken,
-    buf: &mut [u8],
-    progress: &mut TransferProgress,
+    ctx: &mut CopyContext<'_>,
     on_progress: &mut F,
-) -> io::Result<Option<OverwrittenBackup>>
-where
-    F: FnMut(TransferProgress),
-{
+) -> io::Result<Option<OverwrittenBackup>> {
     let staged_new = unique_sibling_path(dest, "move")?;
     let copy_res = if path_is_dir(src) {
-        copy_dir_recursive(src, &staged_new, policy, cancel, buf, progress, on_progress, None)
+        copy_dir_recursive(src, &staged_new, ctx, on_progress, None)
     } else {
-        copy_file_stream(src, &staged_new, cancel, buf, progress, on_progress, None)
+        copy_file_stream(src, &staged_new, ctx, on_progress, None)
     };
     if let Err(err) = copy_res {
         let _ = remove_path(&staged_new);
@@ -471,83 +502,47 @@ where
         if let Some(old) = staged_old
             && let Err(rb_err) = fs::rename(io_path(&old), io_path(dest))
         {
-            eprintln!(
-                "[shell-files::transfer] rollback staged_old {} -> {}: {rb_err}",
-                old.display(),
-                dest.display()
-            );
+            eprintln!("[shell-files::transfer] rollback {} -> {}: {rb_err}", old.display(), dest.display());
         }
         let _ = remove_path(&staged_new);
         return Err(err);
     }
 
-    // Only remove source after the target has been atomically committed. If source removal fails
-    // (e.g. locked source file), roll back the target so neither source nor original dest is lost.
     if let Err(err) = remove_path(src) {
         let _ = remove_path(dest);
         if let Some(old) = staged_old
             && let Err(rb_err) = fs::rename(io_path(&old), io_path(dest))
         {
-            eprintln!(
-                "[shell-files::transfer] rollback after source removal fail {} -> {}: {rb_err}",
-                old.display(),
-                dest.display()
-            );
+            eprintln!("[shell-files::transfer] rollback after src rm {} -> {}: {rb_err}", old.display(), dest.display());
         }
         return Err(err);
     }
 
     Ok(staged_old.map(|old| {
-        let backup_path = relocate_backup_to_undo_store(&old);
-        let (replaced_len, replaced_modified_nanos) =
-            capture_file_identity(dest).unwrap_or((0, None));
-        OverwrittenBackup {
-            target: dest.to_path_buf(),
-            backup: backup_path,
-            replaced_len,
-            replaced_modified_nanos,
-        }
+        let backup = relocate_backup_to_undo_store(&old);
+        let (replaced_len, replaced_modified_nanos) = capture_file_identity(dest).unwrap_or((0, None));
+        OverwrittenBackup { target: dest.to_path_buf(), backup, replaced_len, replaced_modified_nanos }
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn copy_dir_recursive<F>(
+fn copy_dir_recursive<F: FnMut(TransferProgress)>(
     src: &Path,
     dest: &Path,
-    policy: ConflictPolicy,
-    cancel: &CancelToken,
-    buf: &mut [u8],
-    progress: &mut TransferProgress,
+    ctx: &mut CopyContext<'_>,
     on_progress: &mut F,
     journal: Option<&mut CopyJournal>,
-) -> io::Result<()>
-where
-    F: FnMut(TransferProgress),
-{
-    copy_dir_recursive_depth(
-        src,
-        dest,
-        policy,
-        cancel,
-        buf,
-        progress,
-        on_progress,
-        journal,
-        0,
-    )
+) -> io::Result<()> {
+    copy_dir_recursive_depth(src, dest, ctx, on_progress, journal, 0)
 }
 
-const MAX_DIR_COPY_DEPTH: usize = 64;
-
-fn is_reparse_or_symlink_meta(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_or_symlink_meta(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        if (meta.file_attributes() & 0x0400) != 0 {
             return true;
         }
     }
@@ -558,21 +553,14 @@ fn is_symlink_or_reparse_dir(path: &Path) -> bool {
     fs::symlink_metadata(io_path(path)).is_ok_and(|meta| is_reparse_or_symlink_meta(&meta))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn copy_dir_recursive_depth<F>(
+fn copy_dir_recursive_depth<F: FnMut(TransferProgress)>(
     src: &Path,
     dest: &Path,
-    policy: ConflictPolicy,
-    cancel: &CancelToken,
-    buf: &mut [u8],
-    progress: &mut TransferProgress,
+    ctx: &mut CopyContext<'_>,
     on_progress: &mut F,
     mut journal: Option<&mut CopyJournal>,
     depth: usize,
-) -> io::Result<()>
-where
-    F: FnMut(TransferProgress),
-{
+) -> io::Result<()> {
     if depth > MAX_DIR_COPY_DEPTH {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -591,20 +579,13 @@ where
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!(
-                "refusing cyclic copy of `{}` into descendant `{}`",
-                src.display(),
-                dest.display()
-            ),
+            format!("refusing cyclic copy of `{}` into descendant `{}`", src.display(), dest.display()),
         ));
     }
     if let Ok(meta) = fs::symlink_metadata(io_path(dest)) {
         if !meta.is_dir() {
-            if policy != ConflictPolicy::Overwrite {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("destination exists as a file: {}", dest.display()),
-                ));
+            if ctx.options.policy != ConflictPolicy::Overwrite {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("destination exists as a file: {}", dest.display())));
             }
             let backup = stage_overwrite_backup(dest)?;
             if let Err(err) = fs::create_dir(io_path(dest)) {
@@ -613,15 +594,9 @@ where
             }
             if let Some(j) = journal.as_deref_mut() {
                 j.created_dirs.push(dest.to_path_buf());
-                j.overwritten.push(OverwrittenBackup {
-                    target: dest.to_path_buf(),
-                    backup,
-                    replaced_len: 0,
-                    replaced_modified_nanos: None,
-                });
+                j.overwritten.push(OverwrittenBackup { target: dest.to_path_buf(), backup, replaced_len: 0, replaced_modified_nanos: None });
             }
         }
-        // Existing directory: merge contents without recording `dest` in `created_dirs`.
     } else if let Some(j) = journal.as_deref_mut() {
         create_dir_all_tracking(dest, &mut j.created_dirs)?;
     } else {
@@ -629,55 +604,31 @@ where
     }
 
     for entry in fs::read_dir(io_path(src))? {
-        if cancel.is_cancelled() {
+        if wait_if_paused_with_progress(&ctx.options.pause, ctx.cancel, ctx.speed, ctx.progress, on_progress) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "copy cancelled"));
         }
         let entry = entry?;
         let child_name = entry.file_name();
         let child_src = src.join(&child_name);
-        let desired = dest.join(&child_name);
-        let Some(child_dest) = resolve_conflict_long(&desired, policy)? else {
+        let Some(child_dest) = resolve_conflict_long(&dest.join(&child_name), ctx.options.policy)? else {
             continue;
         };
         if path_is_dir(&child_src) {
-            copy_dir_recursive_depth(
-                &child_src,
-                &child_dest,
-                policy,
-                cancel,
-                buf,
-                progress,
-                on_progress,
-                journal.as_deref_mut(),
-                depth + 1,
-            )?;
+            copy_dir_recursive_depth(&child_src, &child_dest, ctx, on_progress, journal.as_deref_mut(), depth + 1)?;
         } else {
-            copy_file_stream(
-                &child_src,
-                &child_dest,
-                cancel,
-                buf,
-                progress,
-                on_progress,
-                journal.as_deref_mut(),
-            )?;
+            copy_file_stream(&child_src, &child_dest, ctx, on_progress, journal.as_deref_mut())?;
         }
     }
     Ok(())
 }
 
-fn copy_file_stream<F>(
+fn copy_file_stream<F: FnMut(TransferProgress)>(
     src: &Path,
     dest: &Path,
-    cancel: &CancelToken,
-    buf: &mut [u8],
-    progress: &mut TransferProgress,
+    ctx: &mut CopyContext<'_>,
     on_progress: &mut F,
     mut journal: Option<&mut CopyJournal>,
-) -> io::Result<()>
-where
-    F: FnMut(TransferProgress),
-{
+) -> io::Result<()> {
     if let Some(parent) = dest.parent() {
         if let Some(j) = journal.as_deref_mut() {
             create_dir_all_tracking(parent, &mut j.created_dirs)?;
@@ -685,28 +636,26 @@ where
             fs::create_dir_all(io_path(parent))?;
         }
     }
-    progress.current_item = src
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    ctx.progress.current_item = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 
     let mut reader = File::open(io_path(src))?;
     let (staging_path, mut writer) = create_staging_file_next_to(dest)?;
     let stream_res: io::Result<()> = (|| {
         loop {
-            if cancel.is_cancelled() {
+            if wait_if_paused_with_progress(&ctx.options.pause, ctx.cancel, ctx.speed, ctx.progress, on_progress) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "copy cancelled"));
             }
-            let n = reader.read(buf)?;
+            let n = reader.read(ctx.buf)?;
             if n == 0 {
                 break;
             }
-            writer.write_all(&buf[..n])?;
-            progress.bytes_done = progress.bytes_done.saturating_add(n as u64);
-            on_progress(progress.clone());
+            writer.write_all(&ctx.buf[..n])?;
+            ctx.progress.bytes_done = ctx.progress.bytes_done.saturating_add(n as u64);
+            ctx.speed.record(ctx.progress.bytes_done);
+            ctx.speed.apply_to_progress(ctx.progress);
+            on_progress(ctx.progress.clone());
         }
-        writer.flush()?;
-        Ok(())
+        writer.flush()
     })();
     drop(writer);
     if let Err(err) = stream_res {
@@ -714,49 +663,58 @@ where
         return Err(err);
     }
 
-    let existed = path_exists(dest);
-    if existed {
-        let backup = match stage_overwrite_backup(dest) {
-            Ok(b) => b,
+    if ctx.options.verify_after_copy {
+        match verify_copied_file_bytes(src, &staging_path, ctx.cancel) {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = fs::remove_file(io_path(&staging_path));
+                return Err(io::Error::other(format!("post-copy byte verification mismatch: {}", dest.display())));
+            }
             Err(err) => {
                 let _ = fs::remove_file(io_path(&staging_path));
                 return Err(err);
             }
+        }
+    }
+
+    commit_staged_copy(&staging_path, dest, journal)?;
+    ctx.progress.items_done += 1;
+    ctx.speed.record(ctx.progress.bytes_done);
+    ctx.speed.apply_to_progress(ctx.progress);
+    on_progress(ctx.progress.clone());
+    Ok(())
+}
+
+fn commit_staged_copy(staging_path: &Path, dest: &Path, journal: Option<&mut CopyJournal>) -> io::Result<()> {
+    if path_exists(dest) {
+        let backup = match stage_overwrite_backup(dest) {
+            Ok(b) => b,
+            Err(err) => {
+                let _ = fs::remove_file(io_path(staging_path));
+                return Err(err);
+            }
         };
-        if let Err(err) = fs::rename(io_path(&staging_path), io_path(dest)) {
+        if let Err(err) = fs::rename(io_path(staging_path), io_path(dest)) {
             let _ = restore_backup_best_effort(&backup, dest);
-            let _ = fs::remove_file(io_path(&staging_path));
+            let _ = fs::remove_file(io_path(staging_path));
             return Err(err);
         }
         if let Some(j) = journal {
-            let (replaced_len, replaced_modified_nanos) =
-                capture_file_identity(dest).unwrap_or((0, None));
-            j.overwritten.push(OverwrittenBackup {
-                target: dest.to_path_buf(),
-                backup,
-                replaced_len,
-                replaced_modified_nanos,
-            });
+            let (replaced_len, replaced_modified_nanos) = capture_file_identity(dest).unwrap_or((0, None));
+            j.overwritten.push(OverwrittenBackup { target: dest.to_path_buf(), backup, replaced_len, replaced_modified_nanos });
         } else {
             let _ = remove_path(&backup);
         }
     } else {
-        if let Err(err) = fs::rename(io_path(&staging_path), io_path(dest)) {
-            let _ = fs::remove_file(io_path(&staging_path));
+        if let Err(err) = fs::rename(io_path(staging_path), io_path(dest)) {
+            let _ = fs::remove_file(io_path(staging_path));
             return Err(err);
         }
         if let Some(j) = journal {
             let (len, modified_nanos) = capture_file_identity(dest).unwrap_or((0, None));
-            j.created_files.push(CreatedFileIdentity {
-                path: dest.to_path_buf(),
-                len,
-                modified_nanos,
-            });
+            j.created_files.push(CreatedFileIdentity { path: dest.to_path_buf(), len, modified_nanos });
         }
     }
-
-    progress.items_done += 1;
-    on_progress(progress.clone());
     Ok(())
 }
 
@@ -777,15 +735,11 @@ pub(crate) fn is_cross_device_error(err: &io::Error) -> bool {
 
 pub(crate) fn capture_file_identity(path: &Path) -> io::Result<(u64, Option<u128>)> {
     let meta = fs::symlink_metadata(io_path(path))?;
-    let modified_nanos = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos());
+    let modified_nanos = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos());
     Ok((meta.len(), modified_nanos))
 }
 
-fn create_dir_all_tracking(dir: &Path, created_dirs: &mut Vec<PathBuf>) -> io::Result<()> {
+pub(crate) fn create_dir_all_tracking(dir: &Path, created_dirs: &mut Vec<PathBuf>) -> io::Result<()> {
     if dir.as_os_str().is_empty() || path_exists(dir) {
         return Ok(());
     }
@@ -818,10 +772,7 @@ fn unique_sibling_path(dest: &Path, tag: &str) -> io::Result<PathBuf> {
             return Ok(candidate);
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        format!("unable to allocate staging path under {}", parent.display()),
-    ))
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("unable to allocate staging path under {}", parent.display())))
 }
 
 fn create_staging_file_next_to(dest: &Path) -> io::Result<(PathBuf, File)> {
@@ -836,20 +787,12 @@ fn create_staging_file_next_to(dest: &Path) -> io::Result<(PathBuf, File)> {
             Err(err) => return Err(err),
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        format!("unable to allocate staging file under {}", parent.display()),
-    ))
-}
-
-fn undo_backup_dir() -> io::Result<PathBuf> {
-    let dir = std::env::temp_dir().join("nanofiles-undo-backups");
-    fs::create_dir_all(io_path(&dir))?;
-    Ok(dir)
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("unable to allocate staging file under {}", parent.display())))
 }
 
 fn allocate_undo_backup_path() -> io::Result<PathBuf> {
-    let dir = undo_backup_dir()?;
+    let dir = std::env::temp_dir().join("nanofiles-undo-backups");
+    fs::create_dir_all(io_path(&dir))?;
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -858,13 +801,10 @@ fn allocate_undo_backup_path() -> io::Result<PathBuf> {
             return Ok(candidate);
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "unable to allocate undo backup path",
-    ))
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "unable to allocate undo backup path"))
 }
 
-fn stage_overwrite_backup(dest: &Path) -> io::Result<PathBuf> {
+pub(crate) fn stage_overwrite_backup(dest: &Path) -> io::Result<PathBuf> {
     if let Ok(backup_in_temp) = allocate_undo_backup_path() {
         match fs::rename(io_path(dest), io_path(&backup_in_temp)) {
             Ok(()) => return Ok(backup_in_temp),
@@ -893,17 +833,12 @@ pub(crate) fn restore_backup_best_effort(backup: &Path, target: &Path) -> io::Re
             let meta = fs::symlink_metadata(io_path(backup))?;
             if meta.is_dir() {
                 let mut buf = vec![0u8; STREAM_BUFFER_SIZE];
+                let mut speed = SpeedMeter::new();
                 let mut progress = TransferProgress::started(0, TransferKind::Copy, 1, 0);
-                copy_dir_recursive(
-                    backup,
-                    target,
-                    ConflictPolicy::Overwrite,
-                    &CancelToken::new(),
-                    &mut buf,
-                    &mut progress,
-                    &mut |_| {},
-                    None,
-                )?;
+                let opts = TransferRunOptions { policy: ConflictPolicy::Overwrite, pause: PauseFlag::new(), verify_after_copy: false };
+                let cancel = CancelToken::new();
+                let mut ctx = CopyContext { options: &opts, cancel: &cancel, buf: &mut buf, speed: &mut speed, progress: &mut progress };
+                copy_dir_recursive(backup, target, &mut ctx, &mut |_| {}, None)?;
                 let _ = fs::remove_dir_all(io_path(backup));
             } else {
                 fs::copy(io_path(backup), io_path(target))?;
@@ -915,40 +850,48 @@ pub(crate) fn restore_backup_best_effort(backup: &Path, target: &Path) -> io::Re
     }
 }
 
-fn measure_sources(sources: &[PathBuf]) -> (usize, u64) {
+pub(crate) fn measure_sources(sources: &[PathBuf], cancel: &CancelToken) -> io::Result<(usize, u64)> {
     let mut count = 0usize;
     let mut bytes = 0u64;
     for src in sources {
-        let (c, b) = measure_single(src);
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "measure cancelled"));
+        }
+        let (c, b) = measure_single(src, cancel)?;
         count += c;
         bytes = bytes.saturating_add(b);
     }
-    (count, bytes)
+    Ok((count, bytes))
 }
 
-fn measure_single(path: &Path) -> (usize, u64) {
+fn measure_single(path: &Path, cancel: &CancelToken) -> io::Result<(usize, u64)> {
+    if cancel.is_cancelled() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "measure cancelled"));
+    }
     let root = io_path(path);
     let Ok(meta) = fs::symlink_metadata(&root) else {
-        return (0, 0);
+        return Ok((0, 0));
     };
     if is_reparse_or_symlink_meta(&meta) {
-        return (1, 0);
+        return Ok((1, 0));
     }
     if !meta.is_dir() {
-        return (1, meta.len());
+        return Ok((1, meta.len()));
     }
     let mut count = 0usize;
     let mut bytes = 0u64;
     let mut stack = vec![(root, 0usize)];
     while let Some((dir, depth)) = stack.pop() {
-        let Ok(iter) = fs::read_dir(&dir) else {
-            continue;
-        };
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "measure cancelled"));
+        }
+        let Ok(iter) = fs::read_dir(&dir) else { continue };
         for entry in iter.flatten() {
+            if cancel.is_cancelled() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "measure cancelled"));
+            }
             let child = entry.path();
-            let Ok(m) = fs::symlink_metadata(&child) else {
-                continue;
-            };
+            let Ok(m) = fs::symlink_metadata(&child) else { continue };
             if is_reparse_or_symlink_meta(&m) {
                 count += 1;
             } else if m.is_dir() {
@@ -961,13 +904,20 @@ fn measure_single(path: &Path) -> (usize, u64) {
             }
         }
     }
-    (count.max(1), bytes)
+    Ok((count.max(1), bytes))
 }
 
 fn remove_path(path: &Path) -> io::Result<()> {
     let target = io_path(path);
     let meta = fs::symlink_metadata(&target)?;
-    if meta.is_dir() {
+    #[cfg(windows)]
+    let is_dir_attr = {
+        use std::os::windows::fs::MetadataExt;
+        (meta.file_attributes() & 0x10) != 0
+    };
+    #[cfg(not(windows))]
+    let is_dir_attr = meta.is_dir();
+    if is_dir_attr {
         if is_reparse_or_symlink_meta(&meta) {
             fs::remove_dir(&target)
         } else {

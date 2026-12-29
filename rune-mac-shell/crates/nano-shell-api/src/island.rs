@@ -189,3 +189,161 @@ pub trait IslandCardPlugin: Send + Sync {
     /// Renders the expanded card Rune view, or `None` when no expanded view is provided.
     fn render_expanded(&self, ctx: &IslandRenderCtx) -> Option<El>;
 }
+
+// ---------------------------------------------------------------------------
+// Shared DropShelf <-> NanoIsland bidirectional sync contract (OP-P2-03)
+// ---------------------------------------------------------------------------
+
+/// Identifies which NanoDock surface originated a shared shelf mutation to prevent feedback loops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SharedShelfOrigin {
+    NanoFiles,
+    NanoIsland,
+}
+
+/// Lightweight cross-feature file entry synchronized between NanoFiles Drop Shelf and NanoIsland.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedShelfItem {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub size_bytes: Option<u64>,
+}
+
+/// Snapshot emitted by [`SharedShelfHub`] whenever either side mutates staged files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedShelfSnapshot {
+    pub revision: u64,
+    pub origin: SharedShelfOrigin,
+    pub items: Vec<SharedShelfItem>,
+}
+
+/// Callback invoked whenever [`SharedShelfHub`] publishes a new shelf revision.
+pub type SharedShelfListener = std::sync::Arc<dyn Fn(&SharedShelfSnapshot) + Send + Sync + 'static>;
+
+/// Lock-safe, process-wide Layer 2 synchronization hub linking NanoFiles `DropShelf` and
+/// NanoIsland `ShelfService` without coupling Tier 1 / Tier 3 crates directly (`OP-P2-03`).
+#[derive(Default)]
+pub struct SharedShelfHub {
+    state: std::sync::RwLock<SharedShelfState>,
+}
+
+#[derive(Default)]
+struct SharedShelfState {
+    revision: u64,
+    last_origin: Option<SharedShelfOrigin>,
+    items: Vec<SharedShelfItem>,
+    listeners: Vec<(u64, SharedShelfListener)>,
+    next_listener_id: u64,
+}
+
+impl SharedShelfHub {
+    /// Creates an empty [`SharedShelfHub`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replaces the shared shelf list from `origin`, deduplicating by case-insensitive path key,
+    /// and notifies all registered listeners outside the lock.
+    pub fn replace_items(&self, origin: SharedShelfOrigin, items: Vec<SharedShelfItem>) -> u64 {
+        let mut deduped = Vec::with_capacity(items.len());
+        let mut seen = std::collections::HashSet::with_capacity(items.len());
+        for item in items {
+            let key = item.path.trim().to_ascii_lowercase();
+            if !key.is_empty() && seen.insert(key) {
+                deduped.push(item);
+            }
+        }
+        let (snap, listeners) = {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.items == deduped {
+                return guard.revision;
+            }
+            guard.revision = guard.revision.saturating_add(1);
+            guard.last_origin = Some(origin);
+            guard.items = deduped;
+            let snap = SharedShelfSnapshot {
+                revision: guard.revision,
+                origin,
+                items: guard.items.clone(),
+            };
+            let listeners: Vec<SharedShelfListener> =
+                guard.listeners.iter().map(|(_, cb)| std::sync::Arc::clone(cb)).collect();
+            (snap, listeners)
+        };
+        for cb in listeners {
+            cb(&snap);
+        }
+        snap.revision
+    }
+
+    /// Appends `items` into the shared shelf (deduplicating by case-insensitive path) and notifies listeners.
+    pub fn push_items(&self, origin: SharedShelfOrigin, items: Vec<SharedShelfItem>) -> u64 {
+        let mut merged = self.snapshot().items;
+        merged.extend(items);
+        self.replace_items(origin, merged)
+    }
+
+    /// Removes a single path from the shared shelf and notifies listeners when present.
+    pub fn remove_path(&self, origin: SharedShelfOrigin, path: &str) -> u64 {
+        let target = path.trim().to_ascii_lowercase();
+        let filtered: Vec<SharedShelfItem> = self
+            .snapshot()
+            .items
+            .into_iter()
+            .filter(|i| i.path.trim().to_ascii_lowercase() != target)
+            .collect();
+        self.replace_items(origin, filtered)
+    }
+
+    /// Clears all shared shelf items.
+    pub fn clear(&self, origin: SharedShelfOrigin) -> u64 {
+        self.replace_items(origin, Vec::new())
+    }
+
+    /// Returns the latest snapshot of staged shelf items.
+    #[must_use]
+    pub fn snapshot(&self) -> SharedShelfSnapshot {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        SharedShelfSnapshot {
+            revision: guard.revision,
+            origin: guard.last_origin.unwrap_or(SharedShelfOrigin::NanoFiles),
+            items: guard.items.clone(),
+        }
+    }
+
+    /// Registers a change listener and returns its subscription token.
+    pub fn subscribe(&self, listener: SharedShelfListener) -> u64 {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.next_listener_id = guard.next_listener_id.saturating_add(1);
+        let id = guard.next_listener_id;
+        guard.listeners.push((id, listener));
+        id
+    }
+
+    /// Unregisters a previously subscribed listener token.
+    pub fn unsubscribe(&self, token: u64) {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.listeners.retain(|(id, _)| *id != token);
+    }
+}
+
+/// Returns the process-wide shared [`SharedShelfHub`] bridging NanoFiles and NanoIsland.
+#[must_use]
+pub fn global_shared_shelf_hub() -> &'static SharedShelfHub {
+    static HUB: std::sync::OnceLock<SharedShelfHub> = std::sync::OnceLock::new();
+    HUB.get_or_init(SharedShelfHub::new)
+}

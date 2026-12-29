@@ -248,6 +248,7 @@ where
             is_network_path: self.is_network,
             truncated: false,
             is_partial: true,
+            is_similar_fallback: false,
         });
     }
 
@@ -263,6 +264,7 @@ where
             is_network_path: self.is_network,
             truncated: false,
             is_partial: false,
+            is_similar_fallback: false,
         };
         if let Some(mut cb) = self.on_chunk {
             cb(snapshot.clone());

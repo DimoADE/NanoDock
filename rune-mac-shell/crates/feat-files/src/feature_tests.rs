@@ -312,6 +312,8 @@ fn files_bridge_routes_archive_and_directory_search_via_layer2_contracts() {
             is_dir: false,
             size_bytes: 4096,
             modified_unix_secs: Some(1_735_689_600),
+            match_spans: Vec::new(),
+            is_similar_fallback: false,
         }],
     });
     let bridge = Arc::new(RecordingBridge::new(Some(search_svc)));

@@ -366,6 +366,7 @@ pub fn list_directory(
         is_network_path: network,
         truncated: false,
         is_partial: false,
+        is_similar_fallback: false,
     })
 }
 

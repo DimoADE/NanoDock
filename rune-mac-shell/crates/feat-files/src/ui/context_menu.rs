@@ -113,7 +113,12 @@ pub fn build_context_menu_overlay(
         // Windows supplies extension commands asynchronously. Keep the core rows anchored
         // under the pointer and let the extra rows scroll inside the remaining viewport.
         let menu = populate_item_context_menu(base, pane, ctx, state, s);
-        (append_system_extensions(menu, ctx, s), 15, 5)
+        let menu = append_system_extensions(menu, ctx, s);
+        (
+            super::context_menu_fs::append_op_v3_footer_menu_entries(menu, ctx, state, s),
+            15,
+            5,
+        )
     };
 
     let origin = clamp_menu_origin(ctx.x_dip, ctx.y_dip, win_w, win_h, item_count, sep_count);
@@ -381,6 +386,8 @@ fn populate_item_context_menu(
     };
     let menu =
         super::context_menu_fs::append_fs_v2_item_menu_entries(menu, pane, ctx, state, s);
+    let menu =
+        super::context_menu_fs::append_op_v3_item_menu_entries(menu, pane, ctx, state, s);
     let single_lower = single_path.to_ascii_lowercase();
     let is_archive_target = !multi
         && !is_folder

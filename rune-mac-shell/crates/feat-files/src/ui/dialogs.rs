@@ -1,16 +1,25 @@
 //! Modal dialogs and sheets (`ConfirmDelete`, `Conflict`, `BatchRename`, `NewFolder`)
 //! mounted in `DualPlaneOverlayHost`.
 
+use std::path::PathBuf;
+
 use macos_kit::MacTheme;
 use macos_kit::controls::{ButtonRole, CheckState, MacButton, MacCheckbox};
 use macos_kit::icons::MacIcon;
 use macos_kit::overlays::{AlertAction, AlertLayout, MacAlert, MacSheet};
-use rune::{El, Key, KeyEvent, TextEdit, TextStyle, Tx, col, row, spacer, text, text_input};
+use rune::{
+    El, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer, text, text_input,
+};
 
+use shell_files::BatchRenameRule;
+use shell_files::ops::{preview_batch_rename, validate_batch_rename_regex};
 use shell_ui::colors::FilesColors;
 use shell_ui::i18n::files::{FilesStrings, files_strings};
 
-use super::model::{FilesAction, FilesDialogAction, FilesFileOpAction, FilesNavAction, FilesSelectionAction, FilesDialogState};
+use super::model::{
+    BatchRenamePreviewRow, FilesAction, FilesDialogAction, FilesDialogState, FilesFileOpAction,
+    FilesNavAction, FilesSelectionAction,
+};
 use super::state::NanoFilesState;
 
 /// Builds the active modal dialog (`ConfirmDelete`, `Conflict`, `BatchRename`, `NewFolder`).
@@ -57,13 +66,45 @@ pub fn build_dialog_overlay(
         FilesDialogState::Conflict {
             source_name,
             dest_path,
-        } => Some(build_conflict_alert(source_name, dest_path, s, theme, colors)),
+            source_size,
+            source_modified,
+            dest_size,
+            dest_modified,
+            remaining_conflicts,
+            apply_to_all,
+        } => Some(super::dialogs_fs::build_conflict_alert(
+            super::dialogs_fs::ConflictAlertProps {
+                source_name,
+                dest_path,
+                source_size,
+                source_modified,
+                dest_size,
+                dest_modified,
+                remaining_conflicts: *remaining_conflicts,
+                apply_to_all: *apply_to_all,
+            },
+            s,
+            theme,
+            colors,
+        )),
         FilesDialogState::BatchRename {
-            paths, start_index, ..
+            paths,
+            case_sensitive,
+            use_regex,
+            preserve_extension,
+            regex_error,
+            preview_rows,
+            ..
         } => Some(build_batch_rename_sheet(
             state,
-            paths,
-            *start_index,
+            BatchRenameViewProps {
+                paths,
+                case_sensitive: *case_sensitive,
+                use_regex: *use_regex,
+                preserve_extension: *preserve_extension,
+                regex_error: regex_error.as_deref(),
+                preview_rows,
+            },
             s,
             theme,
             colors,
@@ -104,6 +145,11 @@ pub fn build_dialog_overlay(
                 s,
                 theme,
                 colors,
+            ))
+        }
+        FilesDialogState::SaveSmartFolder { query, .. } => {
+            Some(super::dialogs_fs::build_save_smart_folder_sheet(
+                state, query, s, theme, colors,
             ))
         }
     }
@@ -187,73 +233,105 @@ fn build_delete_alert(
         .child(alert)
 }
 
-fn build_conflict_alert(
-    source_name: &str,
-    dest_path: &str,
-    s: &FilesStrings,
-    theme: &MacTheme,
-    colors: &FilesColors,
-) -> El {
-    let body = format!("{}\n{source_name}\n{dest_path}", s.dlg_conflict_body);
-    let alert = MacAlert::new(s.dlg_conflict_title, body)
-        .key("nanofiles-conflict-alert")
-        .key_prefix("nf-conf")
-        .icon(&MacIcon::EXCLAMATION_TRIANGLE)
-        .layout(AlertLayout::Stacked)
-        .action(
-            AlertAction::primary(s.dlg_conflict_keep_both).on_press(|st: &mut NanoFilesState| {
-                st.dialog = FilesDialogState::None;
-                st.dispatch(FilesAction::Dialog(FilesDialogAction::ResolveConflict(2)));
-            }),
-        )
-        .action(
-            AlertAction::destructive(s.dlg_conflict_replace).on_press(|st: &mut NanoFilesState| {
-                st.dialog = FilesDialogState::None;
-                st.dispatch(FilesAction::Dialog(FilesDialogAction::ResolveConflict(0)));
-            }),
-        )
-        .action(
-            AlertAction::cancel(s.dlg_conflict_skip).on_press(|st: &mut NanoFilesState| {
-                st.dialog = FilesDialogState::None;
-                st.dispatch(FilesAction::Dialog(FilesDialogAction::ResolveConflict(1)));
-            }),
-        )
-        .build(theme);
+/// Recomputes live batch-rename preview rows and regex validation inside `state.dialog`.
+pub fn recompute_batch_rename_preview(state: &mut NanoFilesState) {
+    let start_index = state
+        .batch_start_index_edit
+        .text
+        .trim()
+        .parse::<u32>()
+        .unwrap_or(1)
+        .max(1);
+    let zero_pad_width = state
+        .batch_zero_pad_edit
+        .text
+        .trim()
+        .parse::<u8>()
+        .unwrap_or(0)
+        .min(12);
+    let prefix = state.batch_prefix_edit.text.clone();
+    let suffix = state.batch_suffix_edit.text.clone();
+    let find = state.batch_find_edit.text.clone();
+    let replace = state.batch_replace_edit.text.clone();
+    let sequence_template = state.batch_template_edit.text.clone();
 
-    col().key("nanofiles-conflict-scrim")
-        .w_full()
-        .h_full()
-        .fill(colors.modal_scrim)
-        .center()
-        .child(alert)
+    let FilesDialogState::BatchRename {
+        paths,
+        prefix: d_prefix,
+        suffix: d_suffix,
+        find: d_find,
+        replace: d_replace,
+        sequence_template: d_template,
+        start_index: d_start,
+        zero_pad_width: d_pad,
+        case_sensitive,
+        use_regex,
+        preserve_extension,
+        regex_error,
+        preview_rows,
+    } = &mut state.dialog
+    else {
+        return;
+    };
+
+    *d_prefix = prefix.clone();
+    *d_suffix = suffix.clone();
+    *d_find = find.clone();
+    *d_replace = replace.clone();
+    *d_template = sequence_template.clone();
+    *d_start = start_index;
+    *d_pad = zero_pad_width;
+
+    *regex_error = if *use_regex && !find.is_empty() {
+        validate_batch_rename_regex(&find, *case_sensitive).err()
+    } else {
+        None
+    };
+
+    let rule = BatchRenameRule {
+        prefix,
+        suffix,
+        find,
+        replace,
+        case_sensitive: *case_sensitive,
+        sequence_template: (!sequence_template.is_empty()).then_some(sequence_template),
+        start_index: start_index as usize,
+        zero_pad_width: usize::from(zero_pad_width),
+        use_regex: *use_regex,
+        preserve_extension: *preserve_extension,
+    };
+    let pbufs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    *preview_rows = preview_batch_rename(&pbufs, &rule)
+        .into_iter()
+        .map(|item| BatchRenamePreviewRow {
+            original: item
+                .original
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            target: item.new_name,
+            changed: item.changed,
+            collision: item.collision,
+        })
+        .collect();
 }
 
-fn build_batch_rename_sheet(
-    state: &NanoFilesState,
-    paths: &[String],
-    start_index: u32,
+struct BatchRenameViewProps<'a> {
+    paths: &'a [String],
+    case_sensitive: bool,
+    use_regex: bool,
+    preserve_extension: bool,
+    regex_error: Option<&'a str>,
+    preview_rows: &'a [BatchRenamePreviewRow],
+}
+
+fn build_batch_rename_footer(
+    submit_paths: Vec<String>,
+    disabled: bool,
     s: &FilesStrings,
     theme: &MacTheme,
-    colors: &FilesColors,
 ) -> El {
-    let palette = theme.palette();
-    let sample_src = paths
-        .first()
-        .and_then(|p| p.rsplit(['\\', '/']).next())
-        .unwrap_or("file.txt");
-    let find_str = state.batch_find_edit.text.as_str();
-    let replaced = if find_str.is_empty() {
-        sample_src.to_owned()
-    } else {
-        sample_src.replace(find_str, state.batch_replace_edit.text.as_str())
-    };
-    let preview_name = format!(
-        "{}{replaced}{}",
-        state.batch_prefix_edit.text, state.batch_suffix_edit.text
-    );
-
-    let submit_paths = paths.to_vec();
-    let footer = row()
+    row()
         .w_full()
         .gap(8.0)
         .center_y()
@@ -273,85 +351,146 @@ fn build_batch_rename_sheet(
                 .key("nanofiles-br-apply")
                 .role(ButtonRole::Prominent)
                 .default_button(true)
+                .disabled(disabled)
                 .on_press(move |st: &mut NanoFilesState| {
-                    let action = FilesAction::FileOp(FilesFileOpAction::SubmitBatchRename {
-                        paths: submit_paths.clone(),
-                        prefix: st.batch_prefix_edit.text.clone(),
-                        suffix: st.batch_suffix_edit.text.clone(),
-                        find: st.batch_find_edit.text.clone(),
-                        replace: st.batch_replace_edit.text.clone(),
+                    recompute_batch_rename_preview(st);
+                    if let FilesDialogState::BatchRename {
+                        prefix,
+                        suffix,
+                        find,
+                        replace,
+                        sequence_template,
                         start_index,
-                    });
-                    st.dialog = FilesDialogState::None;
-                    st.dispatch(action);
+                        zero_pad_width,
+                        case_sensitive,
+                        use_regex,
+                        preserve_extension,
+                        regex_error,
+                        preview_rows,
+                        ..
+                    } = &st.dialog
+                    {
+                        if regex_error.is_some() || preview_rows.iter().any(|r| r.collision) {
+                            return;
+                        }
+                        let action = FilesAction::FileOp(FilesFileOpAction::SubmitBatchRename {
+                            paths: submit_paths.clone(),
+                            prefix: prefix.clone(),
+                            suffix: suffix.clone(),
+                            find: find.clone(),
+                            replace: replace.clone(),
+                            sequence_template: sequence_template.clone(),
+                            start_index: *start_index,
+                            zero_pad_width: *zero_pad_width,
+                            case_sensitive: *case_sensitive,
+                            use_regex: *use_regex,
+                            preserve_extension: *preserve_extension,
+                        });
+                        st.dialog = FilesDialogState::None;
+                        st.dispatch(action);
+                    }
                 })
                 .build(theme),
-        );
+        )
+}
 
-    let form = col()
+fn build_batch_rename_toggles(
+    props: &BatchRenameViewProps<'_>,
+    s: &FilesStrings,
+    theme: &MacTheme,
+) -> El {
+    row()
+        .w_full()
+        .gap(12.0)
+        .wrap()
+        .center_y()
+        .child(
+            MacCheckbox::new(if props.case_sensitive { CheckState::Checked } else { CheckState::Unchecked })
+                .key("nanofiles-br-case")
+                .label(s.search_opt_case)
+                .on_toggle(|st: &mut NanoFilesState| {
+                    if let FilesDialogState::BatchRename { case_sensitive, .. } = &mut st.dialog {
+                        *case_sensitive = !*case_sensitive;
+                    }
+                    recompute_batch_rename_preview(st);
+                })
+                .build(theme),
+        )
+        .child(
+            MacCheckbox::new(if props.use_regex { CheckState::Checked } else { CheckState::Unchecked })
+                .key("nanofiles-br-regex")
+                .label(s.batch_regex)
+                .on_toggle(|st: &mut NanoFilesState| {
+                    if let FilesDialogState::BatchRename { use_regex, .. } = &mut st.dialog {
+                        *use_regex = !*use_regex;
+                    }
+                    recompute_batch_rename_preview(st);
+                })
+                .build(theme),
+        )
+        .child(
+            MacCheckbox::new(if props.preserve_extension { CheckState::Checked } else { CheckState::Unchecked })
+                .key("nanofiles-br-preserve-ext")
+                .label(s.batch_preserve_ext)
+                .on_toggle(|st: &mut NanoFilesState| {
+                    if let FilesDialogState::BatchRename { preserve_extension, .. } = &mut st.dialog {
+                        *preserve_extension = !*preserve_extension;
+                    }
+                    recompute_batch_rename_preview(st);
+                })
+                .build(theme),
+        )
+}
+
+fn build_batch_rename_sheet(
+    state: &NanoFilesState,
+    props: BatchRenameViewProps<'_>,
+    s: &FilesStrings,
+    theme: &MacTheme,
+    colors: &FilesColors,
+) -> El {
+    let disabled = props.preview_rows.iter().any(|r| r.collision) || props.regex_error.is_some();
+    let footer = build_batch_rename_footer(props.paths.to_vec(), disabled, s, theme);
+    let toggles = build_batch_rename_toggles(&props, s, theme);
+
+    let mut form = col()
         .w_full()
         .px(20.0)
-        .gap(10.0)
-        .child(sheet_field_row(
-            "br-prefix",
-            s.dlg_prefix,
-            &state.batch_prefix_edit,
-            |st| &mut st.batch_prefix_edit,
-            theme,
-            colors,
-        ))
-        .child(sheet_field_row(
-            "br-suffix",
-            s.dlg_suffix,
-            &state.batch_suffix_edit,
-            |st| &mut st.batch_suffix_edit,
-            theme,
-            colors,
-        ))
-        .child(sheet_field_row(
-            "br-find",
-            s.dlg_find,
-            &state.batch_find_edit,
-            |st| &mut st.batch_find_edit,
-            theme,
-            colors,
-        ))
-        .child(sheet_field_row(
-            "br-replace",
-            s.dlg_replace,
-            &state.batch_replace_edit,
-            |st| &mut st.batch_replace_edit,
-            theme,
-            colors,
-        ))
+        .gap(8.0)
+        .child(batch_field_row("br-prefix", s.dlg_prefix, &state.batch_prefix_edit, |st| &mut st.batch_prefix_edit, theme, colors))
+        .child(batch_field_row("br-suffix", s.dlg_suffix, &state.batch_suffix_edit, |st| &mut st.batch_suffix_edit, theme, colors))
+        .child(batch_field_row("br-find", s.dlg_find, &state.batch_find_edit, |st| &mut st.batch_find_edit, theme, colors))
+        .child(batch_field_row("br-replace", s.dlg_replace, &state.batch_replace_edit, |st| &mut st.batch_replace_edit, theme, colors))
+        .child(batch_field_row("br-template", s.batch_template_label, &state.batch_template_edit, |st| &mut st.batch_template_edit, theme, colors))
         .child(
             row()
                 .w_full()
-                .px(10.0)
-                .py(8.0)
-                .radius(8.0)
-                .fill(colors.quick_look_code_bg)
-                .gap(8.0)
-                .child(
-                    text(format!("{}:", s.dlg_preview))
-                        .font(TextStyle::new(11.5, 550.0))
-                        .color(palette.label_secondary),
-                )
-                .child(
-                    text(preview_name)
-                        .font(TextStyle::new(12.0, 500.0))
-                        .color(palette.label_primary)
-                        .truncate()
-                        .grow(1.0)
-                        .shrink(),
-                ),
+                .gap(10.0)
+                .child(batch_field_row("br-start", s.batch_start_index, &state.batch_start_index_edit, |st| &mut st.batch_start_index_edit, theme, colors))
+                .child(batch_field_row("br-pad", s.batch_zero_pad, &state.batch_zero_pad_edit, |st| &mut st.batch_zero_pad_edit, theme, colors)),
+        )
+        .child(toggles);
+
+    if let Some(err) = props.regex_error {
+        form = form.child(
+            row()
+                .key("nanofiles-br-regex-err")
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .radius(6.0)
+                .fill(colors.hash_mismatch_bg)
+                .child(text(err).font(TextStyle::new(11.0, 520.0)).color(colors.hash_mismatch_fg).truncate()),
         );
+    }
+
+    form = form.child(build_batch_preview_table(props.preview_rows, s, theme, colors));
 
     let sheet = MacSheet::new()
         .key("nanofiles-batch-rename-sheet")
         .title(s.dlg_batch_rename_title)
         .subtitle(s.dlg_batch_rename_subtitle)
-        .width(420.0)
+        .width(520.0)
         .no_shadow_margin()
         .child(form)
         .footer(footer)
@@ -375,6 +514,165 @@ fn build_batch_rename_sheet(
                 .no_window_drag()
                 .on_background_press(|_: &mut NanoFilesState| {})
                 .child(sheet),
+        )
+}
+
+fn build_batch_preview_table(
+    rows: &[BatchRenamePreviewRow],
+    s: &FilesStrings,
+    theme: &MacTheme,
+    colors: &FilesColors,
+) -> El {
+    let palette = theme.palette();
+    let mut body = col().w_full().gap(4.0).padding(6.0);
+    for (idx, item) in rows.iter().enumerate() {
+        let row_bg = if item.collision {
+            colors.hash_mismatch_bg
+        } else {
+            rune::Color::TRANSPARENT
+        };
+        let target_fg = if item.collision {
+            colors.hash_mismatch_fg
+        } else if item.changed {
+            theme.accent_color()
+        } else {
+            palette.label_secondary
+        };
+        let mut r = row()
+            .key(format!("nanofiles-br-prev-{idx}"))
+            .w_full()
+            .px(6.0)
+            .py(3.0)
+            .gap(8.0)
+            .radius(5.0)
+            .center_y()
+            .fill(row_bg)
+            .child(
+                text(&item.original)
+                    .font(TextStyle::new(11.0, 440.0))
+                    .color(palette.label_secondary)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink(),
+            )
+            .child(text("→").font(TextStyle::new(11.0, 500.0)).color(palette.label_tertiary))
+            .child(
+                text(&item.target)
+                    .font(TextStyle::new(11.0, if item.changed || item.collision { 580.0 } else { 440.0 }))
+                    .color(target_fg)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink(),
+            );
+        if item.collision {
+            r = r.child(
+                row()
+                    .h(16.0)
+                    .px(5.0)
+                    .radius(4.0)
+                    .center()
+                    .fill(colors.toast_error_border)
+                    .child(
+                        text(s.batch_collision_badge)
+                            .font(TextStyle::new(9.5, 620.0))
+                            .color(colors.hash_mismatch_fg),
+                    ),
+            );
+        }
+        body = body.child(r);
+    }
+
+    col()
+        .key("nanofiles-br-preview-table")
+        .w_full()
+        .radius(8.0)
+        .fill(colors.quick_look_code_bg)
+        .border(theme.hairline_dip(), colors.props_card_border)
+        .child(
+            row()
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .gap(8.0)
+                .child(
+                    text(s.batch_preview_original)
+                        .font(TextStyle::new(10.5, 600.0))
+                        .color(palette.label_secondary)
+                        .grow(1.0)
+                        .shrink(),
+                )
+                .child(
+                    text(s.batch_preview_target)
+                        .font(TextStyle::new(10.5, 600.0))
+                        .color(palette.label_secondary)
+                        .grow(1.0)
+                        .shrink(),
+                ),
+        )
+        .child(el().w_full().h(theme.hairline_dip()).fill(colors.hairline).a11y_hidden())
+        .child(
+            col()
+                .w_full()
+                .max_h(144.0)
+                .scroll(ScrollSpec::default())
+                .child(body),
+        )
+}
+
+fn batch_field_row(
+    key: &'static str,
+    label: &'static str,
+    edit: &TextEdit,
+    lens: fn(&mut NanoFilesState) -> &mut TextEdit,
+    theme: &MacTheme,
+    colors: &FilesColors,
+) -> El {
+    let palette = theme.palette();
+    row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(label)
+                .w(72.0)
+                .font(TextStyle::new(11.5, 500.0))
+                .color(palette.label_secondary),
+        )
+        .child(
+            row()
+                .grow(1.0)
+                .shrink()
+                .h(25.0)
+                .px(8.0)
+                .radius(6.0)
+                .center_y()
+                .fill(colors.input_well_bg)
+                .border(1.0, colors.input_well_border)
+                .child(
+                    text_input(edit, TextStyle::new(12.0, 440.0))
+                        .key(key)
+                        .label(label)
+                        .single_line()
+                        .grow(1.0)
+                        .shrink()
+                        .color(palette.label_primary)
+                        .on_edit(lens)
+                        .on_input_change(|st: &mut NanoFilesState, _tx: &mut Tx| {
+                            recompute_batch_rename_preview(st);
+                        })
+                        .on_input_key(|st: &mut NanoFilesState, ev: &KeyEvent, tx: &mut Tx| {
+                            if ev.key == Key::Escape {
+                                st.dialog = FilesDialogState::None;
+                                st.dispatch(FilesAction::Dialog(FilesDialogAction::Cancel));
+                                tx.focus("nanofiles-root", false);
+                                true
+                            } else {
+                                false
+                            }
+                        }),
+                ),
         )
 }
 

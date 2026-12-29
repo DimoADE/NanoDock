@@ -11,15 +11,17 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::archive::{ArchiveListResult, Codepage, list_archive_dir_checked};
+use crate::fs_listing::dir_size_cache::shared_dir_size_cache;
+use crate::fs_listing::smart_folders::SmartFolderStore;
 use crate::fs_listing::{
-    IndexSearchProvider, SearchOptions, calculate_folder_size, is_network_path,
-    list_directory_progressive, search_directory_with_provider,
+    IndexSearchProvider, SearchOptions, is_network_path, list_directory_progressive,
+    search_directory_streaming,
 };
 use crate::model::{
     ArchiveUri, BrowseLocation, DirDeltaOp, DirSnapshot, FileEntry, FileKind, FilterSpec,
-    PortableUri, RemoteUri, SortSpec,
+    PortableUri, RemoteUri, SearchScope, SortSpec,
 };
-use crate::ops::{CancelToken, UndoStack};
+use crate::ops::{CancelToken, PauseFlag, UndoStack};
 use crate::portable::PortableHostClient;
 use crate::preview::load_preview;
 use crate::remote::{
@@ -33,11 +35,17 @@ use crate::win_shell::net_probe::{
     DEFAULT_PROBE_TIMEOUT, extract_unc_host, global_net_probe, probe_smb_host,
 };
 use crate::win_shell::{
-    StaShellWorker, detect_onedrive_paths, enumerate_known_folders, enumerate_volumes,
-    read_reparse_target,
+    CustomCommandsStore, IsolatedShellHostClient, StaShellWorker, detect_onedrive_paths,
+    enumerate_known_folders, enumerate_volumes, read_reparse_target,
 };
 
 use super::events::{FilesEvent, FilesWakeCallback};
+use super::ops_v3::{
+    TransferQueue, create_isolated_shell_host, load_custom_commands_store, load_undo_stack,
+};
+use super::search_ops::{
+    invalidate_dir_size_cache_for_event, load_smart_folder_store, run_global_search_checked,
+};
 use super::vfs_ops::{apply_tags_from_store, has_enclosing_vcs_repo, run_vcs_scan_for_dir};
 
 struct PreviewSlotState {
@@ -166,7 +174,13 @@ pub struct FilesEngine {
     pub(super) active_list_cancel: Option<CancelToken>,
     pub(super) active_search_cancel: Option<CancelToken>,
     pub(super) task_cancels: Arc<Mutex<HashMap<u64, CancelToken>>>,
+    pub(super) task_pauses: Arc<Mutex<HashMap<u64, PauseFlag>>>,
+    pub(super) hash_cancels: Arc<Mutex<HashMap<u64, CancelToken>>>,
+    pub(super) transfer_queue: TransferQueue,
     pub(super) undo_stack: Arc<Mutex<UndoStack>>,
+    pub(super) undo_store_path: Option<PathBuf>,
+    pub(super) custom_commands: Arc<Mutex<CustomCommandsStore>>,
+    pub(super) shell_host: Arc<IsolatedShellHostClient>,
     pub(super) shelf: DropShelf,
     pub(super) watcher: DebouncedDirWatcher,
     pub(super) sta_worker: Arc<StaShellWorker>,
@@ -174,6 +188,7 @@ pub struct FilesEngine {
     pub(super) remote_credentials: Arc<Mutex<Arc<dyn RemoteCredentialStore>>>,
     pub(super) portable_client: Arc<PortableHostClient>,
     pub(super) tag_store: Arc<Mutex<TagStore>>,
+    pub(super) smart_folders: Arc<Mutex<SmartFolderStore>>,
     pub(super) vcs_throttle: Arc<Mutex<VcsThrottle>>,
     pub(super) event_tx: mpsc::Sender<FilesEvent>,
     pub(super) event_rx: mpsc::Receiver<FilesEvent>,
@@ -227,6 +242,10 @@ impl FilesEngine {
         tags.set_cloud_roots(cloud_roots);
 
         let tag_store = Arc::new(Mutex::new(tags));
+        let smart_folders = Arc::new(Mutex::new(load_smart_folder_store(&data_dir)));
+        let custom_commands = Arc::new(Mutex::new(load_custom_commands_store(&data_dir)));
+        let (loaded_undo, undo_path) = load_undo_stack(&data_dir);
+        let shell_host = create_isolated_shell_host();
         let remote_profiles = Arc::new(Mutex::new(remote_store));
         let default_creds: Arc<dyn RemoteCredentialStore> = Arc::new(MemoryCredentialStore::new());
         let remote_credentials = Arc::new(Mutex::new(default_creds));
@@ -277,7 +296,13 @@ impl FilesEngine {
             active_list_cancel: None,
             active_search_cancel: None,
             task_cancels: Arc::new(Mutex::new(HashMap::new())),
-            undo_stack: Arc::new(Mutex::new(UndoStack::new())),
+            task_pauses: Arc::new(Mutex::new(HashMap::new())),
+            hash_cancels: Arc::new(Mutex::new(HashMap::new())),
+            transfer_queue: TransferQueue::new(),
+            undo_stack: Arc::new(Mutex::new(loaded_undo)),
+            undo_store_path: Some(undo_path),
+            custom_commands,
+            shell_host,
             shelf: DropShelf::new(),
             watcher,
             sta_worker,
@@ -285,6 +310,7 @@ impl FilesEngine {
             remote_credentials,
             portable_client,
             tag_store,
+            smart_folders,
             vcs_throttle,
             event_tx,
             event_rx,
@@ -441,7 +467,8 @@ impl FilesEngine {
             | BrowseLocation::Remote(_)
             | BrowseLocation::Portable(_)
             | BrowseLocation::TagFilter { .. }
-            | BrowseLocation::SearchResults { .. } => {
+            | BrowseLocation::SearchResults { .. }
+            | BrowseLocation::GlobalSearch { .. } => {
                 self.watcher.stop();
             }
         }
@@ -463,46 +490,9 @@ impl FilesEngine {
         self.watcher.set_extra_dirs(dirs);
     }
 
-    /// Launches an asynchronous cancellable subdirectory search.
+    /// Launches an asynchronous cancellable streaming subdirectory search (`SR-P1-02`).
     pub fn search(&mut self, root: PathBuf, options: SearchOptions) -> u64 {
-        self.cancel_search();
-        let generation = self.search_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let cancel = CancelToken::new();
-        self.active_search_cancel = Some(cancel.clone());
-
-        let gen_counter = Arc::clone(&self.search_generation);
-        let tx = self.event_tx.clone();
-        let wake = self.wake_cb.clone();
-        let provider = self.index_provider.clone();
-        let tag_store = Arc::clone(&self.tag_store);
-        self.worker_pool.submit(move || {
-            let res = search_directory_with_provider(
-                &root,
-                &options,
-                generation,
-                &cancel,
-                provider.as_deref(),
-            );
-            if gen_counter.load(Ordering::Acquire) != generation {
-                return;
-            }
-            match res {
-                Ok(mut snapshot) => {
-                    apply_tags_from_store(&tag_store, &mut snapshot.entries);
-                    emit(&tx, &wake, FilesEvent::SearchCompleted(snapshot));
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                Err(err) => emit(
-                    &tx,
-                    &wake,
-                    FilesEvent::SearchError {
-                        generation,
-                        error: err.to_string(),
-                    },
-                ),
-            }
-        });
-        generation
+        self.search_streaming(root, options)
     }
 
     /// Cancels any active asynchronous search.
@@ -512,14 +502,17 @@ impl FilesEngine {
         }
     }
 
-    /// Computes folder size asynchronously on a background thread and emits `FolderSizeComputed`.
+    /// Computes folder size asynchronously on a background thread (via the shared volume-scoped
+    /// LRU cache) and emits `FolderSizeComputed`.
     pub fn request_folder_size(&self, path: PathBuf) -> CancelToken {
         let cancel = CancelToken::new();
         let worker_cancel = cancel.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake_cb.clone();
         self.worker_pool.submit(move || {
-            if let Ok(result) = calculate_folder_size(&path, &worker_cancel) {
+            if let Ok(result) =
+                shared_dir_size_cache().calculate_folder_size_cached(&path, &worker_cancel)
+            {
                 emit(&tx, &wake, FilesEvent::FolderSizeComputed(result));
             }
         });
@@ -582,6 +575,22 @@ impl FilesEngine {
 impl Drop for FilesEngine {
     fn drop(&mut self) {
         self.stop_watching();
+        if let Ok(map) = self.task_cancels.lock() {
+            for tok in map.values() {
+                tok.cancel();
+            }
+        }
+        if let Ok(map) = self.task_pauses.lock() {
+            for flag in map.values() {
+                flag.resume();
+            }
+        }
+        if let Ok(map) = self.hash_cancels.lock() {
+            for tok in map.values() {
+                tok.cancel();
+            }
+        }
+        self.shell_host.shutdown();
         self.portable_client.shutdown();
         if let Ok(mut state) = self.preview_slot.state.lock() {
             state.shutdown = true;
@@ -634,18 +643,44 @@ fn execute_navigation(location: BrowseLocation, ctx: &NavJobCtx) {
                 ..SearchOptions::default()
             };
             opts.filter.query = query.clone();
-            let res = search_directory_with_provider(
+            let res = search_directory_streaming(
                 &root,
                 &opts,
                 ctx.generation,
                 &ctx.cancel,
                 ctx.index_provider.as_deref(),
+                |mut chunk| {
+                    if !chunk.is_partial
+                        || ctx.gen_counter.load(Ordering::Acquire) != ctx.generation
+                    {
+                        return;
+                    }
+                    apply_tags_from_store(&ctx.tag_store, &mut chunk.entries);
+                    emit(&ctx.tx, &ctx.wake, FilesEvent::DirSnapshotChunk(chunk));
+                },
             )
             .map(|mut snap| {
                 apply_tags_from_store(&ctx.tag_store, &mut snap.entries);
                 snap
             });
             emit_dir_result(ctx, BrowseLocation::SearchResults { root, query }, res);
+        }
+        BrowseLocation::GlobalSearch { query } => {
+            let mut opts = SearchOptions {
+                filter: ctx.filter.clone(),
+                sort: ctx.sort,
+                scope: SearchScope::Global,
+                ..SearchOptions::default()
+            };
+            opts.filter.query = query.clone();
+            let res = run_global_search_checked(
+                &opts,
+                ctx.generation,
+                &ctx.cancel,
+                ctx.index_provider.as_deref(),
+                &ctx.tag_store,
+            );
+            emit_dir_result(ctx, BrowseLocation::GlobalSearch { query }, res);
         }
     }
 }
@@ -892,6 +927,7 @@ pub(super) fn emit(
     wake: &Option<FilesWakeCallback>,
     event: FilesEvent,
 ) {
+    invalidate_dir_size_cache_for_event(&event);
     let _ = tx.send(event);
     if let Some(cb) = wake {
         cb();

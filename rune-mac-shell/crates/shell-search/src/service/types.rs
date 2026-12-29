@@ -86,6 +86,8 @@ pub struct SearchQueryRequest {
     pub match_path: bool,
     pub use_regex: bool,
     pub show_hidden: bool,
+    /// When `true` (default), runs bitmask-pruned fuzzy similar-results fallback if exact AST search returns 0 hits.
+    pub fuzzy: bool,
     pub sort_by: SearchSortColumn,
     pub sort_asc: bool,
     pub offset: usize,
@@ -104,6 +106,7 @@ impl Default for SearchQueryRequest {
             match_path: false,
             use_regex: false,
             show_hidden: false,
+            fuzzy: true,
             sort_by: SearchSortColumn::Relevance,
             sort_asc: false,
             offset: 0,
@@ -153,7 +156,12 @@ pub struct SearchResponse {
     pub timed_out: bool,
     /// True when superseded by a newer query generation before finishing.
     pub cancelled: bool,
+    /// True when exact AST search yielded 0 hits and results came from fuzzy similar-results fallback.
+    pub is_similar_fallback: bool,
 }
+
+/// Public alias matching `SearchEngine::query_with_request` callers.
+pub type SearchQueryResponse = SearchResponse;
 
 /// Per-volume status telemetry reported in [`IndexStatusSnapshot`].
 #[derive(Debug, Clone)]

@@ -6,26 +6,33 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use nano_config::ShellSettings;
 use nano_i18n::UiLocale;
 use nano_shell_api::{
-    AppCommand, CommandHandled, DirectorySearchRequest, DirectorySearchService, DisplayTopology,
-    FeatureError, FeatureId, FeatureInitCtx, FeatureRegistry, FeatureRuntimeCtx,
-    SettingsContributor, SettingsGroup, SettingsRenderCtx, ShellFeature, SpotlightHitKind,
-    SpotlightProvider, SpotlightQuery, WindowSurfaceKind,
+    AppCommand, ChildDirSizeSummary, CommandHandled, DirectorySearchCategory,
+    DirectorySearchMatchSpan, DirectorySearchRequest, DirectorySearchScope, DirectorySearchService,
+    DirectorySearchSort, DisplayTopology, FeatureError, FeatureId, FeatureInitCtx,
+    FeatureRegistry, FeatureRuntimeCtx, SettingsContributor, SettingsGroup, SettingsRenderCtx,
+    ShellFeature, SpotlightHitKind, SpotlightProvider, SpotlightQuery, WindowSurfaceKind,
 };
 use rune::{Env, Runtime};
-use shell_search::service::{SearchEngine, SearchEngineConfig, SearchHit};
+use shell_files::fs_listing::{IndexSearchProvider, SearchOptions};
+use shell_files::{FilterSpec, SearchCategoryFilter, SearchScope};
+use shell_search::service::{
+    MatchSpan, SearchCategory, SearchEngine, SearchEngineConfig, SearchHit, SearchQueryRequest,
+    SearchSortColumn,
+};
 
 use crate::feature::{
-    SEARCH_FEATURE_ID, SEARCH_SETTINGS_PAGE_GENERAL, SEARCH_SETTINGS_PAGE_INDEX,
-    SEARCH_SPOTLIGHT_PROVIDER_ID, SEARCH_VERB_CLEAR_CACHE, SEARCH_VERB_REBUILD_INDEX,
-    SEARCH_VERB_START_INDEXING, SearchFeature, SearchHandledCommand, SearchIndexSource,
+    IndexedQueryOutput, SEARCH_FEATURE_ID, SEARCH_SETTINGS_PAGE_GENERAL,
+    SEARCH_SETTINGS_PAGE_INDEX, SEARCH_SPOTLIGHT_PROVIDER_ID, SEARCH_VERB_CLEAR_CACHE,
+    SEARCH_VERB_REBUILD_INDEX, SEARCH_VERB_START_INDEXING, SearchFeature, SearchHandledCommand,
+    SearchIndexSource,
 };
-use crate::host::{HeadlessSearchHostBridge, build_search_window};
+use crate::host::{HeadlessSearchHostBridge, NanoFilesSearchAdapter, build_search_window};
 
 fn unique_temp_dir(tag: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!(
@@ -64,6 +71,9 @@ struct SyntheticIndexSource {
     opened: Mutex<Vec<PathBuf>>,
     query_calls: AtomicUsize,
     cancel_to_trip: Option<Arc<AtomicU64>>,
+    last_advanced_req: Mutex<Option<SearchQueryRequest>>,
+    similar_fallback: AtomicBool,
+    child_dir_sizes: Mutex<Option<Vec<ChildDirSizeSummary>>>,
 }
 
 impl SyntheticIndexSource {
@@ -74,12 +84,29 @@ impl SyntheticIndexSource {
             opened: Mutex::new(Vec::new()),
             query_calls: AtomicUsize::new(0),
             cancel_to_trip: None,
+            last_advanced_req: Mutex::new(None),
+            similar_fallback: AtomicBool::new(false),
+            child_dir_sizes: Mutex::new(None),
         }
     }
 
     fn with_mid_query_cancel(mut self, cancel: Arc<AtomicU64>) -> Self {
         self.cancel_to_trip = Some(cancel);
         self
+    }
+
+    fn with_similar_fallback(self, fallback: bool) -> Self {
+        self.similar_fallback.store(fallback, Ordering::Release);
+        self
+    }
+
+    fn with_child_dir_sizes(self, sizes: Vec<ChildDirSizeSummary>) -> Self {
+        *self.child_dir_sizes.lock().unwrap() = Some(sizes);
+        self
+    }
+
+    fn last_advanced_request(&self) -> Option<SearchQueryRequest> {
+        self.last_advanced_req.lock().unwrap().clone()
     }
 
     fn opened_paths(&self) -> Vec<PathBuf> {
@@ -124,6 +151,42 @@ impl SearchIndexSource for SyntheticIndexSource {
             .cloned()
             .collect();
         Some(matched)
+    }
+
+    fn query_advanced(&self, req: &SearchQueryRequest) -> Option<IndexedQueryOutput> {
+        if !self.is_ready() {
+            return None;
+        }
+        *self.last_advanced_req.lock().unwrap() = Some(req.clone());
+        let parent_lower = req
+            .parent_filter
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_ascii_lowercase());
+        let hits: Vec<SearchHit> = self
+            .hits
+            .iter()
+            .filter(|h| {
+                parent_lower.as_ref().is_none_or(|prefix| {
+                    h.full_path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .starts_with(prefix)
+                })
+            })
+            .take(req.limit)
+            .cloned()
+            .collect();
+        Some(IndexedQueryOutput {
+            hits,
+            is_similar_fallback: self.similar_fallback.load(Ordering::Acquire),
+        })
+    }
+
+    fn query_child_dir_sizes(&self, _parent_dir: &Path) -> Option<Vec<ChildDirSizeSummary>> {
+        if !self.is_ready() {
+            return None;
+        }
+        self.child_dir_sizes.lock().unwrap().clone()
     }
 
     fn record_open(&self, path: &Path) {
@@ -553,4 +616,301 @@ fn headless_host_window_builds_and_tears_down_cleanly() {
     assert!(feature.is_initialized());
     feature.shutdown();
     assert!(feature.is_shutdown());
+}
+
+#[test]
+fn directory_search_service_forwards_all_l2_fields_spans_and_similar_fallback() {
+    let mut hit = synthetic_hit(7, "report_final.md", r"C:\Work\Docs", false, 240, 2);
+    hit.name_spans = vec![MatchSpan { start: 0, end: 6 }, MatchSpan { start: 7, end: 12 }];
+
+    let source = Arc::new(
+        SyntheticIndexSource::new(true, vec![hit])
+            .with_similar_fallback(true)
+            .with_child_dir_sizes(vec![ChildDirSizeSummary {
+                path: r"C:\Work\Docs".to_owned(),
+                total_bytes: 8_192,
+                file_count: 3,
+                dir_count: 1,
+            }]),
+    );
+    let feature = SearchFeature::with_index_source(Arc::clone(&source) as Arc<dyn SearchIndexSource>);
+
+    let req = DirectorySearchRequest {
+        root_dir: r"C:\Work".to_owned(),
+        query: "ext:md report".to_owned(),
+        max_results: 25,
+        recursive: true,
+        scope: DirectorySearchScope::CurrentFolder,
+        category: DirectorySearchCategory::Document,
+        match_case: true,
+        match_path: true,
+        use_regex: true,
+        fuzzy: false,
+        show_hidden: true,
+        sort_by: DirectorySearchSort::Size,
+        sort_asc: true,
+        offset: 5,
+    };
+
+    let hits = feature
+        .search_directory(&req)
+        .expect("full-field L2 search request");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "report_final.md");
+    assert_eq!(
+        hits[0].match_spans,
+        vec![
+            DirectorySearchMatchSpan { start: 0, end: 6 },
+            DirectorySearchMatchSpan { start: 7, end: 12 },
+        ]
+    );
+    assert!(hits[0].is_similar_fallback);
+
+    let captured = source
+        .last_advanced_request()
+        .expect("advanced request captured");
+    assert_eq!(captured.query, "ext:md report");
+    assert_eq!(captured.category, SearchCategory::Document);
+    assert!(captured.match_case);
+    assert!(captured.match_path);
+    assert!(captured.use_regex);
+    assert!(!captured.fuzzy);
+    assert!(captured.show_hidden);
+    assert_eq!(captured.sort_by, SearchSortColumn::Size);
+    assert!(captured.sort_asc);
+    assert_eq!(captured.offset, 5);
+    assert_eq!(captured.limit, 25);
+    assert_eq!(captured.parent_filter, Some(PathBuf::from(r"C:\Work")));
+    assert_eq!(captured.max_depth, Some(64));
+
+    // Verify every category and sort enum maps cleanly without dropping variants.
+    for (dir_cat, expected_cat) in [
+        (DirectorySearchCategory::All, SearchCategory::All),
+        (DirectorySearchCategory::Folder, SearchCategory::Folder),
+        (DirectorySearchCategory::Document, SearchCategory::Document),
+        (DirectorySearchCategory::Picture, SearchCategory::Picture),
+        (DirectorySearchCategory::Video, SearchCategory::Video),
+        (DirectorySearchCategory::Audio, SearchCategory::Audio),
+        (DirectorySearchCategory::Archive, SearchCategory::Archive),
+        (
+            DirectorySearchCategory::Application,
+            SearchCategory::Application,
+        ),
+    ] {
+        let mut r = DirectorySearchRequest::new(r"C:\Work", "report", 10);
+        r.category = dir_cat;
+        let _ = feature.search_directory(&r).expect("category query");
+        assert_eq!(source.last_advanced_request().unwrap().category, expected_cat);
+    }
+
+    for (dir_sort, expected_sort) in [
+        (DirectorySearchSort::Relevance, SearchSortColumn::Relevance),
+        (DirectorySearchSort::Name, SearchSortColumn::Name),
+        (DirectorySearchSort::Path, SearchSortColumn::Path),
+        (DirectorySearchSort::Size, SearchSortColumn::Size),
+        (DirectorySearchSort::Modified, SearchSortColumn::Modified),
+    ] {
+        let mut r = DirectorySearchRequest::new(r"C:\Work", "report", 10);
+        r.sort_by = dir_sort;
+        let _ = feature.search_directory(&r).expect("sort query");
+        assert_eq!(source.last_advanced_request().unwrap().sort_by, expected_sort);
+    }
+
+    // CurrentLevelOnly always enforces max_depth = Some(1) even when recursive is true.
+    let mut level_req = DirectorySearchRequest::new(r"C:\Work", "report", 10);
+    level_req.recursive = true;
+    level_req.scope = DirectorySearchScope::CurrentLevelOnly;
+    let _ = feature
+        .search_directory(&level_req)
+        .expect("current level only query");
+    let level_captured = source.last_advanced_request().unwrap();
+    assert_eq!(level_captured.parent_filter, Some(PathBuf::from(r"C:\Work")));
+    assert_eq!(level_captured.max_depth, Some(1));
+
+    // GlobalAllDrives accepts empty root_dir and sets parent_filter = None, max_depth = None.
+    let mut global_req = DirectorySearchRequest::new("", "report", 10);
+    global_req.scope = DirectorySearchScope::GlobalAllDrives;
+    let global_hits = feature
+        .search_directory(&global_req)
+        .expect("global search with empty root_dir");
+    assert_eq!(global_hits.len(), 1);
+    let global_captured = source.last_advanced_request().unwrap();
+    assert_eq!(global_captured.parent_filter, None);
+    assert_eq!(global_captured.max_depth, None);
+
+    // query_child_dir_sizes forwards through SearchIndexSource and guards empty/unready inputs.
+    let sizes = feature
+        .query_child_dir_sizes(r"C:\Work")
+        .expect("synthetic child dir sizes");
+    assert_eq!(sizes.len(), 1);
+    assert_eq!(sizes[0].total_bytes, 8_192);
+    assert_eq!(sizes[0].file_count, 3);
+    assert_eq!(sizes[0].dir_count, 1);
+    assert!(feature.query_child_dir_sizes("   ").is_none());
+}
+
+#[test]
+fn directory_search_service_and_adapter_real_engine_global_level_and_dir_sizes() {
+    let root = unique_temp_dir("l2_full_contract");
+    let alpha = root.join("alpha");
+    let nested = alpha.join("nested");
+    let beta = root.join("beta");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(&beta).unwrap();
+    fs::write(alpha.join("report_top.md"), b"123456789").unwrap();
+    fs::write(nested.join("report_deep.md"), b"12345678901").unwrap();
+    fs::write(beta.join("report_other.md"), b"1234567890123").unwrap();
+    fs::write(beta.join("测试报告.md"), b"cjk").unwrap();
+
+    let engine = SearchEngine::new(SearchEngineConfig {
+        prefer_ntfs_service: false,
+        fallback_roots: vec![root.to_string_lossy().into_owned()],
+        ..Default::default()
+    });
+    engine.start_background_indexing();
+    wait_until_indexed(&engine, 6);
+
+    let feature = SearchFeature::with_engine(Arc::clone(&engine));
+    assert!(feature.is_index_ready());
+
+    // 1. GlobalAllDrives with empty root_dir finds hits across both alpha and beta.
+    let mut global_req = DirectorySearchRequest::new("", "ext:md report", 50);
+    global_req.scope = DirectorySearchScope::GlobalAllDrives;
+    let global_hits = feature
+        .search_directory(&global_req)
+        .expect("real engine global search");
+    let mut global_names: Vec<String> = global_hits.iter().map(|h| h.name.clone()).collect();
+    global_names.sort();
+    assert_eq!(
+        global_names,
+        vec!["report_deep.md", "report_other.md", "report_top.md"]
+    );
+    assert!(
+        global_hits.iter().all(|h| !h.match_spans.is_empty()),
+        "matched hits must carry highlight spans"
+    );
+
+    // 2. CurrentLevelOnly under alpha returns only direct child report_top.md.
+    let mut level_req =
+        DirectorySearchRequest::new(alpha.to_string_lossy().into_owned(), "report", 50);
+    level_req.scope = DirectorySearchScope::CurrentLevelOnly;
+    let level_hits = feature
+        .search_directory(&level_req)
+        .expect("real engine current-level-only search");
+    assert_eq!(level_hits.len(), 1);
+    assert_eq!(level_hits[0].name, "report_top.md");
+
+    // 3. Pinyin initial matching (测试报告 -> csbg) and regex matching pass through L2.
+    let mut pinyin_req =
+        DirectorySearchRequest::new(beta.to_string_lossy().into_owned(), "csbg", 10);
+    pinyin_req.scope = DirectorySearchScope::CurrentFolder;
+    let pinyin_hits = feature
+        .search_directory(&pinyin_req)
+        .expect("pinyin initial query");
+    assert_eq!(pinyin_hits.len(), 1);
+    assert_eq!(pinyin_hits[0].name, "测试报告.md");
+
+    let mut regex_req = DirectorySearchRequest::new("", r"^report_(top|other)\.md$", 20);
+    regex_req.scope = DirectorySearchScope::GlobalAllDrives;
+    regex_req.use_regex = true;
+    regex_req.sort_by = DirectorySearchSort::Name;
+    regex_req.sort_asc = true;
+    let regex_hits = feature
+        .search_directory(&regex_req)
+        .expect("regex global query");
+    let regex_names: Vec<&str> = regex_hits.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(regex_names, vec!["report_other.md", "report_top.md"]);
+
+    // 4. Pagination (offset + limit) and category filtering (Folder only).
+    let mut paged_req = regex_req;
+    paged_req.offset = 1;
+    paged_req.max_results = 1;
+    let paged_hits = feature.search_directory(&paged_req).expect("paged query");
+    assert_eq!(paged_hits.len(), 1);
+    assert_eq!(paged_hits[0].name, "report_top.md");
+
+    let mut folder_req =
+        DirectorySearchRequest::new(alpha.to_string_lossy().into_owned(), "nested", 10);
+    folder_req.category = DirectorySearchCategory::Folder;
+    let folder_hits = feature
+        .search_directory(&folder_req)
+        .expect("folder category query");
+    assert_eq!(folder_hits.len(), 1);
+    assert!(folder_hits[0].is_dir);
+    assert_eq!(folder_hits[0].name, "nested");
+
+    // 5. SR-P2-01: DirectorySearchService::query_child_dir_sizes aggregates indexed subtrees.
+    let dir_sizes = feature
+        .query_child_dir_sizes(&root.to_string_lossy())
+        .expect("indexed child dir sizes under root");
+    let alpha_size = dir_sizes
+        .iter()
+        .find(|s| Path::new(&s.path).file_name().and_then(|n| n.to_str()) == Some("alpha"))
+        .expect("alpha child dir size");
+    assert_eq!(alpha_size.total_bytes, 20);
+    assert_eq!(alpha_size.file_count, 2);
+    assert!(alpha_size.dir_count >= 1);
+
+    let beta_size = dir_sizes
+        .iter()
+        .find(|s| Path::new(&s.path).file_name().and_then(|n| n.to_str()) == Some("beta"))
+        .expect("beta child dir size");
+    assert_eq!(beta_size.total_bytes, 16);
+    assert_eq!(beta_size.file_count, 2);
+
+    // 6. NanoFilesSearchAdapter implements IndexSearchProvider (scoped, global, sizes, is_ready).
+    let slot = Arc::new(OnceLock::new());
+    let _ = slot.set(Arc::clone(&engine));
+    let enabled = Arc::new(AtomicBool::new(true));
+    let adapter = NanoFilesSearchAdapter::new(slot, Arc::clone(&enabled));
+    let provider: &dyn IndexSearchProvider = &adapter;
+    assert!(provider.is_ready());
+
+    let level_opts = SearchOptions {
+        filter: FilterSpec {
+            query: "report".to_owned(),
+            ..Default::default()
+        },
+        scope: SearchScope::CurrentLevelOnly,
+        category: SearchCategoryFilter::Document,
+        ..SearchOptions::default()
+    };
+    let adapter_level = provider
+        .search_indexed(&alpha, &level_opts)
+        .expect("adapter current-level search");
+    assert_eq!(adapter_level.len(), 1);
+    assert_eq!(adapter_level[0].name, "report_top.md");
+    assert!(!adapter_level[0].match_spans.is_empty());
+
+    let global_opts = SearchOptions {
+        filter: FilterSpec {
+            query: "report".to_owned(),
+            ..Default::default()
+        },
+        scope: SearchScope::Global,
+        ..SearchOptions::default()
+    };
+    let adapter_global = provider
+        .search_global(&global_opts)
+        .expect("adapter global search");
+    assert_eq!(adapter_global.len(), 3);
+
+    let adapter_sizes = provider
+        .query_child_dir_sizes(&root)
+        .expect("adapter child dir sizes");
+    let adapter_alpha = adapter_sizes
+        .iter()
+        .find(|s| s.path.file_name().and_then(|n| n.to_str()) == Some("alpha"))
+        .expect("adapter alpha size");
+    assert_eq!(adapter_alpha.total_bytes, 20);
+    assert_eq!(adapter_alpha.file_count, 2);
+    assert!(!adapter_alpha.cancelled);
+
+    enabled.store(false, Ordering::Release);
+    assert!(!provider.is_ready());
+    assert!(provider.search_global(&global_opts).is_none());
+    assert!(provider.query_child_dir_sizes(&root).is_none());
+
+    engine.shutdown();
+    let _ = fs::remove_dir_all(&root);
 }

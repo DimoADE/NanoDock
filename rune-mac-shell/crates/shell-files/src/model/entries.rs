@@ -82,6 +82,75 @@ pub enum VcsFileStatus {
     Clean,
 }
 
+/// UTF-8 byte offset span highlighting a matched substring inside a filename (`SR-P0-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SearchMatchSpan {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Scope for an in-window NanoFiles search (`SR-P0-02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SearchScope {
+    #[default]
+    CurrentFolder,
+    CurrentLevelOnly,
+    Global,
+}
+
+/// Top-level file category filter chip synchronized with DSL `type:` macros (`SR-P0-02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SearchCategoryFilter {
+    #[default]
+    All,
+    Folder,
+    Document,
+    Picture,
+    Video,
+    Audio,
+    Archive,
+    Application,
+}
+
+/// Visual search filter token kind extracted from the search input (`SR-P1-02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SearchTokenKind {
+    Ext,
+    Size,
+    DateModified,
+    Category,
+    Content,
+    Tag,
+    Exclude,
+    Regex,
+}
+
+/// A parsed filter chip displayed inside or beneath the search bar (`SR-P1-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SearchFilterToken {
+    pub kind: SearchTokenKind,
+    pub raw_fragment: String,
+    pub display_label: String,
+}
+
+/// Saved dynamic search pinned to the sidebar as a Smart Folder (`SR-P2-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmartFolderDef {
+    pub id: String,
+    pub name: String,
+    pub query: String,
+    #[serde(default)]
+    pub root: Option<PathBuf>,
+    #[serde(default)]
+    pub scope: SearchScope,
+    #[serde(default)]
+    pub category: SearchCategoryFilter,
+    #[serde(default)]
+    pub use_regex: bool,
+    #[serde(default)]
+    pub match_case: bool,
+}
+
 /// A single entry displayed in a directory listing, search result, or virtual archive view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
@@ -110,6 +179,10 @@ pub struct FileEntry {
     pub vcs_status: VcsFileStatus,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub match_spans: Vec<SearchMatchSpan>,
+    #[serde(default)]
+    pub content_snippet: Option<String>,
 }
 
 impl FileEntry {
@@ -164,6 +237,8 @@ impl FileEntry {
             link_target: None,
             vcs_status: VcsFileStatus::None,
             tags: Vec::new(),
+            match_spans: Vec::new(),
+            content_snippet: None,
         }
     }
 }
@@ -238,6 +313,9 @@ pub struct DirSnapshot {
     /// `true` when emitted mid-enumeration by progressive streaming (`FS-P0-01`).
     #[serde(default)]
     pub is_partial: bool,
+    /// `true` when results came from fuzzy/similar fallback after zero exact hits (`SR-P1-03`).
+    #[serde(default)]
+    pub is_similar_fallback: bool,
 }
 
 impl DirSnapshot {
@@ -253,6 +331,7 @@ impl DirSnapshot {
             is_network_path: false,
             truncated: false,
             is_partial: false,
+            is_similar_fallback: false,
         }
     }
 }

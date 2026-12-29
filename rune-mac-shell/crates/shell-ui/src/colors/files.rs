@@ -191,6 +191,86 @@ pub struct FilesColors {
     /// Editable archive indicator pill (`FS-P1-03`).
     pub archive_writable_badge_bg: Color,
     pub archive_writable_badge_fg: Color,
+
+    /// Search match substring highlight colors (`SR-P0-01`, `SR-P1-02`).
+    pub search_match_bg: Color,
+    pub search_match_fg: Color,
+    pub search_match_selected_bg: Color,
+    pub search_match_selected_fg: Color,
+
+    /// Search scope bar, option toggles, visual filter tokens, and category chips (`SR-P0-02`, `SR-P1-02`).
+    pub search_bar_bg: Color,
+    pub search_scope_track_bg: Color,
+    pub search_scope_active_bg: Color,
+    pub search_scope_active_fg: Color,
+    pub search_option_bg: Color,
+    pub search_option_hover_bg: Color,
+    pub search_option_active_bg: Color,
+    pub search_option_active_fg: Color,
+    pub search_option_active_border: Color,
+    pub search_token_bg: Color,
+    pub search_token_border: Color,
+    pub search_token_fg: Color,
+    pub search_token_close_hover_bg: Color,
+    pub search_chip_bg: Color,
+    pub search_chip_hover_bg: Color,
+    pub search_chip_border: Color,
+    pub search_chip_active_bg: Color,
+    pub search_chip_active_fg: Color,
+    pub search_chip_active_border: Color,
+
+    /// Similar-results fallback banner colors (`SR-P1-03`).
+    pub search_similar_bg: Color,
+    pub search_similar_border: Color,
+    pub search_similar_fg: Color,
+
+    /// Quick Location & Command Palette Liquid Glass overlay colors (`SR-P2-03`).
+    pub palette_surface_bg: Color,
+    pub palette_border: Color,
+    pub palette_input_bg: Color,
+    pub palette_row_hover_bg: Color,
+    pub palette_row_selected_bg: Color,
+    pub palette_row_selected_fg: Color,
+    pub palette_badge_bg: Color,
+    pub palette_badge_fg: Color,
+    pub palette_shortcut_bg: Color,
+    pub palette_shortcut_border: Color,
+    pub palette_shortcut_fg: Color,
+
+    /// Operation error/info toasts & warning banners (`OP-P0-02`).
+    pub toast_error_bg: Color,
+    pub toast_error_border: Color,
+    pub toast_error_fg: Color,
+    pub toast_info_bg: Color,
+    pub toast_info_border: Color,
+    pub toast_info_fg: Color,
+
+    /// Transfer pause / verify states (`OP-P1-01`).
+    pub transfer_paused_bg: Color,
+    pub transfer_paused_fg: Color,
+
+    /// Properties & Hash verification card (`OP-P2-01`).
+    pub hash_match_bg: Color,
+    pub hash_match_fg: Color,
+    pub hash_mismatch_bg: Color,
+    pub hash_mismatch_fg: Color,
+    pub props_card_bg: Color,
+    pub props_card_border: Color,
+
+    /// Dual-pane folder compare diff badges (`OP-P2-02`).
+    pub diff_only_left_bg: Color,
+    pub diff_only_left_fg: Color,
+    pub diff_only_right_bg: Color,
+    pub diff_only_right_fg: Color,
+    pub diff_newer_bg: Color,
+    pub diff_newer_fg: Color,
+    pub diff_different_bg: Color,
+    pub diff_different_fg: Color,
+
+    /// Elevation / ACL takeover banner (`OP-P1-04`, `OP-P2-04`).
+    pub acl_banner_bg: Color,
+    pub acl_banner_border: Color,
+    pub acl_banner_fg: Color,
 }
 
 fn fs_v2_defaults(dark: bool, reduce_transparency: bool) -> FilesColors {
@@ -224,6 +304,25 @@ fn fs_v2_defaults(dark: bool, reduce_transparency: bool) -> FilesColors {
         offline_banner_border: t, offline_banner_fg: t, offline_banner_btn_bg: t,
         offline_banner_btn_hover_bg: t, archive_writable_badge_bg: t,
         archive_writable_badge_fg: t,
+        search_match_bg: t, search_match_fg: t, search_match_selected_bg: t,
+        search_match_selected_fg: t, search_bar_bg: t, search_scope_track_bg: t,
+        search_scope_active_bg: t, search_scope_active_fg: t, search_option_bg: t,
+        search_option_hover_bg: t, search_option_active_bg: t, search_option_active_fg: t,
+        search_option_active_border: t, search_token_bg: t, search_token_border: t,
+        search_token_fg: t, search_token_close_hover_bg: t, search_chip_bg: t,
+        search_chip_hover_bg: t, search_chip_border: t, search_chip_active_bg: t,
+        search_chip_active_fg: t, search_chip_active_border: t, search_similar_bg: t,
+        search_similar_border: t, search_similar_fg: t, palette_surface_bg: t,
+        palette_border: t, palette_input_bg: t, palette_row_hover_bg: t,
+        palette_row_selected_bg: t, palette_row_selected_fg: t, palette_badge_bg: t,
+        palette_badge_fg: t, palette_shortcut_bg: t, palette_shortcut_border: t,
+        palette_shortcut_fg: t, toast_error_bg: t, toast_error_border: t, toast_error_fg: t,
+        toast_info_bg: t, toast_info_border: t, toast_info_fg: t, transfer_paused_bg: t,
+        transfer_paused_fg: t, hash_match_bg: t, hash_match_fg: t, hash_mismatch_bg: t,
+        hash_mismatch_fg: t, props_card_bg: t, props_card_border: t, diff_only_left_bg: t,
+        diff_only_left_fg: t, diff_only_right_bg: t, diff_only_right_fg: t, diff_newer_bg: t,
+        diff_newer_fg: t, diff_different_bg: t, diff_different_fg: t, acl_banner_bg: t,
+        acl_banner_border: t, acl_banner_fg: t,
     };
     if dark {
         base.cloud_online_fg = srgb_rgba(56, 189, 248, 0.95);
@@ -284,7 +383,237 @@ fn fs_v2_defaults(dark: bool, reduce_transparency: bool) -> FilesColors {
         base.archive_writable_badge_bg = srgb_rgba(22, 163, 74, if reduce_transparency { 0.20 } else { 0.14 });
         base.archive_writable_badge_fg = srgb_rgba(21, 128, 61, 1.0);
     }
+    apply_search_v2_colors(&mut base, dark, reduce_transparency);
+    apply_ops_v3_colors(&mut base, dark, reduce_transparency);
     base
+}
+
+fn apply_ops_v3_colors(base: &mut FilesColors, dark: bool, rt: bool) {
+    if dark {
+        apply_ops_v3_dark(base, rt);
+    } else {
+        apply_ops_v3_light(base, rt);
+    }
+}
+
+fn apply_ops_v3_dark(base: &mut FilesColors, rt: bool) {
+    base.toast_error_bg = if rt { srgb_rgba(68, 28, 30, 1.0) } else { srgb_rgba(56, 22, 26, 0.88) };
+    base.toast_error_border = srgb_rgba(255, 69, 58, if rt { 0.62 } else { 0.42 });
+    base.toast_error_fg = srgb_rgba(255, 138, 128, 1.0);
+    base.toast_info_bg = if rt { srgb_rgba(32, 42, 58, 1.0) } else { srgb_rgba(28, 36, 52, 0.88) };
+    base.toast_info_border = srgb_rgba(64, 156, 255, if rt { 0.56 } else { 0.36 });
+    base.toast_info_fg = srgb_rgba(147, 197, 253, 1.0);
+
+    base.transfer_paused_bg = srgb_rgba(255, 159, 10, if rt { 0.28 } else { 0.20 });
+    base.transfer_paused_fg = srgb_rgba(253, 211, 106, 1.0);
+
+    base.hash_match_bg = srgb_rgba(48, 209, 88, if rt { 0.28 } else { 0.20 });
+    base.hash_match_fg = srgb_rgba(110, 231, 143, 1.0);
+    base.hash_mismatch_bg = srgb_rgba(255, 69, 58, if rt { 0.30 } else { 0.22 });
+    base.hash_mismatch_fg = srgb_rgba(255, 128, 120, 1.0);
+    base.props_card_bg = if rt { srgb_rgba(42, 44, 54, 1.0) } else { srgb_rgba(255, 255, 255, 0.055) };
+    base.props_card_border = srgb_rgba(255, 255, 255, if rt { 0.20 } else { 0.11 });
+
+    base.diff_only_left_bg = srgb_rgba(10, 132, 255, if rt { 0.30 } else { 0.22 });
+    base.diff_only_left_fg = srgb_rgba(128, 200, 255, 1.0);
+    base.diff_only_right_bg = srgb_rgba(191, 90, 242, if rt { 0.30 } else { 0.22 });
+    base.diff_only_right_fg = srgb_rgba(221, 160, 255, 1.0);
+    base.diff_newer_bg = srgb_rgba(48, 209, 88, if rt { 0.28 } else { 0.20 });
+    base.diff_newer_fg = srgb_rgba(110, 231, 143, 1.0);
+    base.diff_different_bg = srgb_rgba(255, 159, 10, if rt { 0.30 } else { 0.22 });
+    base.diff_different_fg = srgb_rgba(255, 208, 112, 1.0);
+
+    base.acl_banner_bg = if rt { srgb_rgba(64, 46, 24, 1.0) } else { srgb_rgba(255, 159, 10, 0.16) };
+    base.acl_banner_border = srgb_rgba(255, 179, 64, if rt { 0.56 } else { 0.36 });
+    base.acl_banner_fg = srgb_rgba(255, 214, 122, 1.0);
+}
+
+fn apply_ops_v3_light(base: &mut FilesColors, rt: bool) {
+    base.toast_error_bg = if rt { srgb_rgba(254, 242, 242, 1.0) } else { srgb_rgba(255, 245, 245, 0.92) };
+    base.toast_error_border = srgb_rgba(220, 38, 38, if rt { 0.48 } else { 0.32 });
+    base.toast_error_fg = srgb_rgba(185, 28, 28, 1.0);
+    base.toast_info_bg = if rt { srgb_rgba(239, 246, 255, 1.0) } else { srgb_rgba(244, 249, 255, 0.92) };
+    base.toast_info_border = srgb_rgba(0, 122, 255, if rt { 0.44 } else { 0.28 });
+    base.toast_info_fg = srgb_rgba(0, 82, 196, 1.0);
+
+    base.transfer_paused_bg = srgb_rgba(245, 158, 11, if rt { 0.22 } else { 0.15 });
+    base.transfer_paused_fg = srgb_rgba(146, 64, 14, 1.0);
+
+    base.hash_match_bg = srgb_rgba(22, 163, 74, if rt { 0.20 } else { 0.14 });
+    base.hash_match_fg = srgb_rgba(21, 128, 61, 1.0);
+    base.hash_mismatch_bg = srgb_rgba(220, 38, 38, if rt { 0.20 } else { 0.14 });
+    base.hash_mismatch_fg = srgb_rgba(185, 28, 28, 1.0);
+    base.props_card_bg = if rt { srgb_rgba(245, 247, 251, 1.0) } else { srgb_rgba(15, 23, 42, 0.035) };
+    base.props_card_border = srgb_rgba(15, 23, 42, if rt { 0.16 } else { 0.085 });
+
+    base.diff_only_left_bg = srgb_rgba(0, 122, 255, if rt { 0.20 } else { 0.13 });
+    base.diff_only_left_fg = srgb_rgba(0, 82, 196, 1.0);
+    base.diff_only_right_bg = srgb_rgba(147, 51, 234, if rt { 0.20 } else { 0.13 });
+    base.diff_only_right_fg = srgb_rgba(126, 34, 206, 1.0);
+    base.diff_newer_bg = srgb_rgba(22, 163, 74, if rt { 0.20 } else { 0.13 });
+    base.diff_newer_fg = srgb_rgba(21, 128, 61, 1.0);
+    base.diff_different_bg = srgb_rgba(217, 119, 6, if rt { 0.22 } else { 0.14 });
+    base.diff_different_fg = srgb_rgba(146, 64, 14, 1.0);
+
+    base.acl_banner_bg = if rt { srgb_rgba(254, 243, 199, 1.0) } else { srgb_rgba(245, 158, 11, 0.13) };
+    base.acl_banner_border = srgb_rgba(217, 119, 6, if rt { 0.46 } else { 0.30 });
+    base.acl_banner_fg = srgb_rgba(146, 64, 14, 1.0);
+}
+
+fn apply_search_v2_colors(base: &mut FilesColors, dark: bool, rt: bool) {
+    if dark {
+        apply_search_v2_dark(base, rt);
+    } else {
+        apply_search_v2_light(base, rt);
+    }
+}
+
+fn apply_search_v2_dark(base: &mut FilesColors, rt: bool) {
+    base.search_match_bg = srgb_rgba(10, 132, 255, if rt { 0.34 } else { 0.25 });
+    base.search_match_fg = srgb_rgba(125, 198, 255, 1.0);
+    base.search_match_selected_bg = srgb_rgba(255, 255, 255, if rt { 0.32 } else { 0.26 });
+    base.search_match_selected_fg = Color::WHITE;
+
+    base.search_bar_bg = if rt {
+        srgb_rgba(33, 35, 42, 1.0)
+    } else {
+        srgb_rgba(30, 32, 40, 0.82)
+    };
+    base.search_scope_track_bg = if rt {
+        srgb_rgba(44, 46, 56, 1.0)
+    } else {
+        srgb_rgba(255, 255, 255, 0.075)
+    };
+    base.search_scope_active_bg = if rt {
+        srgb_rgba(10, 132, 255, 0.96)
+    } else {
+        srgb_rgba(10, 132, 255, 0.88)
+    };
+    base.search_scope_active_fg = Color::WHITE;
+
+    base.search_option_bg = srgb_rgba(255, 255, 255, if rt { 0.11 } else { 0.07 });
+    base.search_option_hover_bg = srgb_rgba(255, 255, 255, if rt { 0.18 } else { 0.13 });
+    base.search_option_active_bg = srgb_rgba(10, 132, 255, if rt { 0.34 } else { 0.26 });
+    base.search_option_active_fg = srgb_rgba(128, 200, 255, 1.0);
+    base.search_option_active_border = srgb_rgba(64, 156, 255, if rt { 0.78 } else { 0.54 });
+
+    base.search_token_bg = srgb_rgba(10, 132, 255, if rt { 0.28 } else { 0.20 });
+    base.search_token_border = srgb_rgba(64, 156, 255, if rt { 0.62 } else { 0.42 });
+    base.search_token_fg = srgb_rgba(162, 214, 255, 1.0);
+    base.search_token_close_hover_bg = srgb_rgba(255, 255, 255, if rt { 0.24 } else { 0.18 });
+
+    base.search_chip_bg = if rt {
+        srgb_rgba(44, 46, 56, 1.0)
+    } else {
+        srgb_rgba(255, 255, 255, 0.065)
+    };
+    base.search_chip_hover_bg = srgb_rgba(255, 255, 255, if rt { 0.16 } else { 0.12 });
+    base.search_chip_border = srgb_rgba(255, 255, 255, if rt { 0.22 } else { 0.11 });
+    base.search_chip_active_bg = srgb_rgba(10, 132, 255, if rt { 0.96 } else { 0.90 });
+    base.search_chip_active_fg = Color::WHITE;
+    base.search_chip_active_border = srgb_rgba(64, 156, 255, if rt { 1.0 } else { 0.86 });
+
+    base.search_similar_bg = if rt {
+        srgb_rgba(58, 46, 24, 1.0)
+    } else {
+        srgb_rgba(255, 159, 10, 0.16)
+    };
+    base.search_similar_border = srgb_rgba(255, 179, 64, if rt { 0.56 } else { 0.36 });
+    base.search_similar_fg = srgb_rgba(255, 212, 121, 0.98);
+
+    base.palette_surface_bg = if rt {
+        srgb_rgba(36, 38, 46, 1.0)
+    } else {
+        srgb_rgba(34, 36, 46, 0.88)
+    };
+    base.palette_border = srgb_rgba(255, 255, 255, if rt { 0.26 } else { 0.16 });
+    base.palette_input_bg = if rt {
+        srgb_rgba(46, 48, 58, 1.0)
+    } else {
+        srgb_rgba(255, 255, 255, 0.08)
+    };
+    base.palette_row_hover_bg = srgb_rgba(255, 255, 255, if rt { 0.12 } else { 0.085 });
+    base.palette_row_selected_bg = srgb_rgba(10, 132, 255, if rt { 0.96 } else { 0.90 });
+    base.palette_row_selected_fg = Color::WHITE;
+    base.palette_badge_bg = srgb_rgba(255, 255, 255, if rt { 0.16 } else { 0.11 });
+    base.palette_badge_fg = srgb_rgba(209, 213, 219, 0.95);
+    base.palette_shortcut_bg = srgb_rgba(255, 255, 255, if rt { 0.14 } else { 0.09 });
+    base.palette_shortcut_border = srgb_rgba(255, 255, 255, if rt { 0.24 } else { 0.16 });
+    base.palette_shortcut_fg = srgb_rgba(229, 231, 235, 0.92);
+}
+
+fn apply_search_v2_light(base: &mut FilesColors, rt: bool) {
+    base.search_match_bg = srgb_rgba(0, 122, 255, if rt { 0.20 } else { 0.14 });
+    base.search_match_fg = srgb_rgba(0, 82, 196, 1.0);
+    base.search_match_selected_bg = srgb_rgba(255, 255, 255, if rt { 0.30 } else { 0.24 });
+    base.search_match_selected_fg = Color::WHITE;
+
+    base.search_bar_bg = if rt {
+        srgb_rgba(244, 246, 250, 1.0)
+    } else {
+        srgb_rgba(248, 249, 253, 0.80)
+    };
+    base.search_scope_track_bg = if rt {
+        srgb_rgba(232, 235, 242, 1.0)
+    } else {
+        srgb_rgba(15, 23, 42, 0.055)
+    };
+    base.search_scope_active_bg = if rt {
+        srgb_rgba(0, 122, 255, 0.96)
+    } else {
+        srgb_rgba(0, 122, 255, 0.90)
+    };
+    base.search_scope_active_fg = Color::WHITE;
+
+    base.search_option_bg = srgb_rgba(15, 23, 42, if rt { 0.08 } else { 0.05 });
+    base.search_option_hover_bg = srgb_rgba(15, 23, 42, if rt { 0.14 } else { 0.09 });
+    base.search_option_active_bg = srgb_rgba(0, 122, 255, if rt { 0.20 } else { 0.14 });
+    base.search_option_active_fg = srgb_rgba(0, 88, 204, 1.0);
+    base.search_option_active_border = srgb_rgba(0, 122, 255, if rt { 0.65 } else { 0.42 });
+
+    base.search_token_bg = srgb_rgba(0, 122, 255, if rt { 0.18 } else { 0.12 });
+    base.search_token_border = srgb_rgba(0, 122, 255, if rt { 0.48 } else { 0.30 });
+    base.search_token_fg = srgb_rgba(0, 82, 196, 1.0);
+    base.search_token_close_hover_bg = srgb_rgba(0, 122, 255, if rt { 0.26 } else { 0.18 });
+
+    base.search_chip_bg = if rt {
+        srgb_rgba(255, 255, 255, 1.0)
+    } else {
+        srgb_rgba(15, 23, 42, 0.045)
+    };
+    base.search_chip_hover_bg = srgb_rgba(15, 23, 42, if rt { 0.11 } else { 0.08 });
+    base.search_chip_border = srgb_rgba(15, 23, 42, if rt { 0.20 } else { 0.09 });
+    base.search_chip_active_bg = srgb_rgba(0, 122, 255, if rt { 0.96 } else { 0.90 });
+    base.search_chip_active_fg = Color::WHITE;
+    base.search_chip_active_border = srgb_rgba(0, 102, 224, if rt { 1.0 } else { 0.86 });
+
+    base.search_similar_bg = if rt {
+        srgb_rgba(254, 243, 199, 1.0)
+    } else {
+        srgb_rgba(245, 158, 11, 0.13)
+    };
+    base.search_similar_border = srgb_rgba(217, 119, 6, if rt { 0.48 } else { 0.32 });
+    base.search_similar_fg = srgb_rgba(146, 64, 14, 1.0);
+
+    base.palette_surface_bg = if rt {
+        srgb_rgba(250, 251, 254, 1.0)
+    } else {
+        srgb_rgba(252, 253, 255, 0.90)
+    };
+    base.palette_border = srgb_rgba(15, 23, 42, if rt { 0.24 } else { 0.13 });
+    base.palette_input_bg = if rt {
+        srgb_rgba(241, 244, 249, 1.0)
+    } else {
+        srgb_rgba(15, 23, 42, 0.05)
+    };
+    base.palette_row_hover_bg = srgb_rgba(15, 23, 42, if rt { 0.09 } else { 0.06 });
+    base.palette_row_selected_bg = srgb_rgba(0, 122, 255, if rt { 0.96 } else { 0.92 });
+    base.palette_row_selected_fg = Color::WHITE;
+    base.palette_badge_bg = srgb_rgba(15, 23, 42, if rt { 0.10 } else { 0.065 });
+    base.palette_badge_fg = srgb_rgba(51, 65, 85, 0.95);
+    base.palette_shortcut_bg = srgb_rgba(15, 23, 42, if rt { 0.09 } else { 0.055 });
+    base.palette_shortcut_border = srgb_rgba(15, 23, 42, if rt { 0.20 } else { 0.12 });
+    base.palette_shortcut_fg = srgb_rgba(51, 65, 85, 0.92);
 }
 
 /// Resolves the semantic NanoFiles palette for `(dark, reduce_transparency)`.

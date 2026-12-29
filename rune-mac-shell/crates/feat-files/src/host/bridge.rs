@@ -7,14 +7,17 @@ use std::sync::Arc;
 use nano_config::{NanoFilesPreferences, NanoWindowOpenBehavior};
 use nano_i18n::UiLocale;
 use nano_shell_api::{
-    AppCommand, DirectorySearchRequest, DirectorySearchService, FeatureError, FeatureId,
+    AppCommand, DirectorySearchCategory, DirectorySearchHit, DirectorySearchRequest,
+    DirectorySearchScope, DirectorySearchService, DirectorySearchSort, FeatureError, FeatureId,
     WindowSurfaceKind,
 };
 use rune::raw_window_handle::RawWindowHandle;
 use rune::{App, AppHandle, WindowHandle, WindowOptions};
 use serde_json::json;
-use shell_files::fs_listing::{IndexSearchProvider, SearchOptions};
-use shell_files::{FileEntry, FileKind};
+use shell_files::fs_listing::{FolderSizeResult, IndexSearchProvider, SearchOptions};
+use shell_files::{
+    FileEntry, FileKind, SearchCategoryFilter, SearchScope, SortColumn, SortOrder,
+};
 
 use crate::ui::NanoFilesState;
 
@@ -330,63 +333,160 @@ impl DirectorySearchServiceAdapter {
     }
 }
 
+fn map_search_scope(scope: SearchScope) -> DirectorySearchScope {
+    match scope {
+        SearchScope::CurrentFolder => DirectorySearchScope::CurrentFolder,
+        SearchScope::CurrentLevelOnly => DirectorySearchScope::CurrentLevelOnly,
+        SearchScope::Global => DirectorySearchScope::GlobalAllDrives,
+    }
+}
+
+fn map_search_category(category: SearchCategoryFilter) -> DirectorySearchCategory {
+    match category {
+        SearchCategoryFilter::All => DirectorySearchCategory::All,
+        SearchCategoryFilter::Folder => DirectorySearchCategory::Folder,
+        SearchCategoryFilter::Document => DirectorySearchCategory::Document,
+        SearchCategoryFilter::Picture => DirectorySearchCategory::Picture,
+        SearchCategoryFilter::Video => DirectorySearchCategory::Video,
+        SearchCategoryFilter::Audio => DirectorySearchCategory::Audio,
+        SearchCategoryFilter::Archive => DirectorySearchCategory::Archive,
+        SearchCategoryFilter::Application => DirectorySearchCategory::Application,
+    }
+}
+
+fn map_search_sort(column: SortColumn) -> DirectorySearchSort {
+    match column {
+        SortColumn::Name => DirectorySearchSort::Name,
+        SortColumn::Modified => DirectorySearchSort::Modified,
+        SortColumn::Size => DirectorySearchSort::Size,
+        SortColumn::Kind => DirectorySearchSort::Relevance,
+    }
+}
+
+fn build_directory_search_request(
+    root_dir: String,
+    options: &SearchOptions,
+    force_global: bool,
+) -> DirectorySearchRequest {
+    let scope = if force_global {
+        DirectorySearchScope::GlobalAllDrives
+    } else {
+        map_search_scope(options.scope)
+    };
+    let mut req = DirectorySearchRequest::new(
+        root_dir,
+        options.filter.query.clone(),
+        options.max_results.max(1),
+    );
+    req.scope = scope;
+    req.recursive = !matches!(scope, DirectorySearchScope::CurrentLevelOnly) && options.max_depth > 0;
+    req.category = map_search_category(options.category);
+    req.match_case = options.match_case;
+    req.match_path = options.match_path;
+    req.use_regex = options.use_regex;
+    req.fuzzy = options.fuzzy;
+    req.show_hidden = options.filter.show_hidden;
+    req.sort_by = map_search_sort(options.sort.column);
+    req.sort_asc = options.sort.order == SortOrder::Asc;
+    req
+}
+
+fn map_hit_to_file_entry(hit: DirectorySearchHit) -> FileEntry {
+    let path = PathBuf::from(&hit.path);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let kind = if hit.is_dir {
+        FileKind::Directory
+    } else {
+        shell_files::model::classify_extension(&ext)
+    };
+    let is_archive = kind == FileKind::Archive;
+    let modified = hit
+        .modified_unix_secs
+        .and_then(|s| i64::try_from(s).ok())
+        .unwrap_or(0);
+    FileEntry {
+        id: hit.path,
+        path,
+        name: hit.name,
+        extension: ext,
+        kind,
+        size_bytes: (!hit.is_dir).then_some(hit.size_bytes),
+        modified_unix_secs: modified,
+        created_unix_secs: modified,
+        is_dir: hit.is_dir,
+        is_hidden: false,
+        is_system: false,
+        is_readonly: false,
+        is_archive,
+        depth: 0,
+        expanded: false,
+        has_children: hit.is_dir,
+        child_count: None,
+        cloud_state: shell_files::CloudFileState::Local,
+        link_target: None,
+        vcs_status: shell_files::VcsFileStatus::None,
+        tags: Vec::new(),
+        match_spans: hit
+            .match_spans
+            .into_iter()
+            .map(|sp| shell_files::SearchMatchSpan {
+                start: sp.start,
+                end: sp.end,
+            })
+            .collect(),
+        content_snippet: None,
+    }
+}
+
 impl IndexSearchProvider for DirectorySearchServiceAdapter {
     fn search_indexed(&self, root: &Path, options: &SearchOptions) -> Option<Vec<FileEntry>> {
         if !self.service.is_index_ready() {
             return None;
         }
-        let req = DirectorySearchRequest {
-            root_dir: root.to_string_lossy().into_owned(),
-            query: options.filter.query.clone(),
-            max_results: options.max_results.max(1),
-            recursive: options.max_depth > 1,
-        };
+        let req = build_directory_search_request(
+            root.to_string_lossy().into_owned(),
+            options,
+            false,
+        );
         let hits = self.service.search_directory(&req).ok()?;
-        let entries = hits
-            .into_iter()
-            .map(|hit| {
-                let path = PathBuf::from(&hit.path);
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                let kind = if hit.is_dir {
-                    FileKind::Directory
-                } else {
-                    shell_files::model::classify_extension(&ext)
-                };
-                let is_archive = kind == FileKind::Archive;
-                let modified = hit
-                    .modified_unix_secs
-                    .and_then(|s| i64::try_from(s).ok())
-                    .unwrap_or(0);
-                FileEntry {
-                    id: hit.path,
-                    path,
-                    name: hit.name,
-                    extension: ext,
-                    kind,
-                    size_bytes: (!hit.is_dir).then_some(hit.size_bytes),
-                    modified_unix_secs: modified,
-                    created_unix_secs: modified,
-                    is_dir: hit.is_dir,
-                    is_hidden: false,
-                    is_system: false,
-                    is_readonly: false,
-                    is_archive,
-                    depth: 0,
-                    expanded: false,
-                    has_children: hit.is_dir,
-                    child_count: None,
-                    cloud_state: shell_files::CloudFileState::Local,
-                    link_target: None,
-                    vcs_status: shell_files::VcsFileStatus::None,
-                    tags: Vec::new(),
-                }
-            })
-            .collect();
-        Some(entries)
+        Some(hits.into_iter().map(map_hit_to_file_entry).collect())
+    }
+
+    fn search_global(&self, options: &SearchOptions) -> Option<Vec<FileEntry>> {
+        if !self.service.is_index_ready() {
+            return None;
+        }
+        let req = build_directory_search_request(String::new(), options, true);
+        let hits = self.service.search_directory(&req).ok()?;
+        Some(hits.into_iter().map(map_hit_to_file_entry).collect())
+    }
+
+    fn query_child_dir_sizes(&self, parent: &Path) -> Option<Vec<FolderSizeResult>> {
+        if !self.service.is_index_ready() {
+            return None;
+        }
+        let parent_str = parent.to_string_lossy();
+        let summaries = self.service.query_child_dir_sizes(parent_str.as_ref())?;
+        Some(
+            summaries
+                .into_iter()
+                .map(|summary| FolderSizeResult {
+                    path: PathBuf::from(summary.path),
+                    total_bytes: summary.total_bytes,
+                    file_count: summary.file_count,
+                    dir_count: summary.dir_count,
+                    cancelled: false,
+                })
+                .collect(),
+        )
+    }
+
+    fn is_ready(&self) -> bool {
+        self.service.is_index_ready()
     }
 }
 
