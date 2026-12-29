@@ -8,10 +8,8 @@ use shell_files::{BrowseLocation, ConflictPolicy, FileEntry, ShellMenuItem};
 use shell_win32::{FilesDropEffect, FilesDropEvent};
 
 use crate::ui::{
-    FilesAction, FilesCloudState, FilesContextMenuState, FilesEntryIconKind, FilesEntryItem,
-    FilesFilter, FilesLoadErrorBanner, FilesNavAction, FilesOpenWithApp, FilesQuickLookState,
-    FilesShellMenuEntry, FilesViewMode, NanoFilesState, OutboundDragSnapshot,
-    QuickLookPreviewKind,
+    FilesAction, FilesContextMenuState, FilesEntryItem, FilesFilter, FilesLoadErrorBanner,
+    FilesNavAction, FilesOpenWithApp, FilesShellMenuEntry, NanoFilesState, OutboundDragSnapshot,
 };
 
 use super::controller::FilesWindowController;
@@ -590,6 +588,7 @@ impl FilesWindowController {
             state.quick_look.visible = false;
             self.quick_look_path = None;
             self.quick_look_stamp = None;
+            self.preview_v4.stop_video_playback();
             return;
         }
         let pane = pane_idx.min(self.panes.len() - 1);
@@ -611,118 +610,14 @@ impl FilesWindowController {
     }
 
     pub(super) fn show_quick_look(&mut self, item: FilesEntryItem, state: &mut NanoFilesState) {
-        let path = PathBuf::from(&item.path);
-        let req_id = self
-            .engine
-            .as_ref()
-            .map_or(0, |eng| eng.request_preview(path.clone()));
-        self.quick_look_request_id = req_id;
-        self.quick_look_stamp = self.entry_stamp_for_path(&path);
-        let initial_preview = if item.icon_kind == FilesEntryIconKind::Image {
-            let cached = self
-                .thumb_pixels
-                .get(&path)
-                .map(|(_, _, px)| px.clone())
-                .or(item.thumbnail);
-            QuickLookPreviewKind::Image(cached, 0, 0)
-        } else {
-            QuickLookPreviewKind::default()
-        };
-        self.quick_look_path = Some(path);
-        state.quick_look = FilesQuickLookState {
-            visible: true,
-            title: item.display_name,
-            path: item.path,
-            kind_label: item.kind_label,
-            size_label: item.size_label,
-            modified_label: item.modified_label,
-            preview_kind: initial_preview,
-        };
+        self.show_quick_look_v4(item, state);
     }
 
     /// Keeps the trailing Columns / inspector inline Quick Look preview synced with the active
     /// selection whenever Columns view or the right-hand inspector is visible.
     pub(super) fn sync_inline_preview(&mut self, state: &mut NanoFilesState) {
-        let needs_preview = self.view_mode == FilesViewMode::Columns || state.inspector_visible;
-        if !needs_preview {
-            self.inline_preview_path = None;
-            self.inline_preview_stamp = None;
-            self.inline_preview_request_id = 0;
-            state.inline_preview = None;
-            return;
-        }
-        let selected_item = state.active_tab().and_then(|tab| {
-            let first_id = tab.selected_ids.first()?;
-            tab.entries
-                .iter()
-                .find(|e| e.id == *first_id || e.path == *first_id)
-                .cloned()
-        });
-        let Some(item) = selected_item else {
-            self.inline_preview_path = None;
-            self.inline_preview_stamp = None;
-            self.inline_preview_request_id = 0;
-            state.inline_preview = None;
-            return;
-        };
-
-        let path = PathBuf::from(&item.path);
-        let entry_stamp = self.entry_stamp_for_path(&path);
-        if self.inline_preview_path.as_ref() == Some(&path)
-            && self.inline_preview_stamp == entry_stamp
-            && state
-                .inline_preview
-                .as_ref()
-                .is_some_and(|(p, _)| p.eq_ignore_ascii_case(&item.path))
-        {
-            return;
-        }
-
-        if state.quick_look.visible
-            && state.quick_look.path.eq_ignore_ascii_case(&item.path)
-            && self.quick_look_stamp == entry_stamp
-        {
-            self.inline_preview_path = Some(path);
-            self.inline_preview_stamp = entry_stamp;
-            self.inline_preview_request_id = self.quick_look_request_id;
-            state.inline_preview = Some((item.path, state.quick_look.preview_kind.clone()));
-            return;
-        }
-
-        if item.cloud_state == FilesCloudState::OnlineOnly {
-            let detail = shell_ui::i18n::files::files_strings(self.locale)
-                .cloud_online_only
-                .to_owned();
-            self.inline_preview_path = Some(path);
-            self.inline_preview_stamp = entry_stamp;
-            self.inline_preview_request_id = 0;
-            state.inline_preview = Some((item.path, QuickLookPreviewKind::Meta { detail }));
-            return;
-        }
-
-        if item.icon_kind == FilesEntryIconKind::Image {
-            let cached = self
-                .thumb_pixels
-                .get(&path)
-                .map(|(_, _, px)| px.clone())
-                .or(item.thumbnail);
-            if cached.is_some() {
-                state.inline_preview =
-                    Some((item.path.clone(), QuickLookPreviewKind::Image(cached, 0, 0)));
-            } else {
-                state.inline_preview = None;
-            }
-        } else {
-            state.inline_preview = None;
-        }
-
-        let req_id = self
-            .engine
-            .as_ref()
-            .map_or(0, |eng| eng.request_preview(path.clone()));
-        self.inline_preview_request_id = req_id;
-        self.inline_preview_path = Some(path);
-        self.inline_preview_stamp = entry_stamp;
+        let weak = self.self_weak.clone();
+        self.sync_inline_preview_v4(state, &weak);
     }
 
     pub(super) fn open_context_menu(
@@ -798,15 +693,10 @@ impl FilesWindowController {
                     });
                 }
 
-                let items = isolated
-                    .as_ref()
-                    .and_then(|client| client.query_context_menu(&target_clone).ok())
-                    .filter(|v| !v.is_empty())
-                    .or_else(|| {
-                        sta.as_ref()
-                            .and_then(|w| w.query_system_context_menu(target_clone.clone()).ok())
-                    })
-                    .unwrap_or_default();
+                let items = super::ops_v3::query_shell_menu_isolated_strict(
+                    isolated.as_deref(),
+                    &target_clone,
+                );
                 let (pinned_shell_extensions, shell_extensions) =
                     super::ops_v3::partition_shell_menu_entries(&items, &pins);
                 if pinned_shell_extensions.is_empty() && shell_extensions.is_empty() {

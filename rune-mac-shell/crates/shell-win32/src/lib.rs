@@ -213,11 +213,13 @@ pub use genie_hook::{
     set_win_start_out_of_process_relay_enabled, suppress_system_minimize_animation,
 };
 pub use icon_cache::{
-    AsyncDockIconLoader, ByteBoundedLruCache, DEFAULT_THUMBNAIL_LRU_MAX_BYTES, DiskIconCache,
-    DockIconLookup, DockIconReady, DockIconReadyKind, FileIconLookup, FileIconReady,
+    AsyncDockIconLoader, ByteBoundedLruCache, DEFAULT_MAX_SEGMENT_BYTES, DEFAULT_MAX_SEGMENTS,
+    DEFAULT_THUMBNAIL_LRU_MAX_BYTES, DiskIconCache, DockIconLookup, DockIconReady,
+    DockIconReadyKind, ENCODING_OPAQUE_RGB24, ENCODING_RAW_RGBA, FileIconLookup, FileIconReady,
     FileIconRequest, FileThumbnailLoader, ICON_CACHE_HEADER_BYTES, ICON_CACHE_MAGIC,
-    ICON_CACHE_VERSION, IconCacheKey, MAX_THUMBNAIL_WORKERS, is_thumbnail_image_extension,
-    normalize_file_extension,
+    ICON_CACHE_VERSION, IconCacheKey, MAX_THUMBNAIL_WORKERS, RECORD_HEADER_BYTES, RECORD_MAGIC,
+    SEGMENT_HEADER_BYTES, SEGMENT_MAGIC, SEGMENT_VERSION, SegmentedDiskCache,
+    is_thumbnail_image_extension, normalize_file_extension,
 };
 pub use icons::{
     AppExecLinkTarget, DEFAULT_ICON_SIZE, DEFAULT_PLACEHOLDER_ICON_SIZE, DOCK_ICON_SIZE, IconCache,
@@ -279,8 +281,10 @@ pub use monitor_topology::{
     DockMigrationInput, DockMigrationPhase, MonitorTopology,
 };
 pub use photo_loader::{
-    DecodedPhotoRgba, PhotoFileEntry, decode_photo_file_rgba, known_user_dir,
-    list_photos_in_folder, pick_folder_dialog,
+    DecodeMemoryBudget, DecodeMemoryPermit, DecodedPhotoRgba, MAX_DECODE_ALLOC_BYTES,
+    PhotoFileEntry, THUMBNAIL_TIERS_PX, decode_photo_bytes_rgba, decode_photo_file_rgba,
+    extract_jpeg_exif_thumbnail_bytes, known_user_dir, list_photos_in_folder, pick_folder_dialog,
+    snap_thumbnail_tier_px,
 };
 pub use process_monitor::{
     MAX_PIDS_PER_SHARD, ProcessExitCallback, ProcessExitMonitor, is_process_alive,

@@ -48,6 +48,17 @@ pub enum FilesViewMode {
     List,
     Grid,
     Columns,
+    Photos,
+}
+
+/// Lightweight EXIF & pixel-dimension metadata for Photos Wall Masonry rendering (`QL-P2-02`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PhotoEntryMeta {
+    pub width: u32,
+    pub height: u32,
+    pub taken_unix_secs: Option<i64>,
+    pub modified_unix_secs: i64,
+    pub exif_summary: Option<String>,
 }
 
 /// Primary sort key for directory listings.
@@ -421,6 +432,8 @@ pub struct FilesColumnPreview {
     pub detail_note: Option<String>,
     pub link_target: Option<String>,
     pub preview_kind: Option<QuickLookPreviewKind>,
+    pub exif: Option<super::quick_look_rich::QlExifStrip>,
+    pub loading: bool,
 }
 
 /// Content variant displayed inside the Quick Look floating glass panel.
@@ -432,6 +445,27 @@ pub enum QuickLookPreviewKind {
         language: String,
         truncated: bool,
     },
+    HighlightedCode {
+        lines: Vec<super::quick_look_rich::QlHighlightedLine>,
+        language: String,
+        encoding: String,
+        has_more: bool,
+        total_bytes: u64,
+    },
+    Markdown {
+        blocks: Vec<super::quick_look_rich::QlMarkdownBlock>,
+        raw_text: String,
+        truncated: bool,
+    },
+    Pdf(super::quick_look_rich::QlPdfState),
+    Office(super::quick_look_rich::QlOfficeDoc),
+    Svg {
+        svg_markup: String,
+        width: u32,
+        height: u32,
+    },
+    Hex(super::quick_look_rich::QlHexView),
+    VideoAudio(super::quick_look_rich::QlVideoPlayerState),
     Archive {
         items: Vec<(String, String)>,
         total: usize,
@@ -463,6 +497,12 @@ pub struct FilesQuickLookState {
     pub size_label: String,
     pub modified_label: String,
     pub preview_kind: QuickLookPreviewKind,
+    pub transform: super::quick_look_rich::QlImageTransform,
+    pub exif: Option<super::quick_look_rich::QlExifStrip>,
+    pub hex_mode: bool,
+    pub can_prev: bool,
+    pub can_next: bool,
+    pub archive_uri: Option<shell_files::ArchiveUri>,
 }
 
 /// Associated application shown inside the "Open With" context submenu.

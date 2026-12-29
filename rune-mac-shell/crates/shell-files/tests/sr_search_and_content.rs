@@ -25,7 +25,7 @@ use shell_files::fs_listing::query_dsl::{
 };
 use shell_files::fs_listing::smart_folders::SmartFolderStore;
 use shell_files::fs_listing::{
-    FolderSizeResult, IndexSearchProvider, SearchOptions, search_directory,
+    FolderSizeResult, IndexSearchProvider, IndexedSearchResult, SearchOptions, search_directory,
     search_directory_with_provider,
 };
 use shell_files::model::path_ext::encode_wide_extended_path;
@@ -588,6 +588,77 @@ fn streaming_search_chunks_cancellation_fuzzy_fallback_and_global_provider() {
     )
     .expect("indexed local search");
     assert_eq!(indexed_local.entries.len(), 1);
+
+    // SR-P1-03: Indexed fuzzy / similar fallback results from `search_*_with_meta` are NOT
+    // discarded by strict exact text evaluation and propagate `is_similar_fallback` + match_spans.
+    struct FuzzyMetaProvider {
+        entries: Vec<FileEntry>,
+    }
+    impl IndexSearchProvider for FuzzyMetaProvider {
+        fn search_indexed(&self, _root: &Path, _options: &SearchOptions) -> Option<Vec<FileEntry>> {
+            Some(self.entries.clone())
+        }
+        fn search_directory_with_meta(
+            &self,
+            _root: &Path,
+            _query: &str,
+            _opts: &SearchOptions,
+            _limit: usize,
+        ) -> Option<IndexedSearchResult> {
+            Some(IndexedSearchResult {
+                entries: self.entries.clone(),
+                is_similar_fallback: true,
+            })
+        }
+        fn search_global_with_meta(
+            &self,
+            _query: &str,
+            _opts: &SearchOptions,
+            _limit: usize,
+        ) -> Option<IndexedSearchResult> {
+            Some(IndexedSearchResult {
+                entries: self.entries.clone(),
+                is_similar_fallback: true,
+            })
+        }
+    }
+    let fuzzy_provider = FuzzyMetaProvider {
+        entries: vec![
+            make_entry("quarterly_budget_report.rs", false, Some(1024), 1_773_576_000, &["blue"]),
+            make_entry(".hidden_budget_report.rs", false, Some(1024), 1_773_576_000, &["blue"]),
+        ],
+    };
+    let indexed_fuzzy_dir = search_directory_with_provider(
+        tmp.path(),
+        &SearchOptions {
+            filter: FilterSpec { query: "qbrpt".to_string(), show_hidden: false, ..FilterSpec::default() },
+            ..SearchOptions::default()
+        },
+        17,
+        &CancelToken::new(),
+        Some(&fuzzy_provider),
+    )
+    .expect("indexed fuzzy directory search");
+    assert!(indexed_fuzzy_dir.is_similar_fallback);
+    assert_eq!(indexed_fuzzy_dir.entries.len(), 1);
+    assert_eq!(indexed_fuzzy_dir.entries[0].name, "quarterly_budget_report.rs");
+    assert!(!indexed_fuzzy_dir.entries[0].match_spans.is_empty());
+
+    let indexed_fuzzy_global = search_global_with_provider(
+        &SearchOptions {
+            filter: FilterSpec { query: "qbrpt tag:blue".to_string(), show_hidden: false, ..FilterSpec::default() },
+            scope: SearchScope::Global,
+            ..SearchOptions::default()
+        },
+        18,
+        &CancelToken::new(),
+        Some(&fuzzy_provider),
+    )
+    .expect("indexed fuzzy global search");
+    assert!(indexed_fuzzy_global.is_similar_fallback);
+    assert_eq!(indexed_fuzzy_global.entries.len(), 1);
+    assert_eq!(indexed_fuzzy_global.entries[0].name, "quarterly_budget_report.rs");
+    assert!(!indexed_fuzzy_global.entries[0].match_spans.is_empty());
 }
 
 // ---------------------------------------------------------------------------

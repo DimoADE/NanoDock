@@ -7,6 +7,8 @@
 use std::fs;
 use std::path::Path;
 
+use crate::win_shell::is_online_only_path;
+
 /// A single parsed `.gitignore` pattern scoped to an optional repository-relative base directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitIgnoreRule {
@@ -122,7 +124,9 @@ impl GitIgnoreMatcher {
     pub fn load_for_repo_dir(repo_root: &Path, git_dir: &Path, dir: &Path) -> Self {
         let mut matcher = Self::new();
         let exclude = git_dir.join("info").join("exclude");
-        if let Ok(content) = fs::read_to_string(&exclude) {
+        if !is_online_only_path(&exclude)
+            && let Ok(content) = fs::read_to_string(&exclude)
+        {
             matcher.add_rules_from_str("", &content);
         }
 
@@ -144,7 +148,9 @@ impl GitIgnoreMatcher {
 
         for level in chain {
             let ignore_file = level.join(".gitignore");
-            if let Ok(content) = fs::read_to_string(&ignore_file) {
+            if !is_online_only_path(&ignore_file)
+                && let Ok(content) = fs::read_to_string(&ignore_file)
+            {
                 let rel = level
                     .strip_prefix(repo_root)
                     .ok()

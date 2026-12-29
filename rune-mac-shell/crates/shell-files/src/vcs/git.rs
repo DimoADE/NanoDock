@@ -9,10 +9,16 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
 use crate::model::{FileEntry, SiteKind, VcsFileStatus, VcsKind, VcsRepoSummary, classify_local_path_site};
+use crate::win_shell::is_online_only_path;
 
 use super::gitignore::GitIgnoreMatcher;
 use super::svn::query_svn_directory_status;
@@ -165,6 +171,9 @@ pub fn find_git_repo(dir: &Path) -> Option<(PathBuf, PathBuf)> {
 }
 
 fn resolve_gitdir_pointer(worktree_root: &Path, dot_git_file: &Path) -> Option<PathBuf> {
+    if is_online_only_path(dot_git_file) {
+        return None;
+    }
     let content = fs::read_to_string(dot_git_file).ok()?;
     let first_line = content.lines().next()?.trim();
     let target_raw = first_line
@@ -183,7 +192,17 @@ fn resolve_gitdir_pointer(worktree_root: &Path, dot_git_file: &Path) -> Option<P
     } else {
         worktree_root.join(target_path)
     };
-    if is_unsafe_vcs_path(&resolved) || !resolved.is_dir() {
+    if is_unsafe_vcs_path(&resolved) {
+        return None;
+    }
+    // Reject symlinks/junctions (`FILE_ATTRIBUTE_REPARSE_POINT`) so a local `.git` pointer
+    // cannot bounce through a local symlink onto a remote UNC share (A3-L1).
+    let meta = fs::symlink_metadata(&resolved).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    #[cfg(windows)]
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
         return None;
     }
     Some(resolved)
@@ -192,7 +211,11 @@ fn resolve_gitdir_pointer(worktree_root: &Path, dot_git_file: &Path) -> Option<P
 /// Parses `.git/HEAD` to extract the active branch name (or 7-character detached commit SHA).
 #[must_use]
 pub fn parse_git_head(git_dir: &Path) -> String {
-    let Ok(raw) = fs::read_to_string(git_dir.join("HEAD")) else {
+    let head_path = git_dir.join("HEAD");
+    if is_online_only_path(&head_path) {
+        return "HEAD".to_owned();
+    }
+    let Ok(raw) = fs::read_to_string(&head_path) else {
         return "HEAD".to_owned();
     };
     let line = raw.trim();
@@ -378,7 +401,10 @@ fn parse_single_index_entry(
 pub fn query_git_directory_status(dir: &Path, entries: &[FileEntry]) -> Option<VcsDirectoryStatus> {
     let (repo_root, git_dir) = find_git_repo(dir)?;
     let branch = parse_git_head(&git_dir);
-    let index_bytes = fs::read(git_dir.join("index")).ok();
+    let index_path = git_dir.join("index");
+    let index_bytes = (!is_online_only_path(&index_path))
+        .then(|| fs::read(&index_path).ok())
+        .flatten();
     let index_entries = index_bytes
         .as_deref()
         .and_then(|b| parse_git_index(b).ok())

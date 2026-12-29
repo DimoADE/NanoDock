@@ -92,6 +92,13 @@ pub struct FolderSizeResult {
     pub cancelled: bool,
 }
 
+/// Result returned by [`IndexSearchProvider`] metadata-aware search methods (`SR-P1-03`).
+#[derive(Debug, Clone, Default)]
+pub struct IndexedSearchResult {
+    pub entries: Vec<FileEntry>,
+    pub is_similar_fallback: bool,
+}
+
 /// Optional instant index provider (e.g. NanoSearch) accelerating scoped/global search and
 /// subtree folder-size aggregation under indexed local volumes, with transparent BFS fallback.
 pub trait IndexSearchProvider: Send + Sync {
@@ -102,6 +109,29 @@ pub trait IndexSearchProvider: Send + Sync {
     /// Queries the live index globally across all indexed volumes ("This PC", `SR-P0-02`).
     fn search_global(&self, _options: &SearchOptions) -> Option<Vec<FileEntry>> {
         None
+    }
+
+    /// Metadata-aware directory search preserving `is_similar_fallback` from the index (`SR-P1-03`).
+    fn search_directory_with_meta(
+        &self,
+        root: &Path,
+        _query: &str,
+        opts: &SearchOptions,
+        _limit: usize,
+    ) -> Option<IndexedSearchResult> {
+        self.search_indexed(root, opts)
+            .map(|entries| IndexedSearchResult { entries, is_similar_fallback: false })
+    }
+
+    /// Metadata-aware global search preserving `is_similar_fallback` from the index (`SR-P1-03`).
+    fn search_global_with_meta(
+        &self,
+        _query: &str,
+        opts: &SearchOptions,
+        _limit: usize,
+    ) -> Option<IndexedSearchResult> {
+        self.search_global(opts)
+            .map(|entries| IndexedSearchResult { entries, is_similar_fallback: false })
     }
 
     /// Aggregates recursive sizes of direct child directories under `parent` directly from the
@@ -231,38 +261,19 @@ pub fn search_global_with_provider(
         options.clone()
     };
 
-    let Some(candidates) = idx.search_global(&provider_opts) else {
+    let limit = options.max_results.max(1);
+    let Some(res) = idx.search_global_with_meta(&provider_opts.filter.query, &provider_opts, limit) else {
         return Ok(DirSnapshot::empty(generation, location));
     };
 
-    let limit = options.max_results.max(1);
     let mut matches = Vec::new();
     let mut truncated = false;
-
-    for mut entry in candidates {
+    for mut entry in res.entries {
         if cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "search cancelled"));
         }
-        let Some(spans) = compiled.evaluate_entry(&entry, now_unix) else {
+        if !accept_indexed_entry(&mut entry, &compiled, now_unix, has_content, options.match_case, cancel) {
             continue;
-        };
-        if has_content {
-            if entry.is_dir {
-                continue;
-            }
-            let Some(hit) = search_file_content(
-                &entry.path,
-                entry.cloud_state,
-                compiled.content_needles(),
-                options.match_case,
-                cancel,
-            ) else {
-                continue;
-            };
-            entry.content_snippet = Some(format!("L{}: {}", hit.line_number, hit.snippet));
-        }
-        if !spans.is_empty() {
-            entry.match_spans = spans;
         }
         matches.push(entry);
         if matches.len() >= limit {
@@ -272,14 +283,7 @@ pub fn search_global_with_provider(
     }
 
     sort_entries(&mut matches, options.sort);
-    Ok(finalize_snapshot(
-        generation,
-        location,
-        matches,
-        false,
-        truncated,
-        false,
-    ))
+    Ok(finalize_snapshot(generation, location, matches, false, truncated, res.is_similar_fallback))
 }
 
 /// Searches all entries inside a cached archive index (`shell-archive` LRU cache) using the
@@ -663,7 +667,7 @@ where
         });
     }
 
-    fn finish(mut self, sort: SortSpec, truncated: bool) -> DirSnapshot {
+    fn finish(mut self, sort: SortSpec, truncated: bool, is_similar_fallback: bool) -> DirSnapshot {
         sort_entries(&mut self.entries, sort);
         let snap = finalize_snapshot(
             self.generation,
@@ -671,11 +675,49 @@ where
             self.entries,
             self.is_network,
             truncated,
-            false,
+            is_similar_fallback,
         );
         (self.on_chunk)(snap.clone());
         snap
     }
+}
+
+fn accept_indexed_entry(
+    entry: &mut FileEntry,
+    compiled: &CompiledQuery,
+    now_unix: i64,
+    has_content: bool,
+    match_case: bool,
+    cancel: &CancelToken,
+) -> bool {
+    if let Some(spans) = compiled.evaluate_entry(entry, now_unix) {
+        if !spans.is_empty() {
+            entry.match_spans = spans;
+        }
+    } else if !compiled.evaluate_metadata_only(entry, now_unix) {
+        return false;
+    } else if entry.match_spans.is_empty()
+        && let Some((_, spans)) = fuzzy_score_terms(&entry.name, compiled.fuzzy_terms())
+        && !spans.is_empty()
+    {
+        entry.match_spans = spans;
+    }
+    if has_content {
+        if entry.is_dir {
+            return false;
+        }
+        let Some(hit) = search_file_content(
+            &entry.path,
+            entry.cloud_state,
+            compiled.content_needles(),
+            match_case,
+            cancel,
+        ) else {
+            return false;
+        };
+        entry.content_snippet = Some(format!("L{}: {}", hit.line_number, hit.snippet));
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -700,36 +742,20 @@ where
     } else {
         options.clone()
     };
-    let Some(indexed) = provider.search_indexed(root, &provider_opts) else {
+    let Some(res) =
+        provider.search_directory_with_meta(root, &provider_opts.filter.query, &provider_opts, limit)
+    else {
         return Ok(None);
     };
 
     let mut acc = StreamAccumulator::new(generation, location.clone(), false, on_chunk);
     let mut truncated = false;
-    for mut entry in indexed {
+    for mut entry in res.entries {
         if cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "search cancelled"));
         }
-        let Some(spans) = compiled.evaluate_entry(&entry, now_unix) else {
+        if !accept_indexed_entry(&mut entry, compiled, now_unix, has_content, options.match_case, cancel) {
             continue;
-        };
-        if has_content {
-            if entry.is_dir {
-                continue;
-            }
-            let Some(hit) = search_file_content(
-                &entry.path,
-                entry.cloud_state,
-                compiled.content_needles(),
-                options.match_case,
-                cancel,
-            ) else {
-                continue;
-            };
-            entry.content_snippet = Some(format!("L{}: {}", hit.line_number, hit.snippet));
-        }
-        if !spans.is_empty() {
-            entry.match_spans = spans;
         }
         acc.push(entry);
         if acc.entries.len() >= limit {
@@ -737,7 +763,7 @@ where
             break;
         }
     }
-    Ok(Some(acc.finish(options.sort, truncated)))
+    Ok(Some(acc.finish(options.sort, truncated, res.is_similar_fallback)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -861,7 +887,7 @@ where
         (acc.on_chunk)(snap.clone());
         return Ok(snap);
     }
-    Ok(acc.finish(options.sort, truncated))
+    Ok(acc.finish(options.sort, truncated, false))
 }
 
 fn strip_content_tokens(options: &SearchOptions) -> SearchOptions {

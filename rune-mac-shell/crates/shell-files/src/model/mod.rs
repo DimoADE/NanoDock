@@ -4,6 +4,7 @@ mod entries;
 mod location;
 mod operations;
 pub mod path_ext;
+mod preview_types;
 mod system;
 
 pub use entries::{
@@ -27,6 +28,11 @@ pub use operations::{
 pub use path_ext::{
     EXTENDED_PATH_THRESHOLD, encode_wide_extended_path, encode_wide_raw, needs_extended_prefix,
     strip_extended_prefix, to_extended_win32_path,
+};
+pub use preview_types::{
+    CodeTokenKind, ExifPhotoMeta, HexLine, HexPreviewData, HighlightedLine, HighlightedSpan,
+    MarkdownBlock, MediaPlaybackMeta, OfficeDocPreview, OfficeSheetPreview, OfficeSlidePreview,
+    PdfPagePreview, SvgPreviewData,
 };
 pub use system::{
     ArchivePreviewEntry, DirDeltaBatch, DirDeltaOp, FileTagDef, KnownFolderInfo, KnownFolderKind,

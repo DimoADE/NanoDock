@@ -817,4 +817,45 @@ fn op_p2_04_undo_stack_json_persistence_and_stale_artifact_pruning() {
     // Non-existent history file loads cleanly as empty stack.
     let empty = UndoStack::load_from_path(&tmp.path().join("missing.json")).unwrap();
     assert!(!empty.can_undo());
+
+    // Persisted overwrite backup files must survive UndoStack::drop and restore cleanly after reload.
+    let target_file = tmp.path().join("target_overwritten.txt");
+    let backup_file = tmp.path().join("target_overwritten.bak");
+    fs::write(&target_file, b"new-content").unwrap();
+    fs::write(&backup_file, b"original-content").unwrap();
+    let target_meta = fs::metadata(&target_file).unwrap();
+    let target_mod = target_meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+
+    let backup_history = tmp.path().join("undo_with_backup.json");
+    {
+        let mut persist_stack = UndoStack::new();
+        persist_stack.push(UndoRecord::Copy {
+            created: Vec::new(),
+            created_files: Vec::new(),
+            created_dirs: Vec::new(),
+            overwritten: vec![shell_files::OverwrittenBackup {
+                target: target_file.clone(),
+                backup: backup_file.clone(),
+                replaced_len: target_meta.len(),
+                replaced_modified_nanos: target_mod,
+            }],
+        });
+        persist_stack
+            .save_to_path(&backup_history)
+            .expect("save backup history");
+    }
+    assert!(
+        backup_file.is_file(),
+        "Drop of persisted UndoStack must preserve overwrite backup file"
+    );
+
+    let mut reloaded_backup =
+        UndoStack::load_from_path(&backup_history).expect("reload backup history");
+    assert_eq!(reloaded_backup.undo_len(), 1);
+    reloaded_backup.undo().expect("undo persisted overwrite");
+    assert_eq!(fs::read(&target_file).unwrap(), b"original-content");
 }

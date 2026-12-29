@@ -11,6 +11,7 @@ use super::model::{
 use super::op_toasts::{AclTakeoverEvent, OpToastEvent, UacContinuationEvent};
 use super::palette::FilesPaletteMode;
 use super::properties_window::PropertiesModalEvent;
+use super::quick_look_rich::QlRichAction;
 use super::search_bar::{SearchCategoryFilter, SearchScope};
 
 /// Top-level semantic UI action emitted by NanoFiles views for host controller consumption.
@@ -243,7 +244,12 @@ pub enum FilesViewAction {
     SetSort(FilesSortField, FilesSortDir),
     ToggleFoldersFirst,
     ToggleQuickLook(usize),
+    QuickLookPath(usize, String),
+    QuickLookAction(QlRichAction),
     CloseQuickLook,
+    SetGridZoom(f32),
+    StepPhotosZoom(f32),
+    UpdateColumnScrollOffset(String, f32),
     ToggleShowDropShelf,
     ToggleShowBookmarks,
     ToggleQuickAccess,

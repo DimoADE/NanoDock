@@ -24,6 +24,7 @@ use crate::service::types::{
     SearchQueryRequest, SearchQueryResponse, SearchResponse, SearchSortColumn, VolumeStatusEntry,
 };
 use crate::snapshot::codec::PublishedVolume;
+use crate::snapshot::mmap_store::save_mapped_published_atomic;
 use crate::snapshot::store::{load_snapshot, save_published};
 use crate::usn::types::VolumeFsKind;
 use crate::usn::volume::is_process_elevated;
@@ -138,7 +139,12 @@ impl BackendSink {
         if vols.is_empty() {
             return;
         }
-        if save_published(&path, &vols).is_ok() {
+        // Write zero-copy `NSIDX02M` columnar snapshot by default (transparently loaded by
+        // `load_snapshot`), falling back to legacy Deflate only if mapped serialization fails.
+        if save_mapped_published_atomic(&path, &vols)
+            .or_else(|_| save_published(&path, &vols))
+            .is_ok()
+        {
             let mut st = self.state.write();
             st.dirty_since_snapshot = false;
             st.last_snapshot_at = Instant::now();

@@ -45,7 +45,7 @@ impl FilesWindowController {
             FilesAction::Selection(sel) => self.handle_selection_action(sel, state),
             FilesAction::FileOp(op) => self.handle_file_op_action(op, state, self_weak),
             FilesAction::Shelf(shelf) => self.handle_shelf_action(shelf, state, self_weak),
-            FilesAction::View(view) => self.handle_view_action(view, state),
+            FilesAction::View(view) => self.handle_view_action(view, state, self_weak),
             FilesAction::Tab(tab) => self.handle_tab_action(tab, state),
             FilesAction::Dialog(dialog) => self.handle_dialog_action(dialog, state, self_weak),
             FilesAction::Window(win) => self.handle_window_action(win, state),
@@ -172,16 +172,18 @@ impl FilesWindowController {
         }
     }
 
-    fn handle_view_action(&mut self, action: FilesViewAction, state: &mut NanoFilesState) {
-        if self.handle_search_v2_view_action(&action, state) {
+    fn handle_view_action(
+        &mut self,
+        action: FilesViewAction,
+        state: &mut NanoFilesState,
+        self_weak: &Weak<Mutex<Self>>,
+    ) {
+        if self.handle_search_v2_view_action(&action, state)
+            || self.handle_preview_v4_view_action(&action, state, self_weak)
+        {
             return;
         }
         match action {
-            FilesViewAction::SetViewMode(mode) => {
-                self.view_mode = mode;
-                state.view_mode = mode;
-                self.sync_inline_preview(state);
-            }
             FilesViewAction::SetSort(field, dir) => {
                 self.sort_field = field;
                 self.sort_dir = dir;
@@ -215,10 +217,7 @@ impl FilesWindowController {
                 state.quick_look.visible = false;
                 self.quick_look_path = None;
                 self.quick_look_stamp = None;
-            }
-            FilesViewAction::ToggleInspectorPreview => {
-                state.inspector_visible = !state.inspector_visible;
-                self.sync_inline_preview(state);
+                self.preview_v4.ql_video_playing = false;
             }
             FilesViewAction::ToggleSidebarMoreMenu => {
                 toggle_toolbar_menu(state, FilesToolbarMenu::SidebarMore);
@@ -227,17 +226,20 @@ impl FilesWindowController {
                 toggle_toolbar_menu(state, FilesToolbarMenu::Actions);
             }
             FilesViewAction::ToggleSortMenu => toggle_toolbar_menu(state, FilesToolbarMenu::Sort),
-            FilesViewAction::UpdateScrollOffset(pane, offset) => {
-                if let Some(tab) = state.pane_mut(pane).current_tab_mut() {
-                    tab.scroll_offset = offset.max(0.0);
-                }
-            }
             FilesViewAction::UpdateViewportHeight(h) => {
                 if h.is_finite() && h > 0.0 {
                     state.viewport_height = h;
                 }
             }
-            FilesViewAction::ToggleShowDropShelf
+            FilesViewAction::SetViewMode(_)
+            | FilesViewAction::QuickLookPath(..)
+            | FilesViewAction::QuickLookAction(_)
+            | FilesViewAction::SetGridZoom(_)
+            | FilesViewAction::StepPhotosZoom(_)
+            | FilesViewAction::UpdateColumnScrollOffset(..)
+            | FilesViewAction::UpdateScrollOffset(..)
+            | FilesViewAction::ToggleInspectorPreview
+            | FilesViewAction::ToggleShowDropShelf
             | FilesViewAction::ToggleShowBookmarks
             | FilesViewAction::ToggleQuickAccess
             | FilesViewAction::ToggleCloud

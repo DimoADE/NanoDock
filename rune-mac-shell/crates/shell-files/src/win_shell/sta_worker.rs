@@ -26,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::model::{OpenWithApp, ShellMenuItem, TerminalKind};
+use crate::vfs::ensure_os_shell_safe_path;
 
 use super::actions::{
     delete_to_trash_sta, eject_disk_sta, open_file_sta, open_in_terminal, open_with_app_sta,
@@ -231,51 +232,63 @@ impl StaShellWorker {
 
     /// Moves files or directories into the Windows Recycle Bin via `IFileOperation`.
     pub fn delete_to_trash(&self, paths: Vec<PathBuf>) -> io::Result<()> {
+        for path in &paths {
+            let _ = ensure_os_shell_safe_path(path)?;
+        }
         self.dispatch(self.normal_timeout, |r| StaRequest::DeleteToTrash(paths, r))
     }
 
     /// Opens a file or folder with its default Windows Shell association.
     pub fn open_file(&self, path: PathBuf) -> io::Result<()> {
+        let _ = ensure_os_shell_safe_path(&path)?;
         self.dispatch(self.normal_timeout, |r| StaRequest::OpenFile(path, r))
     }
 
     /// Displays the Windows "Open With" dialog for `path`.
     pub fn open_with_dialog(&self, path: PathBuf) -> io::Result<()> {
+        let _ = ensure_os_shell_safe_path(&path)?;
         self.dispatch(self.interactive_timeout, |r| StaRequest::OpenWithDialog(path, r))
     }
 
     /// Queries Windows Shell associated applications ("Open With" list) for `path`.
     pub fn query_open_with_apps(&self, path: PathBuf) -> io::Result<Vec<OpenWithApp>> {
+        let _ = ensure_os_shell_safe_path(&path)?;
         self.dispatch(self.normal_timeout, |r| StaRequest::QueryOpenWithApps(path, r))
     }
 
     /// Opens `path` using a specific Windows Shell handler returned by [`Self::query_open_with_apps`].
     pub fn open_with_app(&self, path: PathBuf, handler_id: String) -> io::Result<()> {
+        let _ = ensure_os_shell_safe_path(&path)?;
         self.dispatch(self.normal_timeout, |r| StaRequest::OpenWithApp(path, handler_id, r))
     }
 
     /// Asks the Windows shell to safely eject a removable or optical drive.
     pub fn eject_disk(&self, path: PathBuf) -> io::Result<()> {
+        let _ = ensure_os_shell_safe_path(&path)?;
         self.dispatch(self.normal_timeout, |r| StaRequest::EjectDisk(path, r))
     }
 
     /// Displays the native Windows Properties dialog for `path`.
     pub fn show_properties(&self, path: PathBuf) -> io::Result<()> {
+        let _ = ensure_os_shell_safe_path(&path)?;
         self.dispatch(self.interactive_timeout, |r| StaRequest::ShowProperties(path, r))
     }
 
     /// Opens `dir` in the requested terminal (`WindowsTerminal`, `PowerShell`, or `Cmd`).
     pub fn open_in_terminal(&self, dir: PathBuf, terminal: TerminalKind) -> io::Result<()> {
+        let _ = ensure_os_shell_safe_path(&dir)?;
         self.dispatch(self.normal_timeout, |r| StaRequest::OpenInTerminal(dir, terminal, r))
     }
 
     /// On-demand query of Windows Shell context menu extensions for `path`.
     pub fn query_system_context_menu(&self, path: PathBuf) -> io::Result<Vec<ShellMenuItem>> {
+        let _ = ensure_os_shell_safe_path(&path)?;
         self.dispatch(self.normal_timeout, |r| StaRequest::QueryContextMenu(path, r))
     }
 
     /// Invokes a previously queried system context menu command ID for `path`.
     pub fn invoke_system_context_menu(&self, path: PathBuf, command_id: u32) -> io::Result<()> {
+        let _ = ensure_os_shell_safe_path(&path)?;
         self.dispatch(self.normal_timeout, |r| StaRequest::InvokeContextMenu(path, command_id, r))
     }
 
@@ -287,6 +300,7 @@ impl StaShellWorker {
         screen_x_px: i32,
         screen_y_px: i32,
     ) -> io::Result<bool> {
+        let _ = ensure_os_shell_safe_path(&path)?;
         self.dispatch(self.interactive_timeout, |r| {
             StaRequest::ShowNativeContextMenu(path, screen_x_px, screen_y_px, r)
         })

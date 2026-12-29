@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use nano_i18n::UiLocale;
 use shell_files::archive::is_archive_writable;
-use shell_files::fs_listing::{CompiledFilter, sort_entries};
+use shell_files::fs_listing::{CompiledFilter, sort_entries_adaptive};
 use shell_files::remote::{CallbackCredentialStore, RemoteCredentialStore, RemoteSecret};
 use shell_files::{
     ArchiveUri, BrowseLocation, DirDeltaBatch, DirDeltaOp, FileTagDef, FilesEngine, FilesEvent,
@@ -369,7 +369,7 @@ impl FilesWindowController {
                     .is_some_and(|p| normalize_win_path_key(p) == dir_key)
                 {
                     if apply_delta_ops_to_vec(&mut tab.raw_entries, &batch.ops, &compiled) {
-                        sort_entries(&mut tab.raw_entries, sort);
+                        sort_entries_adaptive(&mut tab.raw_entries, sort);
                         let _ = tab.reconcile_selection(None, false);
                         dirty_tabs.push((pane_idx, tab_idx));
                     }
@@ -378,7 +378,7 @@ impl FilesWindowController {
                 if let Some(children) = tab.expanded_children.get_mut(&batch.dir)
                     && apply_delta_ops_to_vec(children, &batch.ops, &compiled)
                 {
-                    sort_entries(children, sort);
+                    sort_entries_adaptive(children, sort);
                     dirty_tabs.push((pane_idx, tab_idx));
                 }
             }
@@ -721,16 +721,19 @@ impl FilesWindowController {
             } => {
                 let link_path = Path::new(parent_dir).join(link_name.trim());
                 let target = Path::new(target_path.trim());
-                if let Some(eng) = self.engine.as_ref() {
-                    match eng.create_symlink_entry(&link_path, target, *is_dir) {
-                        Ok(()) => {
-                            self.pending_select = Some(PendingSelect::single(link_path));
-                            self.reload_active_pane(*pane);
-                        }
-                        Err(err) => {
-                            eprintln!("[feat-files] create_symlink_entry failed: {err}");
-                        }
+                let res = self
+                    .engine
+                    .as_ref()
+                    .map(|eng| eng.create_symlink_entry(&link_path, target, *is_dir));
+                match res {
+                    Some(Ok(())) => {
+                        self.pending_select = Some(PendingSelect::single(link_path));
+                        self.reload_active_pane(*pane);
                     }
+                    Some(Err(err)) => {
+                        self.push_action_error_toast("create_symlink", &err.to_string(), state);
+                    }
+                    None => {}
                 }
                 true
             }
@@ -885,53 +888,84 @@ impl FilesWindowController {
     }
 }
 
-fn apply_delta_ops_to_vec(
+pub(super) fn apply_delta_ops_to_vec(
     entries: &mut Vec<shell_files::FileEntry>,
     ops: &[DirDeltaOp],
     compiled: &CompiledFilter,
 ) -> bool {
+    if ops.is_empty() {
+        return false;
+    }
+    let mut index: HashMap<String, usize> = HashMap::with_capacity(entries.len() + ops.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        index.insert(normalize_win_path_key(&entry.path), idx);
+    }
+
     let mut changed = false;
     for op in ops {
         match op {
             DirDeltaOp::Upsert(entry) => {
                 let key = normalize_win_path_key(&entry.path);
                 let matches = compiled.matches_entry(entry);
-                if let Some(slot) = entries
-                    .iter_mut()
-                    .find(|e| normalize_win_path_key(&e.path) == key)
-                {
+                if let Some(&pos) = index.get(&key) {
                     if matches {
-                        *slot = entry.clone();
+                        entries[pos] = entry.clone();
                     } else {
-                        entries.retain(|e| normalize_win_path_key(&e.path) != key);
+                        remove_delta_entry_by_key(entries, &mut index, &key);
                     }
                     changed = true;
                 } else if matches {
+                    let pos = entries.len();
                     entries.push(entry.clone());
+                    index.insert(key, pos);
                     changed = true;
                 }
             }
             DirDeltaOp::Remove { path } => {
                 let key = normalize_win_path_key(path);
-                let before = entries.len();
-                entries.retain(|e| normalize_win_path_key(&e.path) != key);
-                if entries.len() != before {
+                if remove_delta_entry_by_key(entries, &mut index, &key) {
                     changed = true;
                 }
             }
             DirDeltaOp::Rename { from, to } => {
                 let from_key = normalize_win_path_key(from);
                 let to_key = normalize_win_path_key(&to.path);
-                entries.retain(|e| {
-                    let k = normalize_win_path_key(&e.path);
-                    k != from_key && k != to_key
-                });
-                if compiled.matches_entry(to) {
+                let removed_from = remove_delta_entry_by_key(entries, &mut index, &from_key);
+                let matches = compiled.matches_entry(to);
+                if let Some(&pos) = index.get(&to_key) {
+                    if matches {
+                        entries[pos] = to.clone();
+                    } else {
+                        remove_delta_entry_by_key(entries, &mut index, &to_key);
+                    }
+                    changed = true;
+                } else if matches {
+                    let pos = entries.len();
                     entries.push(to.clone());
+                    index.insert(to_key, pos);
+                    changed = true;
+                } else if removed_from {
+                    changed = true;
                 }
-                changed = true;
             }
         }
     }
     changed
+}
+
+fn remove_delta_entry_by_key(
+    entries: &mut Vec<shell_files::FileEntry>,
+    index: &mut HashMap<String, usize>,
+    key: &str,
+) -> bool {
+    let Some(pos) = index.remove(key) else {
+        return false;
+    };
+    let last_idx = entries.len() - 1;
+    entries.swap_remove(pos);
+    if pos < last_idx {
+        let moved_key = normalize_win_path_key(&entries[pos].path);
+        index.insert(moved_key, pos);
+    }
+    true
 }

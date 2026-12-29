@@ -10,6 +10,10 @@ use shell_ui::UiLocale;
 use shell_ui::colors::FilesColors;
 use shell_ui::i18n::files::{FilesStrings, files_strings};
 
+/// Maximum number of diff rows materialized in a single compare panel frame to keep node counts
+/// bounded even when comparing directories with 10,000+ differences.
+pub const COMPARE_MAX_VISIBLE_ROWS: usize = 200;
+
 /// Per-entry classification produced by comparing the left and right panes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FolderDiffKind {
@@ -182,7 +186,6 @@ where
     let s = files_strings(locale);
     let palette = theme.palette();
     let counts = compare.counts;
-    let total_newer = counts.newer_left + counts.newer_right;
     let has_diffs = counts.total_diffs() > 0;
     let (toggle_cb, select_cb, sync_cb, close_cb) = (
         on_event.clone(),
@@ -198,7 +201,8 @@ where
         .center_y()
         .child(build_counter_pill("left", s.compare_only_left, counts.only_left, colors.diff_only_left_bg, colors.diff_only_left_fg))
         .child(build_counter_pill("right", s.compare_only_right, counts.only_right, colors.diff_only_right_bg, colors.diff_only_right_fg))
-        .child(build_counter_pill("newer", s.compare_newer_left, total_newer, colors.diff_newer_bg, colors.diff_newer_fg))
+        .child(build_counter_pill("newer-left", s.compare_newer_left, counts.newer_left, colors.diff_newer_bg, colors.diff_newer_fg))
+        .child(build_counter_pill("newer-right", s.compare_newer_right, counts.newer_right, colors.diff_newer_bg, colors.diff_newer_fg))
         .child(build_counter_pill("different", s.compare_different, counts.different, colors.diff_different_bg, colors.diff_different_fg))
         .child(build_counter_pill("identical", s.compare_identical, counts.identical, colors.input_well_bg, palette.label_secondary));
 
@@ -307,8 +311,32 @@ where
                 .child(text(s.compare_identical).font(TextStyle::new(12.5, 500.0)).color(palette.label_tertiary)),
         );
     } else {
-        for (idx, item) in visible.into_iter().enumerate() {
+        let total_visible = visible.len();
+        let rendered_count = total_visible.min(COMPARE_MAX_VISIBLE_ROWS);
+        for (idx, item) in visible.into_iter().take(rendered_count).enumerate() {
             list = list.child(build_compare_row(idx, item, theme, colors, locale, on_event.clone()));
+        }
+        if total_visible > rendered_count {
+            list = list.child(
+                row()
+                    .key("nanofiles-compare-truncation-badge")
+                    .w_full()
+                    .py(10.0)
+                    .center()
+                    .child(
+                        row()
+                            .h(22.0)
+                            .px(10.0)
+                            .radius(11.0)
+                            .center()
+                            .fill(colors.status_pill_bg)
+                            .child(
+                                text(format!("{rendered_count} / {total_visible} {}", s.items_unit))
+                                    .font(TextStyle::new(11.0, 560.0).tabular_nums())
+                                    .color(theme.accent_color()),
+                            ),
+                    ),
+            );
         }
     }
 
@@ -552,5 +580,35 @@ mod tests {
             assert!(build_folder_compare_bar(&view, &th, &cols, UiLocale::ZhCn, |_: &mut (), _| {}).is_some());
             assert!(build_folder_compare_panel(&view, &th, &cols, UiLocale::ZhTw, |_: &mut (), _| {}).is_some());
         }
+    }
+
+    #[test]
+    fn compare_panel_caps_rendered_rows_and_splits_newer_counters() {
+        let rows: Vec<FolderCompareRow> = (0..(COMPARE_MAX_VISIBLE_ROWS + 50))
+            .map(|idx| FolderCompareRow {
+                relative_path: format!("file_{idx}.txt"),
+                is_dir: false,
+                kind: if idx % 2 == 0 { FolderDiffKind::NewerLeft } else { FolderDiffKind::NewerRight },
+                left_size: Some("1 KB".to_owned()),
+                left_modified: None,
+                right_size: Some("1 KB".to_owned()),
+                right_modified: None,
+                selected: false,
+            })
+            .collect();
+        let counts = FolderCompareCounts::from_rows(&rows);
+        assert_eq!(counts.newer_left, 125);
+        assert_eq!(counts.newer_right, 125);
+        let view = FolderCompareView {
+            active: true,
+            left_root: "C:\\A".to_owned(),
+            right_root: "D:\\B".to_owned(),
+            show_diffs_only: true,
+            counts,
+            rows,
+        };
+        let th = MacTheme::default();
+        let cols = files_colors(false, false);
+        assert!(build_folder_compare_panel(&view, &th, &cols, UiLocale::EnUs, |_: &mut (), _| {}).is_some());
     }
 }

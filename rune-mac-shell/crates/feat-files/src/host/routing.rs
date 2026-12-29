@@ -41,6 +41,7 @@ pub fn map_view_mode(raw: u32) -> FilesViewMode {
     match raw {
         1 => FilesViewMode::Grid,
         2 => FilesViewMode::Columns,
+        3 => FilesViewMode::Photos,
         _ => FilesViewMode::List,
     }
 }

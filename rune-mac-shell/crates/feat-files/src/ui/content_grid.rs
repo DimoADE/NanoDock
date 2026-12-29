@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use macos_kit::icons::MacIcon;
 use macos_kit::{MacTheme, VirtualViewportSpec, compute_virtual_slice};
 use rune::{
-    Color, El, PointerPress, ScrollPos, ScrollSpec, TextStyle, Tx, col, el, icon, row, text,
+    Color, El, PointerPress, ScrollPos, ScrollSpec, TextStyle, Tx, WheelEvent, col, el, icon, row,
+    text,
 };
 
 use shell_ui::colors::FilesColors;
@@ -16,17 +17,29 @@ use super::drag::{attach_entry_drag, entry_dim_opacity};
 use super::entry_icon::build_entry_icon_slot;
 use super::marquee::{clear_pane_selection, handle_grid_marquee_drag};
 use super::model::{FilesAction, FilesFileOpAction, FilesNavAction, FilesSelectionAction, FilesViewAction, FilesContextMenuState, FilesEntryItem, FilesTabState};
-use super::state::NanoFilesState;
+use super::state::{GRID_DEFAULT_ZOOM_PX, GRID_MAX_ZOOM_PX, GRID_MIN_ZOOM_PX, NanoFilesState};
 
-pub(super) const GRID_TILE_W_DIP: f32 = 112.0;
-pub(super) const GRID_TILE_H_DIP: f32 = 114.0;
 pub(super) const GRID_GAP_DIP: f32 = 10.0;
 pub(super) const GRID_PAD_DIP: f32 = 14.0;
-pub(super) const GRID_ROW_STRIDE_DIP: f32 = GRID_TILE_H_DIP + GRID_GAP_DIP;
 
-pub(super) fn grid_columns(content_width: f32) -> usize {
-    let usable_w = (content_width - GRID_PAD_DIP * 2.0).max(GRID_TILE_W_DIP);
-    (((usable_w + GRID_GAP_DIP) / (GRID_TILE_W_DIP + GRID_GAP_DIP)).floor() as usize).max(1)
+/// Computes scaled `(tile_w, tile_h, row_stride)` in DIPs from `zoom_px` (`72.0..=220.0`).
+#[must_use]
+pub(crate) fn grid_tile_metrics(zoom_px: f32) -> (f32, f32, f32) {
+    let w = if zoom_px.is_finite() {
+        zoom_px.clamp(GRID_MIN_ZOOM_PX, GRID_MAX_ZOOM_PX)
+    } else {
+        GRID_DEFAULT_ZOOM_PX
+    };
+    let h = (w + 2.0).round();
+    (w, h, h + GRID_GAP_DIP)
+}
+
+/// Computes the Grid column count for `content_width` at `zoom_px`.
+#[must_use]
+pub(crate) fn grid_columns_for_zoom(content_width: f32, zoom_px: f32) -> usize {
+    let (tile_w, _, _) = grid_tile_metrics(zoom_px);
+    let usable_w = (content_width - GRID_PAD_DIP * 2.0).max(tile_w);
+    (((usable_w + GRID_GAP_DIP) / (tile_w + GRID_GAP_DIP)).floor() as usize).max(1)
 }
 
 /// Builds the continuous-rounded thumbnail icon grid view for `pane_idx`.
@@ -45,12 +58,13 @@ pub fn build_grid_view(
     }
 
     const GRID_PRELOAD_OVERSCAN_ROWS: usize = 12;
-    let cols = grid_columns(content_width);
+    let (tile_w, tile_h, row_stride) = grid_tile_metrics(state.grid_zoom_px);
+    let cols = grid_columns_for_zoom(content_width, tile_w);
     let total_rows = tab.entries.len().div_ceil(cols);
     let slice = compute_virtual_slice(
         VirtualViewportSpec::new(
             total_rows,
-            GRID_ROW_STRIDE_DIP,
+            row_stride,
             tab.scroll_offset,
             viewport_h.max(1.0),
         )
@@ -88,6 +102,8 @@ pub fn build_grid_view(
                 &selection,
                 entry,
                 entry_idx,
+                tile_w,
+                tile_h,
                 theme,
                 colors,
             ));
@@ -129,11 +145,21 @@ pub fn build_grid_view(
         .on_drag(move |st: &mut NanoFilesState, d, tx| {
             handle_grid_marquee_drag(st, d, tx, pane_idx, cols);
         })
+        .on_wheel(|st: &mut NanoFilesState, ev: WheelEvent, _tx| {
+            if (ev.mods.ctrl || ev.mods.cmd) && ev.dy.abs() > 0.1 {
+                let delta = if ev.dy < 0.0 { 12.0 } else { -12.0 };
+                let next = st.set_grid_zoom(st.grid_zoom_px + delta);
+                st.dispatch(FilesAction::View(FilesViewAction::SetGridZoom(next)));
+                true
+            } else {
+                false
+            }
+        })
         .scroll(ScrollSpec::default())
         .on_scroll_offset(move |pos: ScrollPos| {
             let offset_y = pos.offset[1].max(0.0);
             let next = compute_virtual_slice(
-                VirtualViewportSpec::new(total_rows, GRID_ROW_STRIDE_DIP, offset_y, vp_h)
+                VirtualViewportSpec::new(total_rows, row_stride, offset_y, vp_h)
                     .with_overscan(GRID_PRELOAD_OVERSCAN_ROWS),
             );
             let next_win = (next.start, next.end);
@@ -262,13 +288,16 @@ fn build_grid_tile_visuals(
     entry: &FilesEntryItem,
     is_selected: bool,
     active_selection: bool,
+    tile_w: f32,
     theme: &MacTheme,
     colors: &FilesColors,
 ) -> (El, El) {
     let palette = theme.palette();
     let has_thumb = entry.thumbnail.is_some();
+    let well_sz = (tile_w * 0.57).clamp(44.0, 148.0).round();
+    let icon_sz = (well_sz * 0.75).clamp(32.0, 128.0).round();
     let thumb_well = el()
-        .size(64.0, 64.0)
+        .size(well_sz, well_sz)
         .radius(12.0)
         .continuous_corners()
         .center()
@@ -290,7 +319,7 @@ fn build_grid_tile_visuals(
         .child(build_entry_icon_slot(
             entry.thumbnail.as_ref(),
             entry.icon_kind,
-            48.0,
+            icon_sz,
             false,
             colors,
             theme,
@@ -299,7 +328,7 @@ fn build_grid_tile_visuals(
     let is_renaming = state.inline_rename_path.as_deref() == Some(entry.path.as_str());
     let label_pill = if is_renaming {
         row()
-            .w(GRID_TILE_W_DIP - 8.0)
+            .w((tile_w - 8.0).max(56.0))
             .child(super::content_list::build_inline_rename_input(
                 state,
                 pane_idx,
@@ -309,7 +338,7 @@ fn build_grid_tile_visuals(
             ))
     } else {
         row()
-            .max_w(GRID_TILE_W_DIP - 8.0)
+            .max_w((tile_w - 8.0).max(56.0))
             .px(6.0)
             .py(2.0)
             .radius(5.0)
@@ -368,6 +397,8 @@ fn build_grid_tile(
     selection: &SelectionLookup<'_>,
     entry: &FilesEntryItem,
     entry_idx: usize,
+    tile_w: f32,
+    tile_h: f32,
     theme: &MacTheme,
     colors: &FilesColors,
 ) -> El {
@@ -379,6 +410,7 @@ fn build_grid_tile(
         entry,
         is_selected,
         active_selection,
+        tile_w,
         theme,
         colors,
     );
@@ -398,7 +430,7 @@ fn build_grid_tile(
             .key(format!("nanofiles-tile-p{pane_idx}-{entry_idx}"))
             .role("listitem")
             .label(&entry.display_name)
-            .size(GRID_TILE_W_DIP, GRID_TILE_H_DIP)
+            .size(tile_w, tile_h)
             .px(4.0)
             .py(6.0)
             .gap(6.0)

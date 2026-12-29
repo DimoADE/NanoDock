@@ -25,6 +25,7 @@ use crate::index::fid_table::NodeFids;
 use crate::index::volume_index::{
     PARENT_ROOT, UNKNOWN_MODIFIED_SECS, UNKNOWN_SIZE_BYTES, VolumeIndex, node_attr,
 };
+use crate::snapshot::codec::PublishedVolume;
 use crate::snapshot::crc32::Crc32Hasher;
 use crate::snapshot::store::replace_file_atomic;
 use crate::usn::types::{Fid, Usn, VolumeFsKind};
@@ -262,13 +263,26 @@ pub fn save_mapped_snapshot_atomic(path: &Path, volumes: &[Arc<VolumeIndex>]) ->
     if volumes.len() > MAX_VOLUMES {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "too many volumes"));
     }
+    let prepared = volumes.iter().map(|v| prepare_volume(v)).collect::<io::Result<Vec<_>>>()?;
+    save_prepared_mapped_atomic(path, &prepared)
+}
+
+pub(crate) fn save_mapped_published_atomic(path: &Path, volumes: &[PublishedVolume]) -> io::Result<()> {
+    if volumes.len() > MAX_VOLUMES {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "too many volumes"));
+    }
+    let prepared = volumes.iter().map(|v| prepare_volume(&v.inner.read())).collect::<io::Result<Vec<_>>>()?;
+    save_prepared_mapped_atomic(path, &prepared)
+}
+
+fn save_prepared_mapped_atomic(path: &Path, prepared: &[PreparedVolume]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let tmp_path = path.with_extension(format!("nsidxm.tmp.{}", std::process::id()));
     let write_res = (|| -> io::Result<()> {
         let mut file = File::create(&tmp_path)?;
-        write_mapped_snapshot_to_file(&mut file, volumes)?;
+        write_prepared_snapshot_to_file(&mut file, prepared)?;
         file.sync_all()?;
         Ok(())
     })();
@@ -524,19 +538,14 @@ fn encode_meta_blob(
     Ok(buf)
 }
 
-fn write_mapped_snapshot_to_file(file: &mut File, volumes: &[Arc<VolumeIndex>]) -> io::Result<()> {
-    let prepared: Vec<PreparedVolume> = volumes
-        .iter()
-        .map(|v| prepare_volume(v))
-        .collect::<io::Result<_>>()?;
-
+fn write_prepared_snapshot_to_file(file: &mut File, prepared: &[PreparedVolume]) -> io::Result<()> {
     let vol_count = prepared.len();
     let table_offset = MMAP_HEADER_BYTES;
     let mut cursor = align_up(table_offset + vol_count * VOLUME_ENTRY_BYTES);
     let mut table_bytes = Vec::with_capacity(vol_count * VOLUME_ENTRY_BYTES);
     let mut section_offsets: Vec<[usize; 7]> = Vec::with_capacity(vol_count);
 
-    for p in &prepared {
+    for p in prepared {
         let slices = p.section_slices();
         let mut entry = [0u8; VOLUME_ENTRY_BYTES];
         entry[0] = p.volume_id;
@@ -672,7 +681,6 @@ fn validate_volume_entry(
     }
 
     let (mount_point, volume_guid, label) = parse_leading_meta_strings(bytes, meta_blob)?;
-    let _ = parse_volume_meta_blob(byte_range(bytes, meta_blob), n)?;
 
     Some(MappedVolumeDescriptor {
         volume_id,

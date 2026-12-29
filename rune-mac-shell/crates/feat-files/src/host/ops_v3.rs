@@ -122,7 +122,9 @@ impl OpsV3ControllerState {
         self.properties_paths.clear();
         self.active_hash_request_id = 0;
         self.folder_compare_request_id = 0;
-        self.isolated_shell_host = None;
+        if let Some(host) = self.isolated_shell_host.take() {
+            host.shutdown();
+        }
     }
 }
 
@@ -418,7 +420,6 @@ impl FilesWindowController {
                         s.acl_takeover_btn.to_owned(),
                         Some(dir.to_string_lossy().into_owned()),
                         Vec::new(),
-                        None,
                         state,
                     );
                     self.reload_active_pane(self.active_pane);
@@ -590,7 +591,8 @@ impl FilesWindowController {
         partition_shell_menu_entries(&raw, &self.ops_v3.context_menu_pins)
     }
 
-    /// Invokes a third-party Shell context menu command preferring the isolated host (`OP-P1-06`).
+    /// Invokes a third-party Shell context menu command strictly through the isolated child host
+    /// (`OP-P1-06`). Never falls back to in-process `StaShellWorker` execution.
     pub(super) fn invoke_shell_menu_cmd_v3(
         &self,
         cmd_id: u32,
@@ -599,29 +601,24 @@ impl FilesWindowController {
         let Some(target) = self.context_menu_target.clone() else {
             return;
         };
+        if !self.is_path_os_shell_safe(&target) {
+            return;
+        }
         if let Some(eng) = self.engine.as_ref()
             && self.is_headless
         {
             let _ = eng.invoke_system_context_menu_isolated(&target, cmd_id);
             return;
         }
-        let isolated = self.ops_v3.isolated_shell_host.clone();
-        let sta = self.sta_shell.clone();
+        let Some(isolated) = self.ops_v3.isolated_shell_host.clone() else {
+            return;
+        };
         let handle = self.handle.clone();
         let weak = Weak::clone(self_weak);
         let _ = std::thread::Builder::new()
             .name("nanofiles-shell-cmd".into())
             .spawn(move || {
-                let isolated_res = isolated
-                    .as_ref()
-                    .map(|client| client.invoke_context_menu(&target, cmd_id));
-                let ok = match isolated_res {
-                    Some(Ok(())) => true,
-                    _ => sta
-                        .as_ref()
-                        .is_some_and(|w| w.invoke_system_context_menu(target.clone(), cmd_id).is_ok()),
-                };
-                if ok {
+                if invoke_shell_menu_isolated_strict(Some(isolated.as_ref()), &target, cmd_id) {
                     super::file_ops::notify_dirs_after_shell_cmd(target, handle, weak);
                 }
             });
@@ -640,12 +637,22 @@ impl FilesWindowController {
             title,
             Some(error.to_owned()),
             Vec::new(),
-            None,
             state,
         );
     }
 
-    fn push_op_toast(
+    pub(super) fn push_op_toast(
+        &mut self,
+        kind: OpToastKind,
+        title: String,
+        detail: Option<String>,
+        locking_processes: Vec<LockingProcessInfo>,
+        state: &mut NanoFilesState,
+    ) -> u64 {
+        self.push_op_toast_inner(kind, title, detail, locking_processes, None, state)
+    }
+
+    fn push_op_toast_inner(
         &mut self,
         kind: OpToastKind,
         title: String,
@@ -709,7 +716,7 @@ impl FilesWindowController {
                 path: failure.path.clone(),
                 dest_dir: progress.dest_dir.clone(),
             };
-            self.push_op_toast(
+            self.push_op_toast_inner(
                 OpToastKind::LockingProcess,
                 title,
                 Some(failure.reason.clone()),
@@ -897,6 +904,28 @@ impl FilesWindowController {
             global_shared_shelf_hub().push_items(SharedShelfOrigin::NanoFiles, items);
         }
     }
+}
+
+/// Queries third-party Shell menu items strictly via the isolated child host (`OP-P1-06`).
+/// Degrades cleanly to `Vec::new()` on crash, timeout, or circuit-open without ever falling back
+/// to in-process `StaShellWorker`.
+pub(super) fn query_shell_menu_isolated_strict(
+    isolated: Option<&IsolatedShellHostClient>,
+    target: &Path,
+) -> Vec<shell_files::ShellMenuItem> {
+    isolated
+        .and_then(|client| client.query_context_menu(target).ok())
+        .unwrap_or_default()
+}
+
+/// Invokes a third-party Shell menu command strictly via the isolated child host (`OP-P1-06`).
+/// Returns `false` on failure without ever falling back to in-process `StaShellWorker`.
+pub(super) fn invoke_shell_menu_isolated_strict(
+    isolated: Option<&IsolatedShellHostClient>,
+    target: &Path,
+    cmd_id: u32,
+) -> bool {
+    isolated.is_some_and(|client| client.invoke_context_menu(target, cmd_id).is_ok())
 }
 
 /// Partitions raw Windows Shell menu items into `(pinned_top_level, remaining_submenu)` entries.

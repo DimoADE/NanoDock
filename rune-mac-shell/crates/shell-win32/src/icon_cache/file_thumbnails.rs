@@ -8,7 +8,7 @@
 //! - Enforces a hard worker concurrency cap (`<= 2`) and a strict byte-bounded in-memory LRU
 //!   cache (`64 MB` default, measured by `icon.pixels.len()`).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -28,12 +28,13 @@ use crate::icons::{
     IconRgba, StraightIconRgba, build_default_placeholder_folder_icon, downscale_icon_rgba_fast,
     hicon_to_rgba, normalize_icon_to_square_native,
 };
-use crate::photo_loader::decode_photo_file_rgba;
+use crate::photo_loader::{decode_photo_file_rgba, snap_thumbnail_tier_px};
 use crate::raii::OwnedHIcon;
 use crate::{ComGuard, is_process_shutting_down};
 
 use super::cache_key::IconCacheKey;
 use super::disk_cache::DiskIconCache;
+use super::segmented_cache::SegmentedDiskCache;
 
 /// Default hard memory cap for the in-memory thumbnail & file-icon LRU cache (`20 MiB`).
 pub const DEFAULT_THUMBNAIL_LRU_MAX_BYTES: usize = 20 * 1024 * 1024;
@@ -107,7 +108,7 @@ impl FileIconRequest {
             } => Self::Thumbnail {
                 path,
                 mtime_ns,
-                target_px: target_px.max(16),
+                target_px: snap_thumbnail_tier_px(target_px),
             },
         }
     }
@@ -247,18 +248,59 @@ struct FileThumbnailJob {
     request: FileIconRequest,
     cache_key: IconCacheKey,
     generation: u64,
+    priority_distance: u32,
+    enqueue_seq: u64,
 }
 
 struct JobQueueState {
-    jobs: VecDeque<FileThumbnailJob>,
+    jobs: Vec<FileThumbnailJob>,
+    next_seq: u64,
     shutdown: bool,
+}
+
+impl JobQueueState {
+    fn pop_highest_priority(&mut self) -> Option<FileThumbnailJob> {
+        let best_idx = self
+            .jobs
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, job)| (job.priority_distance, job.enqueue_seq))
+            .map(|(idx, _)| idx)?;
+        Some(self.jobs.swap_remove(best_idx))
+    }
+
+    fn sort_by_priority(&mut self) {
+        self.jobs
+            .sort_unstable_by_key(|job| (job.priority_distance, job.enqueue_seq));
+    }
+}
+
+fn evict_farther_thumbnail(
+    jobs: &mut Vec<FileThumbnailJob>,
+    new_distance: u32,
+    evicted_key: &mut Option<IconCacheKey>,
+) -> bool {
+    let worst = jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, j)| matches!(j.request, FileIconRequest::Thumbnail { .. }))
+        .max_by_key(|(_, j)| (j.priority_distance, j.enqueue_seq))
+        .map(|(idx, j)| (idx, j.priority_distance));
+    if let Some((idx, dist)) = worst
+        && dist > new_distance
+    {
+        *evicted_key = Some(jobs.swap_remove(idx).cache_key);
+        true
+    } else {
+        false
+    }
 }
 
 type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// Shared state passed to each background STA worker thread.
 struct WorkerShared {
-    cache: DiskIconCache,
+    segmented_cache: SegmentedDiskCache,
     queue: Arc<(Mutex<JobQueueState>, Condvar)>,
     lru: Arc<Mutex<ByteBoundedLruCache>>,
     in_flight: Arc<Mutex<HashSet<IconCacheKey>>>,
@@ -269,10 +311,12 @@ struct WorkerShared {
 }
 
 /// Asynchronous file-icon & image-thumbnail loader for NanoFiles with bounded concurrency
-/// (`<= 2` STA workers), strict `64 MB` in-memory LRU, `RNICON01` disk cache, scroll-pause
-/// debouncing, and `in_flight` deduplication.
+/// (`<= 2` STA workers), viewport-aware priority scheduling, strict `20 MiB` in-memory LRU,
+/// append-only packed segmented disk cache (`RNSEG01`), scroll-pause debouncing, and
+/// `in_flight` deduplication.
 pub struct FileThumbnailLoader {
     cache: DiskIconCache,
+    segmented_cache: SegmentedDiskCache,
     queue: Arc<(Mutex<JobQueueState>, Condvar)>,
     lru: Arc<Mutex<ByteBoundedLruCache>>,
     in_flight: Arc<Mutex<HashSet<IconCacheKey>>>,
@@ -306,9 +350,11 @@ impl FileThumbnailLoader {
         worker_count: usize,
     ) -> Self {
         let workers = worker_count.clamp(1, MAX_THUMBNAIL_WORKERS);
+        let segmented_cache = SegmentedDiskCache::open(cache.dir().to_path_buf());
         let queue = Arc::new((
             Mutex::new(JobQueueState {
-                jobs: VecDeque::with_capacity(THUMBNAIL_QUEUE_CAPACITY),
+                jobs: Vec::with_capacity(THUMBNAIL_QUEUE_CAPACITY),
+                next_seq: 1,
                 shutdown: false,
             }),
             Condvar::new(),
@@ -322,7 +368,7 @@ impl FileThumbnailLoader {
 
         for idx in 0..workers {
             let shared = WorkerShared {
-                cache: cache.clone(),
+                segmented_cache: segmented_cache.clone(),
                 queue: Arc::clone(&queue),
                 lru: Arc::clone(&lru),
                 in_flight: Arc::clone(&in_flight),
@@ -338,6 +384,7 @@ impl FileThumbnailLoader {
 
         Self {
             cache,
+            segmented_cache,
             queue,
             lru,
             in_flight,
@@ -380,24 +427,48 @@ impl FileThumbnailLoader {
     /// Clears the in-memory LRU cache, pending work queue, in-flight set, and disk cache files.
     pub fn clear_cache(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        {
-            let mut q = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
-            q.jobs.clear();
-        }
-        self.in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.lru
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.queue.0.lock().unwrap_or_else(|e| e.into_inner()).jobs.clear();
+        self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.lru.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let _ = self.segmented_cache.clear_all();
         let _ = self.cache.clear_all();
+    }
+
+    /// Cancels pending queued [`FileIconRequest::Thumbnail`] tasks whose paths are no longer in
+    /// `active_paths` (`QL-P0-01`), freeing their `in_flight` slots and sorting remaining queued
+    /// work by ascending `distance_from_viewport`.
+    pub fn update_viewport_window(&self, active_paths: &HashSet<PathBuf>) {
+        let mut dropped_keys = Vec::new();
+        {
+            let mut state = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.jobs.retain(|job| match &job.request {
+                FileIconRequest::Thumbnail { path, .. } if !active_paths.contains(path) => {
+                    dropped_keys.push(job.cache_key);
+                    false
+                }
+                _ => true,
+            });
+            state.sort_by_priority();
+        }
+        if !dropped_keys.is_empty() {
+            let mut inflight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            for key in dropped_keys {
+                inflight.remove(&key);
+            }
+        }
     }
 
     /// Non-blocking lookup in the bounded memory LRU; on miss, deduplicates and enqueues
     /// asynchronous extraction onto the STA worker pool (unless paused).
     pub fn resolve_or_enqueue(&self, request: FileIconRequest) -> FileIconLookup {
+        self.resolve_or_enqueue_with_priority(request, 0)
+    }
+
+    fn resolve_or_enqueue_with_priority(
+        &self,
+        request: FileIconRequest,
+        distance_from_viewport: u32,
+    ) -> FileIconLookup {
         let req = request.normalized();
         let cache_key = req.cache_key();
 
@@ -414,7 +485,7 @@ impl FileThumbnailLoader {
             return FileIconLookup::Pending;
         }
 
-        self.enqueue_if_needed(req, cache_key);
+        self.enqueue_if_needed(req, cache_key, distance_from_viewport);
         FileIconLookup::Pending
     }
 
@@ -447,6 +518,27 @@ impl FileThumbnailLoader {
         })
     }
 
+    /// Priority-aware lookup for a per-file image thumbnail keyed by
+    /// `(path, mtime_ns, snap_thumbnail_tier_px(target_px))` (`QL-P0-01` + `QL-P0-04`).
+    ///
+    /// Smaller `distance_from_viewport` values are scheduled ahead of farther off-viewport rows.
+    pub fn resolve_or_enqueue_thumbnail_prioritized(
+        &self,
+        path: &Path,
+        mtime_ns: u128,
+        target_px: u32,
+        distance_from_viewport: u32,
+    ) -> FileIconLookup {
+        self.resolve_or_enqueue_with_priority(
+            FileIconRequest::Thumbnail {
+                path: path.to_path_buf(),
+                mtime_ns,
+                target_px: snap_thumbnail_tier_px(target_px),
+            },
+            distance_from_viewport,
+        )
+    }
+
     /// Convenience lookup for a per-file image thumbnail keyed by `(path, mtime_ns, target_px)`.
     pub fn resolve_or_enqueue_thumbnail(
         &self,
@@ -454,35 +546,61 @@ impl FileThumbnailLoader {
         mtime_ns: u128,
         target_px: u32,
     ) -> FileIconLookup {
-        self.resolve_or_enqueue(FileIconRequest::Thumbnail {
-            path: path.to_path_buf(),
-            mtime_ns,
-            target_px,
-        })
+        self.resolve_or_enqueue_thumbnail_prioritized(path, mtime_ns, target_px, 0)
     }
 
-    fn enqueue_if_needed(&self, request: FileIconRequest, cache_key: IconCacheKey) {
-        {
+    fn enqueue_if_needed(
+        &self,
+        request: FileIconRequest,
+        cache_key: IconCacheKey,
+        priority_distance: u32,
+    ) {
+        let newly_inserted = {
             let mut inflight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            if !inflight.insert(cache_key) {
-                return;
+            inflight.insert(cache_key)
+        };
+        if !newly_inserted {
+            let mut state = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = state.jobs.iter_mut().find(|j| j.cache_key == cache_key)
+                && priority_distance < existing.priority_distance
+            {
+                existing.priority_distance = priority_distance;
             }
+            return;
         }
+
         let gen_id = self.generation.load(Ordering::Acquire);
+        let mut evicted_key: Option<IconCacheKey> = None;
         let queued = {
             let mut state = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
-            if state.shutdown || state.jobs.len() >= THUMBNAIL_QUEUE_CAPACITY {
+            if state.shutdown {
                 false
             } else {
-                state.jobs.push_back(FileThumbnailJob {
-                    request,
-                    cache_key,
-                    generation: gen_id,
-                });
-                true
+                let has_slot = state.jobs.len() < THUMBNAIL_QUEUE_CAPACITY
+                    || evict_farther_thumbnail(&mut state.jobs, priority_distance, &mut evicted_key);
+                if has_slot {
+                    let seq = state.next_seq;
+                    state.next_seq = state.next_seq.wrapping_add(1);
+                    state.jobs.push(FileThumbnailJob {
+                        request,
+                        cache_key,
+                        generation: gen_id,
+                        priority_distance,
+                        enqueue_seq: seq,
+                    });
+                    true
+                } else {
+                    false
+                }
             }
         };
         if queued {
+            if let Some(evicted) = evicted_key {
+                self.in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&evicted);
+            }
             self.queue.1.notify_one();
         } else {
             self.in_flight
@@ -530,18 +648,12 @@ impl FileThumbnailLoader {
 
     /// Returns the total RGBA pixel bytes currently resident in the in-memory LRU cache.
     pub fn memory_usage_bytes(&self) -> usize {
-        self.lru
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .current_bytes()
+        self.lru.lock().unwrap_or_else(|e| e.into_inner()).current_bytes()
     }
 
     /// Returns the configured hard memory ceiling in bytes.
     pub fn memory_limit_bytes(&self) -> usize {
-        self.lru
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .max_bytes()
+        self.lru.lock().unwrap_or_else(|e| e.into_inner()).max_bytes()
     }
 
     /// Returns the number of entries currently cached in memory.
@@ -559,13 +671,59 @@ impl FileThumbnailLoader {
         &self.cache
     }
 
+    /// Returns a reference to the backing packed [`SegmentedDiskCache`].
+    pub fn segmented_cache(&self) -> &SegmentedDiskCache {
+        &self.segmented_cache
+    }
+
     /// Returns the number of distinct keys currently tracked in the in-flight deduplication set.
     #[cfg(test)]
     pub(crate) fn in_flight_len(&self) -> usize {
-        self.in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Enqueues a synthetic pending thumbnail directly without waking workers (test helper).
+    #[cfg(test)]
+    pub(crate) fn push_pending_thumbnail_for_test(
+        &self,
+        path: PathBuf,
+        mtime_ns: u128,
+        target_px: u32,
+        priority_distance: u32,
+    ) -> IconCacheKey {
+        let req = FileIconRequest::Thumbnail {
+            path,
+            mtime_ns,
+            target_px: snap_thumbnail_tier_px(target_px),
+        };
+        let key = req.cache_key();
+        self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+        let gen_id = self.generation.load(Ordering::Acquire);
+        let mut state = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.wrapping_add(1);
+        state.jobs.push(FileThumbnailJob {
+            request: req,
+            cache_key: key,
+            generation: gen_id,
+            priority_distance,
+            enqueue_seq: seq,
+        });
+        key
+    }
+
+    /// Returns queued thumbnail `(path, priority_distance)` entries in current queue order.
+    #[cfg(test)]
+    pub(crate) fn snapshot_pending_thumbnails_for_test(&self) -> Vec<(PathBuf, u32)> {
+        let state = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .jobs
+            .iter()
+            .filter_map(|j| match &j.request {
+                FileIconRequest::Thumbnail { path, .. } => Some((path.clone(), j.priority_distance)),
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -595,7 +753,7 @@ fn worker_loop(shared: WorkerShared) {
             if state.shutdown {
                 break;
             }
-            state.jobs.pop_front()
+            state.pop_highest_priority()
         };
         let Some(job) = job else {
             continue;
@@ -615,7 +773,7 @@ fn process_single_job(shared: &WorkerShared, job: FileThumbnailJob) {
     let icon = if job.generation != current_gen {
         None
     } else {
-        execute_file_icon_job_isolated(&shared.cache, &job.request, job.cache_key)
+        execute_file_icon_job_isolated(&shared.segmented_cache, &job.request, job.cache_key)
     };
 
     {
@@ -652,7 +810,7 @@ fn process_single_job(shared: &WorkerShared, job: FileThumbnailJob) {
 }
 
 fn execute_file_icon_job_isolated(
-    cache: &DiskIconCache,
+    cache: &SegmentedDiskCache,
     request: &FileIconRequest,
     cache_key: IconCacheKey,
 ) -> Option<StraightIconRgba> {
@@ -670,7 +828,7 @@ fn execute_file_icon_job_isolated(
 }
 
 fn execute_file_icon_job(
-    cache: &DiskIconCache,
+    cache: &SegmentedDiskCache,
     request: &FileIconRequest,
     cache_key: IconCacheKey,
 ) -> Option<StraightIconRgba> {

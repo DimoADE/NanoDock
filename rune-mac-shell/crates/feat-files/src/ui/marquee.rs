@@ -7,7 +7,7 @@ use rune::{Drag, El, Phase, Spring, Transition, Tx, el};
 use shell_ui::colors::FilesColors;
 
 use super::action::{FilesAction, FilesSelectionAction};
-use super::content_grid::{GRID_GAP_DIP, GRID_PAD_DIP, GRID_ROW_STRIDE_DIP, GRID_TILE_H_DIP, GRID_TILE_W_DIP};
+use super::content_grid::{GRID_GAP_DIP, GRID_PAD_DIP, grid_tile_metrics};
 use super::content_list::list_row_height_dip;
 use super::list_header::ROW_INSET_X_DIP;
 use super::model::FilesMarqueeState;
@@ -19,7 +19,7 @@ const LIST_TOP_PAD_DIP: f32 = 4.0;
 #[derive(Clone, Copy)]
 enum MarqueeLayout {
     List { row_h: f32 },
-    Grid { cols: usize },
+    Grid { cols: usize, grid_zoom_px: f32 },
 }
 
 /// Clears selection in `pane_idx` when the user clicks empty background space without modifiers.
@@ -59,7 +59,17 @@ pub(super) fn handle_grid_marquee_drag(
     pane_idx: usize,
     cols: usize,
 ) {
-    handle_marquee_drag(state, d, tx, pane_idx, MarqueeLayout::Grid { cols: cols.max(1) });
+    let grid_zoom_px = state.grid_zoom_px;
+    handle_marquee_drag(
+        state,
+        d,
+        tx,
+        pane_idx,
+        MarqueeLayout::Grid {
+            cols: cols.max(1),
+            grid_zoom_px,
+        },
+    );
 }
 
 fn handle_marquee_drag(
@@ -163,8 +173,8 @@ fn apply_marquee_selection(
         MarqueeLayout::List { row_h } => {
             list_marquee_hit_indices(entry_count, row_h, vp[2], [min_x, min_y, max_x, max_y])
         }
-        MarqueeLayout::Grid { cols } => {
-            grid_marquee_hit_indices(entry_count, cols, [min_x, min_y, max_x, max_y])
+        MarqueeLayout::Grid { cols, grid_zoom_px } => {
+            grid_marquee_hit_indices(entry_count, cols, grid_zoom_px, [min_x, min_y, max_x, max_y])
         }
     };
 
@@ -176,11 +186,14 @@ fn apply_marquee_selection(
         let mut ids = Vec::new();
         let mut paths = Vec::new();
 
-        if marquee.additive {
-            for base_id in &state.marquee_base_ids {
-                if let Some(entry) = tab.entries.iter().find(|e| &e.id == base_id)
-                    && seen.insert(entry.id.clone())
-                {
+        if marquee.additive && !state.marquee_base_ids.is_empty() {
+            let base_set: HashSet<&str> = state
+                .marquee_base_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            for entry in &tab.entries {
+                if base_set.contains(entry.id.as_str()) && seen.insert(entry.id.clone()) {
                     ids.push(entry.id.clone());
                     paths.push(entry.path.clone());
                 }
@@ -238,27 +251,47 @@ pub(super) fn list_marquee_hit_indices(
     (first..=last.min(entry_count - 1)).collect()
 }
 
-/// Computes indices of Grid tiles intersecting content-space marquee bounds `[x0, y0, x1, y1]`.
+/// Computes indices of Grid tiles intersecting content-space marquee bounds `[x0, y0, x1, y1]`
+/// in `O(hit_count)` time via direct mathematical row/column range intersection using the active
+/// `grid_zoom_px` tile metrics.
 pub(super) fn grid_marquee_hit_indices(
     entry_count: usize,
     cols: usize,
+    grid_zoom_px: f32,
     rect: [f32; 4],
 ) -> Vec<usize> {
     if entry_count == 0 || cols == 0 {
         return Vec::new();
     }
     let [x0, y0, x1, y1] = rect;
-    let col_stride = GRID_TILE_W_DIP + GRID_GAP_DIP;
-    let mut hits = Vec::new();
-    for idx in 0..entry_count {
-        let c = idx % cols;
-        let r = idx / cols;
-        let tx0 = GRID_PAD_DIP + (c as f32) * col_stride;
-        let ty0 = GRID_PAD_DIP + (r as f32) * GRID_ROW_STRIDE_DIP;
-        let tx1 = tx0 + GRID_TILE_W_DIP;
-        let ty1 = ty0 + GRID_TILE_H_DIP;
-        if x1 >= tx0 && x0 <= tx1 && y1 >= ty0 && y0 <= ty1 {
-            hits.push(idx);
+    if x1 < GRID_PAD_DIP || y1 < GRID_PAD_DIP {
+        return Vec::new();
+    }
+    let (tile_w, tile_h, row_stride) = grid_tile_metrics(grid_zoom_px);
+    let col_stride = tile_w + GRID_GAP_DIP;
+    let total_rows = entry_count.div_ceil(cols);
+
+    let first_col = ((x0 - GRID_PAD_DIP - tile_w) / col_stride).ceil().max(0.0) as usize;
+    let last_col = ((x1 - GRID_PAD_DIP) / col_stride).floor().max(0.0) as usize;
+    let first_row = ((y0 - GRID_PAD_DIP - tile_h) / row_stride).ceil().max(0.0) as usize;
+    let last_row = ((y1 - GRID_PAD_DIP) / row_stride).floor().max(0.0) as usize;
+
+    if first_col >= cols || first_col > last_col || first_row >= total_rows || first_row > last_row
+    {
+        return Vec::new();
+    }
+    let clamped_last_col = last_col.min(cols - 1);
+    let clamped_last_row = last_row.min(total_rows - 1);
+
+    let mut hits = Vec::with_capacity(
+        (clamped_last_row - first_row + 1) * (clamped_last_col - first_col + 1),
+    );
+    for r in first_row..=clamped_last_row {
+        for c in first_col..=clamped_last_col {
+            let idx = r * cols + c;
+            if idx < entry_count {
+                hits.push(idx);
+            }
         }
     }
     hits
@@ -323,8 +356,14 @@ mod tests {
 
     #[test]
     fn grid_marquee_hits_intersecting_tiles() {
-        // 3 columns: tile (0,0) = [14..126, 14..128], tile (1,0) = [136..248, 14..128], tile (0,1) = [14..126, 138..252].
-        let hits = grid_marquee_hit_indices(6, 3, [100.0, 100.0, 160.0, 150.0]);
+        // Default zoom (112): tile (0,0) = [14..126, 14..128], tile (1,0) = [136..248, 14..128], tile (0,1) = [14..126, 138..252].
+        let hits = grid_marquee_hit_indices(6, 3, 112.0, [100.0, 100.0, 160.0, 150.0]);
         assert_eq!(hits, vec![0, 1, 3, 4]);
+        // Strictly inside inter-column gap [127..135] hits nothing.
+        assert!(grid_marquee_hit_indices(6, 3, 112.0, [127.0, 20.0, 135.0, 80.0]).is_empty());
+        // Zoomed grid (180 -> tile 180x182, col_stride 190, row_stride 192):
+        // tile (0,0) = [14..194, 14..196], tile (1,0) = [204..384, 14..196].
+        let zoomed_hits = grid_marquee_hit_indices(100_000, 4, 180.0, [190.0, 190.0, 210.0, 210.0]);
+        assert_eq!(zoomed_hits, vec![0, 1, 4, 5]);
     }
 }

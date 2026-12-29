@@ -154,6 +154,9 @@ impl FilesWindowController {
                 self.reveal_path_in_folder(pane, first, state);
             }
             FilesContextCommand::Terminal => {
+                if !self.is_path_os_shell_safe(path) {
+                    return;
+                }
                 if let Some(sta) = self.sta_shell.clone() {
                     let target = path.to_path_buf();
                     let kind = map_terminal_kind(self.prefs.default_terminal);
@@ -520,11 +523,12 @@ impl FilesWindowController {
             .as_ref()
             .map(|m| m.hash.clone())
             .unwrap_or_default();
+        let (display_name, kind_label) = localize_properties_summary(summary, self.locale);
         state.properties_modal = Some(PropertiesModalView {
             visible: true,
             target_kind,
-            display_name: summary.display_name.clone(),
-            kind_label: summary.kind_label.clone(),
+            display_name,
+            kind_label,
             location: summary.parent_dir.clone(),
             file_count: summary.file_count,
             folder_count: summary.dir_count,
@@ -615,7 +619,11 @@ impl FilesWindowController {
                 }
             }
             PropertiesModalEvent::PasteExpectedHash => {
-                let pasted = state.properties_expected_hash_input.text.clone();
+                let pasted = shell_win32::try_read_clipboard_text_preview(256)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| state.properties_expected_hash_input.text.trim().to_owned());
+                state.properties_expected_hash_input = rune::TextEdit::new(pasted.clone());
                 if let Some(modal) = state.properties_modal.as_mut() {
                     modal.hash.expected_hash = pasted;
                 }
@@ -892,6 +900,34 @@ fn inspect_file_meta_labels(path: &Path) -> (String, String) {
         .map(|d| format_unix_timestamp(d.as_secs() as i64))
         .unwrap_or_else(|| "--".to_owned());
     (size, modified)
+}
+
+fn localize_properties_summary(
+    summary: &FilePropertiesSummary,
+    locale: nano_i18n::UiLocale,
+) -> (String, String) {
+    let s = files_strings(locale);
+    let display_name = if summary.item_count > 1 {
+        format!("{} {}", summary.item_count, s.items_unit)
+    } else {
+        summary.display_name.clone()
+    };
+    let kind_label = if summary.item_count > 1 {
+        format!("{} {}", summary.item_count, s.items_unit)
+    } else if summary.kind_label.eq_ignore_ascii_case("Folder") {
+        s.kind_folder.to_owned()
+    } else if summary.kind_label.eq_ignore_ascii_case("Symbolic Link")
+        || summary.kind_label.eq_ignore_ascii_case("Folder Link")
+    {
+        s.kind_symlink.to_owned()
+    } else if summary.kind_label.eq_ignore_ascii_case("File") {
+        s.kind_document.to_owned()
+    } else if let Some(ext_upper) = summary.kind_label.strip_suffix(" File") {
+        format!("{ext_upper} {}", s.kind_document)
+    } else {
+        summary.kind_label.clone()
+    };
+    (display_name, kind_label)
 }
 
 const fn to_engine_hash_algo(algo: PropertiesHashAlgorithm) -> FileHashAlgorithm {

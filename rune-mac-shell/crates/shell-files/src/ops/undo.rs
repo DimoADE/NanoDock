@@ -4,7 +4,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +35,7 @@ pub struct UndoStack {
     undo_items: Vec<UndoRecord>,
     redo_items: Vec<UndoRecord>,
     max_history: usize,
+    persisted: AtomicBool,
 }
 
 impl UndoStack {
@@ -51,6 +52,7 @@ impl UndoStack {
             undo_items: Vec::new(),
             redo_items: Vec::new(),
             max_history: max_history.max(1),
+            persisted: AtomicBool::new(false),
         }
     }
 
@@ -136,6 +138,7 @@ impl UndoStack {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
+        self.persisted.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -175,6 +178,7 @@ impl UndoStack {
             undo_items,
             redo_items,
             max_history,
+            persisted: AtomicBool::new(true),
         })
     }
 
@@ -216,7 +220,9 @@ impl UndoStack {
 
 impl Drop for UndoStack {
     fn drop(&mut self) {
-        self.clear();
+        if !*self.persisted.get_mut() {
+            self.clear();
+        }
     }
 }
 

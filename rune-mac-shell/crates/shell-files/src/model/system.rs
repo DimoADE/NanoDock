@@ -4,7 +4,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::{FileEntry, RemoteProtocol};
+use super::{
+    ExifPhotoMeta, FileEntry, HexPreviewData, HighlightedLine, MarkdownBlock, MediaPlaybackMeta,
+    OfficeDocPreview, PdfPagePreview, RemoteProtocol, SvgPreviewData,
+};
 
 /// Category of mounted storage volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -86,6 +89,48 @@ pub enum PreviewContent {
         extension: String,
         size_bytes: u64,
     },
+    /// Syntax-highlighted source/text preview with line numbers & chunked pagination (`QL-P1-01`).
+    HighlightedText {
+        lines: Vec<HighlightedLine>,
+        encoding: String,
+        language_hint: String,
+        total_bytes: u64,
+        has_more: bool,
+    },
+    /// Structured Markdown document preview (`QL-P1-01`).
+    Markdown {
+        blocks: Vec<MarkdownBlock>,
+        raw_text: String,
+        truncated: bool,
+    },
+    /// Windows native PDF preview with rendered initial page and page count (`QL-P1-02`).
+    Pdf {
+        path: PathBuf,
+        total_pages: u32,
+        first_page: Option<PdfPagePreview>,
+    },
+    /// Pure-Rust Office (`.docx`/`.xlsx`/`.pptx`) document preview (`QL-P1-03`).
+    Office {
+        extension: String,
+        doc: OfficeDocPreview,
+    },
+    /// Sanitized vector SVG preview (`QL-P1-04`).
+    Svg(SvgPreviewData),
+    /// In-memory decoded image / RAW / PSD / archive-entry preview with optional EXIF (`QL-P1-04`, `QL-P2-03`).
+    EmbeddedImage {
+        width: u32,
+        height: u32,
+        /// Straight-alpha RGBA8 pixels (`width * height * 4`), or empty when JPEG/raw bytes require host decode.
+        rgba: Vec<u8>,
+        /// Optional raw JPEG bytes (e.g., extracted from camera RAW / PSD or archive entry) for host WIC decode.
+        encoded_bytes: Vec<u8>,
+        exif: Option<ExifPhotoMeta>,
+        label: String,
+    },
+    /// Virtualized read-only hexadecimal binary preview (`QL-P2-03`).
+    Hex(HexPreviewData),
+    /// Process-isolated GPU video/audio preview metadata & poster (`QL-P2-01`).
+    VideoAudio(MediaPlaybackMeta),
     Unsupported {
         extension: String,
         size_bytes: u64,

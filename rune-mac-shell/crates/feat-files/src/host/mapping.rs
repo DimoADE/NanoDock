@@ -631,61 +631,7 @@ pub fn map_preview_content(
     locale: UiLocale,
     image_pixels: Option<Pixels>,
 ) -> QuickLookPreviewKind {
-    let s = files_strings(locale);
-    match content {
-        PreviewContent::Image { width, height, .. } => {
-            QuickLookPreviewKind::Image(image_pixels, *width, *height)
-        }
-        PreviewContent::Text {
-            text,
-            truncated,
-            language_hint,
-            ..
-        } => QuickLookPreviewKind::Text {
-            content: text.clone(),
-            language: language_hint.clone(),
-            truncated: *truncated,
-        },
-        PreviewContent::Archive {
-            entries,
-            total_entries,
-        } => QuickLookPreviewKind::Archive {
-            items: entries
-                .iter()
-                .map(|e| {
-                    let sz = if e.is_dir {
-                        s.kind_folder.to_owned()
-                    } else {
-                        format_file_size(Some(e.size_bytes))
-                    };
-                    (e.path.clone(), sz)
-                })
-                .collect(),
-            total: *total_entries,
-        },
-        PreviewContent::Directory {
-            item_count,
-            total_bytes,
-        } => QuickLookPreviewKind::Directory {
-            item_count: *item_count,
-            total_size: format_file_size(Some(*total_bytes)),
-        },
-        PreviewContent::MediaMeta {
-            extension,
-            size_bytes,
-            ..
-        }
-        | PreviewContent::Unsupported {
-            extension,
-            size_bytes,
-        } => QuickLookPreviewKind::Meta {
-            detail: format!(
-                "{} · {}",
-                ext_or(extension, s.kind_document),
-                format_file_size(Some(*size_bytes))
-            ),
-        },
-    }
+    super::preview_v4_map::map_preview_content_v4(content, locale, image_pixels).0
 }
 
 #[must_use]

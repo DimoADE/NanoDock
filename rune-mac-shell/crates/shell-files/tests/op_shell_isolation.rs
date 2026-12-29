@@ -9,19 +9,21 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use shell_files::model::{ContextMenuPinConfig, CustomExternalCommand, ShellMenuItem};
-use shell_files::portable::JobObjectGuard;
+use shell_files::model::{ContextMenuPinConfig, CustomExternalCommand, ShellMenuItem, TerminalKind};
+use shell_files::portable::{
+    FILES_PORTABLE_HOST_FLAG, JobObjectGuard, dispatch_files_portable_host_cli,
+};
 use shell_files::win_shell::{
     CustomCommandsStore, ElevatedOpRequest, ElevatedOpResponse, FILES_ELEVATED_FLAG,
     FILES_SHELL_HOST_FLAG, IsolatedShellHostClient, ShellHostConfig, ShellHostRequest,
     ShellHostResponse, StaShellWorker, TaskbarProgressState, apply_shell_menu_pins_and_order,
     apply_taskbar_progress, decode_shell_host_request, decode_shell_host_response,
     dispatch_files_elevated_cli, dispatch_files_shell_host_cli, encode_shell_host_request,
-    encode_shell_host_response, execute_custom_command, expand_command_args,
-    grant_current_user_dir_access, is_access_denied, is_sharing_or_lock_violation,
-    matching_commands_for_entry, query_locking_processes, read_elevated_request_file,
-    read_elevated_response_file, run_shell_host_loop, validate_acl_takeover_target,
-    write_elevated_request_file, write_elevated_response_file,
+    encode_shell_host_response, execute_custom_command, execute_elevated_op_request,
+    expand_command_args, grant_current_user_dir_access, is_access_denied,
+    is_sharing_or_lock_violation, matching_commands_for_entry, query_locking_processes,
+    read_elevated_request_file, read_elevated_response_file, run_shell_host_loop,
+    validate_acl_takeover_target, write_elevated_request_file, write_elevated_response_file,
 };
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -590,4 +592,138 @@ fn custom_commands_store_expansion_matching_and_shell_menu_pins() {
         sort_order: 0,
     };
     execute_custom_command(&real_cmd, temp.path()).expect("spawn direct executable");
+}
+
+#[test]
+fn acl_and_elevated_ops_block_dot_segments_double_slashes_junctions_and_system_delete() {
+    // 1. CurDir (`.`), double slashes, and protected system paths must be rejected.
+    let bypass_attempts = [
+        r"C:\.\Windows\System32",
+        r"C:\\Windows\\System32",
+        r"C:\Windows\.\SysWOW64",
+        r"C:\Temp\.\sub",
+        r"C:///Windows///WinSxS",
+    ];
+    for candidate in bypass_attempts {
+        let err = validate_acl_takeover_target(Path::new(candidate))
+            .expect_err(&format!("must reject bypass candidate '{candidate}'"));
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    // 2. Real NTFS directory junction targeting a protected-like or system directory must be blocked.
+    let temp = TempDirGuard::new("acl-junction-guard");
+    let target_dir = temp.path().join("Windows").join("System32");
+    fs::create_dir_all(&target_dir).expect("create target dir");
+    let junction_path = temp.path().join("junc-to-target");
+    let status = Command::new("cmd.exe")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &junction_path.to_string_lossy(),
+            &target_dir.to_string_lossy(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("invoke mklink /J");
+    assert!(status.success(), "mklink /J should succeed for standard users");
+
+    let junc_err = validate_acl_takeover_target(&junction_path)
+        .expect_err("junction itself must be rejected");
+    assert_eq!(junc_err.kind(), io::ErrorKind::PermissionDenied);
+
+    let child_under_junc = junction_path.join("nested_new_dir");
+    let child_err = validate_acl_takeover_target(&child_under_junc)
+        .expect_err("descendant beneath junction must be rejected");
+    assert_eq!(child_err.kind(), io::ErrorKind::PermissionDenied);
+
+    // Clean up junction cleanly before TempDirGuard drops.
+    fs::remove_dir(&junction_path).expect("remove test junction");
+
+    // 3. Elevated PermanentDelete, MoveItems, and CopyItems must enforce target validation.
+    let del_sys = execute_elevated_op_request(&ElevatedOpRequest::PermanentDelete {
+        paths: vec![PathBuf::from(r"C:\Windows\System32")],
+    });
+    assert!(!del_sys.succeeded);
+    assert_eq!(del_sys.completed_count, 0);
+    assert_eq!(del_sys.failed.len(), 1);
+    assert!(del_sys.error.is_some());
+
+    let safe_file = temp.path().join("safe.txt");
+    fs::write(&safe_file, b"ok").expect("write safe file");
+    let copy_sys = execute_elevated_op_request(&ElevatedOpRequest::CopyItems {
+        sources: vec![safe_file.clone()],
+        dest_dir: PathBuf::from(r"C:\Windows\System32"),
+        overwrite: true,
+    });
+    assert!(!copy_sys.succeeded);
+    assert_eq!(copy_sys.completed_count, 0);
+
+    let move_sys = execute_elevated_op_request(&ElevatedOpRequest::MoveItems {
+        sources: vec![PathBuf::from(r"C:\.\Windows\System32\cmd.exe")],
+        dest_dir: temp.path().to_path_buf(),
+        overwrite: true,
+    });
+    assert!(!move_sys.succeeded);
+    assert_eq!(move_sys.completed_count, 0);
+}
+
+#[test]
+fn sta_worker_blocks_virtual_remote_archive_portable_and_wsl_paths() {
+    let worker = StaShellWorker::spawn().expect("spawn STA worker");
+    let blocked_paths = [
+        PathBuf::from("mtp://Phone/DCIM/IMG_0001.jpg"),
+        PathBuf::from("sftp://nas.local:22/home/file.txt"),
+        PathBuf::from("webdav://cloud.example:443/docs/a.pdf"),
+        PathBuf::from(r"\\wsl.localhost\Ubuntu\home\user\file.txt"),
+        PathBuf::from(r"C:\Temp\demo.zip\inner\secret.txt"),
+        PathBuf::from("nanofiles:network"),
+    ];
+
+    for bad in &blocked_paths {
+        assert_eq!(
+            worker.delete_to_trash(vec![bad.clone()]).expect_err("delete_to_trash").kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            worker.open_file(bad.clone()).expect_err("open_file").kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            worker.open_with_dialog(bad.clone()).expect_err("open_with_dialog").kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            worker.query_open_with_apps(bad.clone()).expect_err("query_open_with_apps").kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            worker.open_with_app(bad.clone(), "notepad.exe".to_owned()).expect_err("open_with_app").kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            worker.show_properties(bad.clone()).expect_err("show_properties").kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            worker.open_in_terminal(bad.clone(), TerminalKind::PowerShell).expect_err("open_in_terminal").kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            worker.query_system_context_menu(bad.clone()).expect_err("query_system_context_menu").kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            worker.invoke_system_context_menu(bad.clone(), 1).expect_err("invoke_system_context_menu").kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            worker.show_native_context_menu(bad.clone(), 0, 0).expect_err("show_native_context_menu").kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    assert_eq!(FILES_PORTABLE_HOST_FLAG, "--files-portable-host");
+    assert!(dispatch_files_portable_host_cli(&["nanodock.exe".to_owned()]).is_none());
 }

@@ -749,12 +749,292 @@ fn file_thumbnail_loader_deduplicates_extensions_caps_workers_pauses_and_clears_
     assert!(loader.memory_usage_bytes() > 0);
     assert!(loader.memory_usage_bytes() <= loader.memory_limit_bytes());
 
-    // Clear cache wipes both RAM LRU and RNICON01 disk entries.
+    // Clear cache wipes both RAM LRU and segmented disk entries.
     loader.clear_cache();
     assert_eq!(loader.memory_usage_bytes(), 0);
     assert_eq!(loader.memory_entry_count(), 0);
-    let thumb_key = IconCacheKey::for_file_thumbnail(&img_path, 42, 64);
+    let thumb_key = IconCacheKey::for_file_thumbnail(&img_path, 42, crate::snap_thumbnail_tier_px(64));
     assert!(loader.disk_cache().read_straight(thumb_key).is_none());
+    assert!(loader.segmented_cache().read_straight(thumb_key).is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn snap_thumbnail_tier_px_maps_to_discrete_buckets() {
+    assert_eq!(crate::THUMBNAIL_TIERS_PX, [96, 192, 384]);
+    assert_eq!(crate::snap_thumbnail_tier_px(0), 96);
+    assert_eq!(crate::snap_thumbnail_tier_px(32), 96);
+    assert_eq!(crate::snap_thumbnail_tier_px(96), 96);
+    assert_eq!(crate::snap_thumbnail_tier_px(97), 192);
+    assert_eq!(crate::snap_thumbnail_tier_px(128), 192);
+    assert_eq!(crate::snap_thumbnail_tier_px(192), 192);
+    assert_eq!(crate::snap_thumbnail_tier_px(193), 384);
+    assert_eq!(crate::snap_thumbnail_tier_px(256), 384);
+    assert_eq!(crate::snap_thumbnail_tier_px(512), 384);
+}
+
+#[test]
+fn decode_memory_budget_enforces_contention_and_raii_release() {
+    assert_eq!(crate::MAX_DECODE_ALLOC_BYTES, 96 * 1024 * 1024);
+
+    let budget = Arc::new(crate::DecodeMemoryBudget::new(1024));
+    assert_eq!(budget.max_bytes(), 1024);
+    assert_eq!(budget.in_use_bytes(), 0);
+
+    let p1 = budget.acquire(700);
+    assert_eq!(p1.reserved_bytes(), 700);
+    assert_eq!(budget.in_use_bytes(), 700);
+    assert!(budget.try_acquire(400).is_none(), "must refuse over-budget non-blocking request");
+
+    let p2 = budget.try_acquire(300).expect("fits in remaining 324 bytes");
+    assert_eq!(budget.in_use_bytes(), 1000);
+    drop(p2);
+    assert_eq!(budget.in_use_bytes(), 700);
+
+    // Spawn waiter requiring 600 bytes; must block until p1 drops.
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let acquired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let budget_bg = Arc::clone(&budget);
+    let entered_bg = Arc::clone(&entered);
+    let acquired_bg = Arc::clone(&acquired);
+    let handle = thread::spawn(move || {
+        entered_bg.store(true, Ordering::Release);
+        let permit = budget_bg.acquire(600);
+        acquired_bg.store(true, Ordering::Release);
+        assert_eq!(permit.reserved_bytes(), 600);
+        thread::sleep(Duration::from_millis(10));
+    });
+
+    while !entered.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(2));
+    }
+    thread::sleep(Duration::from_millis(20));
+    assert!(
+        !acquired.load(Ordering::Acquire),
+        "waiter must remain blocked while budget is held"
+    );
+
+    drop(p1);
+    handle.join().expect("budget waiter thread should finish cleanly");
+    assert!(acquired.load(Ordering::Acquire));
+    assert_eq!(budget.in_use_bytes(), 0);
+
+    // Oversized single request clamps to max_bytes instead of deadlocking.
+    let oversized = budget.acquire(4096);
+    assert_eq!(oversized.reserved_bytes(), 1024);
+    drop(oversized);
+    assert_eq!(budget.in_use_bytes(), 0);
+}
+
+#[test]
+fn jpeg_exif_embedded_thumbnail_extraction_letterbox_trim_and_bytes_decode() {
+    let dir = unique_test_dir("jpeg-exif-thumb");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    // Encode a 160x120 embedded JPEG thumbnail with 16px black letterbox bars top & bottom.
+    let mut rgb = Vec::with_capacity(160 * 120 * 3);
+    for y in 0..120u32 {
+        for x in 0..160u32 {
+            if !(16..104).contains(&y) {
+                rgb.extend_from_slice(&[0, 0, 0]);
+            } else {
+                rgb.extend_from_slice(&[220, (x % 256) as u8, 80]);
+            }
+        }
+    }
+    let mut embedded_jpg = Vec::new();
+    {
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut embedded_jpg, 95);
+        enc.encode(&rgb, 160, 120, image::ExtendedColorType::Rgb8)
+            .expect("encode embedded jpeg");
+    }
+
+    // Build a synthetic JPEG with APP1 Exif TIFF (LE): IFD0 Orientation=6 + IFD1 thumbnail.
+    // TIFF layout:
+    //   0..8:   "II" 42 ifd0_off=8
+    //   8..26:  IFD0 (1 entry: 0x0112 = 6) + next_ifd_off = 26
+    //   26..56: IFD1 (2 entries: 0x0201 = 56, 0x0202 = thumb.len()) + next_ifd_off = 0
+    //   56..:   embedded_jpg bytes
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    // IFD0 at offset 8
+    tiff.extend_from_slice(&1u16.to_le_bytes());
+    tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+    tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&6u16.to_le_bytes()); // Rotate 90 CW
+    tiff.extend_from_slice(&0u16.to_le_bytes());
+    tiff.extend_from_slice(&26u32.to_le_bytes()); // IFD1 offset
+    // IFD1 at offset 26
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    tiff.extend_from_slice(&0x0201u16.to_le_bytes()); // JPEGInterchangeFormat
+    tiff.extend_from_slice(&4u16.to_le_bytes()); // LONG
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&56u32.to_le_bytes());
+    tiff.extend_from_slice(&0x0202u16.to_le_bytes()); // JPEGInterchangeFormatLength
+    tiff.extend_from_slice(&4u16.to_le_bytes()); // LONG
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&(embedded_jpg.len() as u32).to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(tiff.len(), 56);
+    tiff.extend_from_slice(&embedded_jpg);
+
+    let mut app1 = Vec::with_capacity(6 + tiff.len());
+    app1.extend_from_slice(b"Exif\0\0");
+    app1.extend_from_slice(&tiff);
+    let mut full_jpeg = Vec::new();
+    full_jpeg.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
+    full_jpeg.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+    full_jpeg.extend_from_slice(&app1);
+    full_jpeg.extend_from_slice(&[0xFF, 0xD9]);
+
+    let jpg_path = dir.join("camera_photo.jpg");
+    fs::write(&jpg_path, &full_jpeg).expect("write synthetic exif jpeg");
+
+    let (extracted, orientation) =
+        crate::extract_jpeg_exif_thumbnail_bytes(&jpg_path).expect("extract IFD1 thumbnail");
+    assert_eq!(orientation, 6);
+    assert_eq!(extracted, embedded_jpg);
+
+    // Fast path at target_px=192 decodes embedded thumbnail, applies Rotate90 (120x160), and
+    // trims the 16px symmetric black bars on left/right (resulting width ~88, height 160).
+    let fast = crate::decode_photo_file_rgba(&jpg_path, 192).expect("decode via EXIF fast path");
+    assert_eq!(fast.height, 160);
+    assert!(
+        fast.width < 110 && fast.width >= 80,
+        "expected black letterbox bars trimmed, got {}x{}",
+        fast.width,
+        fast.height
+    );
+
+    // Public in-memory bytes decoder downscales JPEG via WIC DCT path cleanly.
+    let scaled = crate::decode_photo_bytes_rgba(&embedded_jpg, 96).expect("decode bytes");
+    assert_eq!((scaled.width, scaled.height), (96, 72));
+    assert_eq!(scaled.rgba.len(), 96 * 72 * 4);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn segmented_disk_cache_roundtrip_crc_tail_replay_eviction_and_legacy_cleanup() {
+    let dir = unique_test_dir("segmented-cache");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    // Seed legacy .rgba files before open -> startup migration must clean them up.
+    fs::write(dir.join("legacy_a.rgba"), b"old-rgba-1").unwrap();
+    fs::write(dir.join("legacy_b.rgba"), b"old-rgba-2").unwrap();
+
+    let opaque = StraightIconRgba {
+        width: 16,
+        height: 16,
+        pixels: vec![0xFF; 16 * 16 * 4],
+    };
+    let mut translucent_px = vec![0x80; 16 * 16 * 4];
+    translucent_px[3] = 128;
+    let translucent = StraightIconRgba {
+        width: 16,
+        height: 16,
+        pixels: translucent_px,
+    };
+
+    let k1 = IconCacheKey(0x1111);
+    let k2 = IconCacheKey(0x2222);
+    let k3 = IconCacheKey(0x3333);
+
+    {
+        let cache = SegmentedDiskCache::open_with_config(dir.clone(), 4, 64 * 1024);
+        assert!(!dir.join("legacy_a.rgba").exists(), "legacy .rgba cleaned on open");
+        assert!(!dir.join("legacy_b.rgba").exists(), "legacy .rgba cleaned on open");
+
+        cache.write_straight(k1, &opaque).expect("write opaque");
+        cache.flush_index().expect("checkpoint index after k1");
+        cache.write_straight(k2, &translucent).expect("write translucent after checkpoint");
+        assert_eq!(cache.read_straight(k1), Some(opaque.clone()));
+        assert_eq!(cache.read_straight(k2), Some(translucent.clone()));
+
+        // Simulate crash mid-write: append half-written garbage record to seg_00000001.pack
+        // without flushing index.bin (also rewrite index.bin checkpoint to before k2).
+        let seg1 = cache.segment_path(1);
+        let mut raw = fs::read(&seg1).expect("read seg1");
+        raw.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
+        raw.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]);
+        fs::write(&seg1, &raw).expect("append truncated tail");
+        // Forget cache without Drop flushing index so reopen exercises tail replay!
+        std::mem::forget(cache);
+    }
+
+    // Reopen must replay k2 past checkpoint, trim partial tail, and accept fresh k3 cleanly.
+    let reopened = SegmentedDiskCache::open_with_config(dir.clone(), 4, 64 * 1024);
+    assert_eq!(reopened.read_straight(k1), Some(opaque.clone()));
+    assert_eq!(reopened.read_straight(k2), Some(translucent.clone()));
+    reopened.write_straight(k3, &opaque).expect("write k3 after tail trim");
+    assert_eq!(reopened.read_straight(k3), Some(opaque.clone()));
+
+    // Corrupt a payload byte inside seg_00000001.pack -> CRC32 must reject k1 cleanly.
+    let seg1 = reopened.segment_path(1);
+    let mut raw = fs::read(&seg1).expect("read seg1 for corruption");
+    let target_byte = SEGMENT_HEADER_BYTES + RECORD_HEADER_BYTES + 10;
+    raw[target_byte] ^= 0x55;
+    fs::write(&seg1, &raw).expect("write corrupted byte");
+    assert!(
+        reopened.read_straight(k1).is_none(),
+        "CRC32 mismatch must reject corrupted record cleanly"
+    );
+
+    // Whole-segment eviction: max_segments = 2, small segment size (~900B fits 1 record of 16x16 RGB24).
+    let evict_dir = unique_test_dir("segmented-evict");
+    let _ = fs::remove_dir_all(&evict_dir);
+    let small = SegmentedDiskCache::open_with_config(evict_dir.clone(), 2, 900);
+    for i in 1..=5u128 {
+        small
+            .write_straight(IconCacheKey(i), &opaque)
+            .expect("write rolling segment entry");
+    }
+    assert!(small.segment_count() <= 2, "must cap segment files to <= 2");
+    assert!(!small.segment_path(1).exists(), "oldest segment 1 must be deleted");
+    assert!(!small.segment_path(2).exists(), "oldest segment 2 must be deleted");
+    assert!(small.read_straight(IconCacheKey(1)).is_none(), "evicted key 1 must miss");
+    assert_eq!(small.read_straight(IconCacheKey(5)), Some(opaque));
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&evict_dir);
+}
+
+#[test]
+fn file_thumbnail_loader_viewport_window_prunes_offscreen_and_sorts_by_distance() {
+    let dir = unique_test_dir("viewport-priority");
+    let _ = fs::remove_dir_all(&dir);
+    let loader = FileThumbnailLoader::start_with_config(
+        DiskIconCache::new(dir.join("disk")),
+        DEFAULT_THUMBNAIL_LRU_MAX_BYTES,
+        1,
+    );
+
+    let p_far = PathBuf::from(r"C:\Photos\far.jpg");
+    let p_mid = PathBuf::from(r"C:\Photos\mid.jpg");
+    let p_near = PathBuf::from(r"C:\Photos\near.jpg");
+    let p_gone = PathBuf::from(r"C:\Photos\scrolled_away.jpg");
+
+    loader.push_pending_thumbnail_for_test(p_far.clone(), 1, 128, 50);
+    loader.push_pending_thumbnail_for_test(p_mid.clone(), 2, 128, 12);
+    loader.push_pending_thumbnail_for_test(p_near.clone(), 3, 64, 2);
+    loader.push_pending_thumbnail_for_test(p_gone.clone(), 4, 256, 0);
+    assert_eq!(loader.in_flight_len(), 4);
+
+    let active: std::collections::HashSet<PathBuf> =
+        [p_mid.clone(), p_near.clone()].into_iter().collect();
+    loader.update_viewport_window(&active);
+
+    // Scrolled-away far & gone paths must be dropped from both pending queue and in_flight,
+    // and surviving visible jobs must be ordered by ascending distance_from_viewport.
+    let remaining = loader.snapshot_pending_thumbnails_for_test();
+    assert_eq!(remaining, vec![(p_near, 2), (p_mid, 12)]);
+    assert_eq!(loader.in_flight_len(), 2);
 
     let _ = fs::remove_dir_all(&dir);
 }

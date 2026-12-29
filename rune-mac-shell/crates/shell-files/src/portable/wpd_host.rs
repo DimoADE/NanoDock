@@ -27,6 +27,9 @@ use windows::core::{PCWSTR, PWSTR};
 
 use crate::model::{FileEntry, PortableUri, VolumeInfo, VolumeKind};
 
+/// CLI flag used to launch NanoDock in headless isolated MTP/WPD host mode (`FS-P2-02`).
+pub const FILES_PORTABLE_HOST_FLAG: &str = "--files-portable-host";
+
 /// Metadata describing an attached MTP/PTP portable device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortableDeviceInfo {
@@ -120,6 +123,17 @@ pub fn decode_response_line(line: &str) -> io::Result<PortableHostResponse> {
             format!("invalid portable response frame: {e}"),
         )
     })
+}
+
+/// CLI entrypoint for `--files-portable-host`.
+///
+/// Returns `None` when [`FILES_PORTABLE_HOST_FLAG`] is not present in `args`. Otherwise runs
+/// [`run_portable_host_stdio`] and returns `Some(0)` (or `Some(1)` on stdio error).
+pub fn dispatch_files_portable_host_cli(args: &[String]) -> Option<i32> {
+    if !args.iter().any(|arg| arg == FILES_PORTABLE_HOST_FLAG) {
+        return None;
+    }
+    Some(if run_portable_host_stdio().is_ok() { 0 } else { 1 })
 }
 
 /// Runs the isolated WPD host JSON-Line RPC loop over process `stdin` / `stdout`.

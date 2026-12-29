@@ -404,22 +404,25 @@ fn preview_entry_bytes_text_json_png_zero_disk_writes() {
     assert!(json_text.contains("NanoArchive"));
     assert_eq!(json_lang, "json");
 
-    // 3. PNG header dimension probe strictly in memory.
+    // 3. PNG header dimension probe strictly in memory -> EmbeddedImage carrying raw encoded bytes.
     let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     png_bytes.extend_from_slice(&13u32.to_be_bytes());
     png_bytes.extend_from_slice(b"IHDR");
     png_bytes.extend_from_slice(&640u32.to_be_bytes());
     png_bytes.extend_from_slice(&480u32.to_be_bytes());
-    let PreviewContent::Image {
-        path,
+    let PreviewContent::EmbeddedImage {
         width,
         height,
+        encoded_bytes,
+        label,
+        ..
     } = preview_entry_bytes("cover.png", &png_bytes)
     else {
-        panic!("expected Image preview for cover.png");
+        panic!("expected EmbeddedImage preview for cover.png");
     };
-    assert_eq!(path, PathBuf::from("cover.png"));
+    assert_eq!(label, "cover.png");
     assert_eq!((width, height), (640, 480));
+    assert_eq!(encoded_bytes, png_bytes);
 
     // 4. Binary blob with NUL bytes -> Unsupported.
     let PreviewContent::Unsupported {

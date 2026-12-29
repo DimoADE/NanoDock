@@ -67,6 +67,10 @@ pub const FILES_SCENES: &[FilesSceneEntry] = &[
     ("files-op-v3-dark", |state| scene_op_v3_showcase(state, true, false)),
     ("files-op-v3-rt", |state| scene_op_v3_showcase(state, true, true)),
     ("files-props-dark", scene_props_dark),
+    ("files-ql-v4-light", super::scenes_ql::scene_ql_v4_light),
+    ("files-ql-v4-dark", super::scenes_ql::scene_ql_v4_dark),
+    ("files-ql-v4-rt", super::scenes_ql::scene_ql_v4_rt),
+    ("files-photos-dark", super::scenes_ql::scene_photos_dark),
 ];
 
 /// Applies a named `--scene` preset when starting in headless single-window mode.
@@ -254,6 +258,7 @@ fn scene_files_quicklook_dark(state: &mut NanoFilesState) {
         size_label: "1.6 MB".into(),
         modified_label: "2026/08/21 08:30".into(),
         preview_kind: QuickLookPreviewKind::Image(Some(px), 1536, 1024),
+        ..Default::default()
     };
 }
 

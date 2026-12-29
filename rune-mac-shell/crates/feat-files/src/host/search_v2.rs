@@ -231,8 +231,9 @@ impl FilesWindowController {
         }
     }
 
-    /// Clears streaming indicators when `FilesEvent::SearchError` is received.
-    pub(super) fn handle_search_error_v2(&mut self, state: &mut NanoFilesState) {
+    /// Clears streaming indicators and surfaces `error` via a non-blocking toast when
+    /// `FilesEvent::SearchError` is received (`SR-P0-02`).
+    pub(super) fn handle_search_error_v2(&mut self, error: &str, state: &mut NanoFilesState) {
         if let Some(tab) = self.panes[self.active_pane].current_mut() {
             tab.loading = false;
             tab.search.streaming = false;
@@ -241,6 +242,16 @@ impl FilesWindowController {
             ui_tab.loading = false;
             ui_tab.search_streaming = false;
         }
+        let detail = error.trim();
+        let s = files_strings(self.locale);
+        let title = format!("{} ({})", s.search_placeholder, s.transfer_failed);
+        self.push_op_toast(
+            crate::ui::OpToastKind::Error,
+            title,
+            (!detail.is_empty()).then(|| detail.to_owned()),
+            Vec::new(),
+            state,
+        );
     }
 
     /// Requests batch indexed/cached child directory sizes for the active local directory (`SR-P2-01`).
@@ -868,9 +879,10 @@ impl FilesWindowController {
                     self_weak,
                 );
             }
-            "view.list" => self.set_view_mode_from_palette(FilesViewMode::List, state),
-            "view.grid" => self.set_view_mode_from_palette(FilesViewMode::Grid, state),
-            "view.columns" => self.set_view_mode_from_palette(FilesViewMode::Columns, state),
+            "view.list" => self.set_view_mode_from_palette(FilesViewMode::List, state, self_weak),
+            "view.grid" => self.set_view_mode_from_palette(FilesViewMode::Grid, state, self_weak),
+            "view.columns" => self.set_view_mode_from_palette(FilesViewMode::Columns, state, self_weak),
+            "view.photos" => self.set_view_mode_from_palette(FilesViewMode::Photos, state, self_weak),
             "sort.name" => self.set_sort_from_palette(FilesSortField::Name, FilesSortDir::Asc, state),
             "sort.modified" => {
                 self.set_sort_from_palette(FilesSortField::Modified, FilesSortDir::Desc, state);
@@ -910,10 +922,17 @@ impl FilesWindowController {
         }
     }
 
-    fn set_view_mode_from_palette(&mut self, mode: FilesViewMode, state: &mut NanoFilesState) {
-        self.view_mode = mode;
-        state.view_mode = mode;
-        self.sync_inline_preview(state);
+    fn set_view_mode_from_palette(
+        &mut self,
+        mode: FilesViewMode,
+        state: &mut NanoFilesState,
+        self_weak: &Weak<Mutex<Self>>,
+    ) {
+        let _ = self.handle_preview_v4_view_action(
+            &FilesViewAction::SetViewMode(mode),
+            state,
+            self_weak,
+        );
     }
 
     fn set_sort_from_palette(

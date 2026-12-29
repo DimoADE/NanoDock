@@ -19,6 +19,7 @@ mod async_loader;
 mod cache_key;
 mod disk_cache;
 mod file_thumbnails;
+mod segmented_cache;
 
 #[cfg(test)]
 mod tests;
@@ -33,6 +34,11 @@ pub use file_thumbnails::{
     ByteBoundedLruCache, DEFAULT_THUMBNAIL_LRU_MAX_BYTES, FileIconLookup, FileIconReady,
     FileIconRequest, FileThumbnailLoader, MAX_THUMBNAIL_WORKERS, is_thumbnail_image_extension,
     normalize_file_extension,
+};
+pub use segmented_cache::{
+    DEFAULT_MAX_SEGMENT_BYTES, DEFAULT_MAX_SEGMENTS, ENCODING_OPAQUE_RGB24, ENCODING_RAW_RGBA,
+    RECORD_HEADER_BYTES, RECORD_MAGIC, SEGMENT_HEADER_BYTES, SEGMENT_MAGIC, SEGMENT_VERSION,
+    SegmentedDiskCache,
 };
 
 #[cfg(test)]

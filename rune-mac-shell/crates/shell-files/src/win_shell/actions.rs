@@ -20,6 +20,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, PWSTR};
 
+use crate::model::path_ext::{
+    encode_wide_extended_path, needs_extended_prefix, to_extended_win32_path,
+};
 use crate::model::{OpenWithApp, TerminalKind};
 
 /// Moves `paths` into the Windows Recycle Bin using `IFileOperation` on the STA thread,
@@ -54,7 +57,12 @@ fn delete_via_ifile_operation(paths: &[PathBuf]) -> windows::core::Result<()> {
 fn delete_via_shfile_operation(paths: &[PathBuf]) -> io::Result<()> {
     let mut double_nul: Vec<u16> = Vec::new();
     for path in paths {
-        double_nul.extend(path.as_os_str().encode_wide());
+        let io_path = if needs_extended_prefix(path) {
+            to_extended_win32_path(path)
+        } else {
+            path.clone()
+        };
+        double_nul.extend(io_path.as_os_str().encode_wide());
         double_nul.push(0);
     }
     double_nul.push(0);
@@ -105,8 +113,13 @@ fn classify_shell_open_error(hresult_or_win32: u32, h_inst_app: isize) -> ShellO
 /// `DelegateExecute`, Office/WPS, and UWP/Store handlers), automatically falling back to the
 /// native Windows "Open With" chooser (`SHOpenWithDialog`) when no default app is associated.
 pub(super) fn open_file_sta(path: &Path) -> io::Result<()> {
-    let wide_file = to_wide_nul(path);
-    let wide_dir = path
+    let io_path = if needs_extended_prefix(path) {
+        to_extended_win32_path(path)
+    } else {
+        path.to_path_buf()
+    };
+    let wide_file = to_wide_nul(&io_path);
+    let wide_dir = io_path
         .is_file()
         .then(|| path.parent())
         .flatten()
@@ -249,7 +262,12 @@ fn collect_assoc_handlers(
 
 /// Queries associated applications for `path` using Windows Shell `SHAssocEnumHandlers` on STA.
 pub(super) fn query_open_with_apps_sta(path: &Path) -> io::Result<Vec<OpenWithApp>> {
-    if path.is_dir() {
+    let check_path = if needs_extended_prefix(path) {
+        to_extended_win32_path(path)
+    } else {
+        path.to_path_buf()
+    };
+    if check_path.is_dir() {
         return Ok(Vec::new());
     }
     let Some(ext_wide) = extension_with_dot_wide(path) else {
@@ -322,7 +340,12 @@ pub(super) fn open_with_app_sta(path: &Path, handler_id: &str) -> io::Result<()>
     // Fallback for direct executable path handlers.
     let exe_path = Path::new(handler_id);
     if exe_path.is_file() {
-        Command::new(exe_path).arg(path).spawn()?;
+        let launch_arg = if needs_extended_prefix(path) {
+            to_extended_win32_path(path)
+        } else {
+            path.to_path_buf()
+        };
+        Command::new(exe_path).arg(launch_arg).spawn()?;
         return Ok(());
     }
     Err(io::Error::new(
@@ -338,7 +361,12 @@ pub(super) fn show_properties_sta(path: &Path) -> io::Result<()> {
 
 /// Launches the requested terminal pointing at `dir` (`wt.exe`, `powershell.exe`, or `cmd.exe`).
 pub fn open_in_terminal(dir: &Path, terminal: TerminalKind) -> io::Result<()> {
-    let target_dir = if dir.is_dir() {
+    let check_dir = if needs_extended_prefix(dir) {
+        to_extended_win32_path(dir)
+    } else {
+        dir.to_path_buf()
+    };
+    let target_dir = if check_dir.is_dir() {
         dir
     } else {
         dir.parent().unwrap_or(dir)
@@ -398,10 +426,14 @@ fn shell_execute_verb(path: &Path, verb: &str, mask: u32) -> io::Result<()> {
 }
 
 pub(super) fn to_wide_nul(path: &Path) -> Vec<u16> {
-    path.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+    if needs_extended_prefix(path) {
+        encode_wide_extended_path(path)
+    } else {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
 }
 
 #[cfg(test)]

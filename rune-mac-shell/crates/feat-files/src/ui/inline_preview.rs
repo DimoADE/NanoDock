@@ -9,6 +9,7 @@ use shell_ui::i18n::files::FilesStrings;
 
 use super::entry_icon::build_entry_icon_slot;
 use super::model::{FilesColumnPreview, QuickLookPreviewKind};
+use super::quick_look_rich::{QlOfficeDoc, format_media_timestamp};
 
 const INLINE_ICON_SIZE_DIP: f32 = 72.0;
 const INLINE_MEDIA_RADIUS_DIP: f32 = 8.0;
@@ -27,6 +28,10 @@ pub(super) fn build_inline_preview_hero(
     let preview_w = max_w.max(140.0);
     let preview_h = max_h.clamp(140.0, 320.0);
 
+    if item.loading && item.preview_kind.is_none() && item.thumbnail.is_none() {
+        return build_inspector_skeleton(preview_w, s, theme, colors);
+    }
+
     match item.preview_kind.as_ref() {
         Some(QuickLookPreviewKind::Image(pixels, width, height)) => {
             if let Some(px) = pixels.as_ref().or(item.thumbnail.as_ref()) {
@@ -39,11 +44,76 @@ pub(super) fn build_inline_preview_hero(
         }) if !content.trim().is_empty() => {
             build_bare_text_preview(content, *truncated, preview_h, s, theme)
         }
+        Some(QuickLookPreviewKind::HighlightedCode {
+            lines, has_more, ..
+        }) if !lines.is_empty() => {
+            let excerpt: String = lines
+                .iter()
+                .take(18)
+                .map(|line| {
+                    let body: String = line.spans.iter().map(|sp| sp.text.as_str()).collect();
+                    format!("{:>3}  {body}", line.line_no)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            build_bare_text_preview(&excerpt, *has_more, preview_h, s, theme)
+        }
+        Some(QuickLookPreviewKind::Markdown {
+            raw_text, truncated, ..
+        }) if !raw_text.trim().is_empty() => {
+            build_bare_text_preview(raw_text, *truncated, preview_h, s, theme)
+        }
+        Some(QuickLookPreviewKind::Pdf(pdf)) => {
+            if let Some(px) = pdf.pixels.as_ref() {
+                build_bare_image_preview(px, pdf.width, pdf.height, preview_w, preview_h)
+            } else {
+                build_bare_icon_hero(item, colors, theme)
+            }
+        }
+        Some(QuickLookPreviewKind::Office(doc)) => {
+            let excerpt = summarize_office_doc(doc);
+            if excerpt.is_empty() {
+                build_bare_icon_hero(item, colors, theme)
+            } else {
+                build_bare_text_preview(&excerpt, false, preview_h, s, theme)
+            }
+        }
+        Some(QuickLookPreviewKind::Hex(hex)) if !hex.lines.is_empty() => {
+            let excerpt: String = hex
+                .lines
+                .iter()
+                .take(12)
+                .map(|line| format!("{:08X}  {}", line.offset, line.ascii))
+                .collect::<Vec<_>>()
+                .join("\n");
+            build_bare_text_preview(&excerpt, hex.truncated, preview_h, s, theme)
+        }
+        Some(QuickLookPreviewKind::VideoAudio(player)) => {
+            if let Some(px) = player.frame_pixels.as_ref().or(item.thumbnail.as_ref()) {
+                build_bare_image_preview(px, player.frame_w, player.frame_h, preview_w, preview_h)
+            } else {
+                build_bare_icon_hero(item, colors, theme)
+            }
+        }
+        Some(QuickLookPreviewKind::Svg { .. }) => {
+            if let Some(px) = item.thumbnail.as_ref() {
+                build_bare_image_preview(px, 0, 0, preview_w, preview_h.min(200.0))
+            } else {
+                build_bare_icon_hero(item, colors, theme)
+            }
+        }
         Some(QuickLookPreviewKind::Archive { items, total }) if !items.is_empty() => {
             build_bare_archive_preview(items, *total, preview_h, s, theme, colors)
         }
-        Some(QuickLookPreviewKind::Directory { .. } | QuickLookPreviewKind::Meta { .. })
-        | Some(QuickLookPreviewKind::Text { .. } | QuickLookPreviewKind::Archive { .. })
+        Some(
+            QuickLookPreviewKind::Directory { .. }
+            | QuickLookPreviewKind::Meta { .. }
+            | QuickLookPreviewKind::Text { .. }
+            | QuickLookPreviewKind::HighlightedCode { .. }
+            | QuickLookPreviewKind::Markdown { .. }
+            | QuickLookPreviewKind::Hex(_)
+            | QuickLookPreviewKind::Archive { .. },
+        )
         | None => {
             if let Some(px) = item.thumbnail.as_ref() {
                 build_bare_image_preview(px, 0, 0, preview_w, preview_h.min(200.0))
@@ -85,11 +155,32 @@ pub(super) fn build_inspector_details(
         .gap(6.0)
         .child(meta_row(s.ql_kind, &item.kind_label));
 
-    if let Some(QuickLookPreviewKind::Image(_, w, h)) = &item.preview_kind
-        && *w > 0
-        && *h > 0
-    {
-        details = details.child(meta_row(s.ql_dimensions, &format!("{w} × {h}")));
+    match &item.preview_kind {
+        Some(QuickLookPreviewKind::Image(_, w, h)) if *w > 0 && *h > 0 => {
+            details = details.child(meta_row(s.ql_dimensions, &format!("{w} × {h}")));
+        }
+        Some(QuickLookPreviewKind::Svg { width, height, .. }) if *width > 0 && *height > 0 => {
+            details = details.child(meta_row(s.ql_dimensions, &format!("{width} × {height}")));
+        }
+        Some(QuickLookPreviewKind::Pdf(pdf)) if pdf.total_pages > 0 => {
+            details = details.child(meta_row(s.ql_pdf_page, &format!("{}", pdf.total_pages)));
+        }
+        Some(QuickLookPreviewKind::VideoAudio(v)) if v.duration_ms > 0 => {
+            details = details.child(meta_row(s.media_play, &format_media_timestamp(v.duration_ms)));
+        }
+        _ => {}
+    }
+
+    if let Some(exif) = item.exif.as_ref() {
+        if let Some(camera) = exif.camera.as_deref().filter(|v| !v.trim().is_empty()) {
+            details = details.child(meta_row(s.ql_exif_camera, camera));
+        }
+        if let Some(lens) = exif.lens.as_deref().filter(|v| !v.trim().is_empty()) {
+            details = details.child(meta_row(s.ql_exif_lens, lens));
+        }
+        if let Some(settings) = exif.settings_line.as_deref().filter(|v| !v.trim().is_empty()) {
+            details = details.child(meta_row(s.ql_exif_iso, settings));
+        }
     }
 
     let size_value = match &item.preview_kind {
@@ -139,6 +230,79 @@ pub(super) fn build_inspector_details(
         );
     }
     details
+}
+
+fn build_inspector_skeleton(
+    preview_w: f32,
+    s: &FilesStrings,
+    theme: &MacTheme,
+    colors: &FilesColors,
+) -> El {
+    let palette = theme.palette();
+    let bar_w = (preview_w - 8.0).max(120.0);
+    col()
+        .key("nanofiles-inspector-skeleton")
+        .w_full()
+        .gap(8.0)
+        .child(
+            el().w(bar_w)
+                .h(124.0)
+                .radius(INLINE_MEDIA_RADIUS_DIP)
+                .continuous_corners()
+                .fill(colors.skeleton_bg)
+                .a11y_hidden(),
+        )
+        .child(
+            el().w((bar_w * 0.78).max(80.0))
+                .h(12.0)
+                .radius(6.0)
+                .fill(colors.skeleton_bg)
+                .a11y_hidden(),
+        )
+        .child(
+            el().w((bar_w * 0.56).max(60.0))
+                .h(12.0)
+                .radius(6.0)
+                .fill(colors.skeleton_bg)
+                .a11y_hidden(),
+        )
+        .child(
+            text(s.inspector_loading)
+                .font(TextStyle::new(11.0, 450.0))
+                .color(palette.label_tertiary),
+        )
+}
+
+fn summarize_office_doc(doc: &QlOfficeDoc) -> String {
+    match doc {
+        QlOfficeDoc::Docx { paragraphs } => paragraphs
+            .iter()
+            .take(10)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        QlOfficeDoc::Xlsx {
+            sheets,
+            active_sheet,
+        } => sheets
+            .get((*active_sheet).min(sheets.len().saturating_sub(1)))
+            .map(|sheet| {
+                sheet
+                    .rows
+                    .iter()
+                    .take(10)
+                    .map(|r| r.join(" | "))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default(),
+        QlOfficeDoc::Pptx { slides } => slides
+            .iter()
+            .take(5)
+            .map(|slide| format!("{}. {}", slide.index, slide.title))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
 }
 
 fn build_bare_icon_hero(

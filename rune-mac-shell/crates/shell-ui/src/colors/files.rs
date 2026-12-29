@@ -271,6 +271,25 @@ pub struct FilesColors {
     pub acl_banner_bg: Color,
     pub acl_banner_border: Color,
     pub acl_banner_fg: Color,
+
+    /// Syntax highlighting, Markdown & Hex inspector (`QL-P1-01`, `QL-P1-04`).
+    pub syntax_keyword: Color,
+    pub syntax_string: Color,
+    pub syntax_comment: Color,
+    pub syntax_number: Color,
+    pub syntax_type: Color,
+    pub syntax_func: Color,
+    pub syntax_line_num: Color,
+    pub md_quote_border: Color,
+    pub md_code_bg: Color,
+    pub hex_offset_fg: Color,
+    pub hex_ascii_fg: Color,
+
+    /// Photos Wall timeline scrubber, Media HUD & skeleton fill (`QL-P2-01`, `QL-P2-02`).
+    pub timeline_scrubber_bg: Color,
+    pub timeline_scrubber_fg: Color,
+    pub media_hud_bg: Color,
+    pub skeleton_bg: Color,
 }
 
 fn fs_v2_defaults(dark: bool, reduce_transparency: bool) -> FilesColors {
@@ -322,7 +341,10 @@ fn fs_v2_defaults(dark: bool, reduce_transparency: bool) -> FilesColors {
         hash_mismatch_fg: t, props_card_bg: t, props_card_border: t, diff_only_left_bg: t,
         diff_only_left_fg: t, diff_only_right_bg: t, diff_only_right_fg: t, diff_newer_bg: t,
         diff_newer_fg: t, diff_different_bg: t, diff_different_fg: t, acl_banner_bg: t,
-        acl_banner_border: t, acl_banner_fg: t,
+        acl_banner_border: t, acl_banner_fg: t, syntax_keyword: t, syntax_string: t,
+        syntax_comment: t, syntax_number: t, syntax_type: t, syntax_func: t, syntax_line_num: t,
+        md_quote_border: t, md_code_bg: t, hex_offset_fg: t, hex_ascii_fg: t,
+        timeline_scrubber_bg: t, timeline_scrubber_fg: t, media_hud_bg: t, skeleton_bg: t,
     };
     if dark {
         base.cloud_online_fg = srgb_rgba(56, 189, 248, 0.95);
@@ -385,7 +407,44 @@ fn fs_v2_defaults(dark: bool, reduce_transparency: bool) -> FilesColors {
     }
     apply_search_v2_colors(&mut base, dark, reduce_transparency);
     apply_ops_v3_colors(&mut base, dark, reduce_transparency);
+    apply_ql_v4_colors(&mut base, dark, reduce_transparency);
     base
+}
+
+fn apply_ql_v4_colors(base: &mut FilesColors, dark: bool, rt: bool) {
+    if dark {
+        base.syntax_keyword = srgb_rgba(252, 95, 163, 1.0);
+        base.syntax_string = srgb_rgba(252, 106, 93, 1.0);
+        base.syntax_comment = srgb_rgba(128, 140, 152, 1.0);
+        base.syntax_number = srgb_rgba(208, 191, 105, 1.0);
+        base.syntax_type = srgb_rgba(93, 216, 255, 1.0);
+        base.syntax_func = srgb_rgba(161, 103, 230, 1.0);
+        base.syntax_line_num = srgb_rgba(142, 147, 158, if rt { 0.86 } else { 0.65 });
+        base.md_quote_border = srgb_rgba(64, 156, 255, if rt { 0.88 } else { 0.72 });
+        base.md_code_bg = if rt { srgb_rgba(24, 26, 33, 1.0) } else { srgb_rgba(0, 0, 0, 0.30) };
+        base.hex_offset_fg = srgb_rgba(100, 210, 255, 0.94);
+        base.hex_ascii_fg = srgb_rgba(134, 239, 172, 0.94);
+        base.timeline_scrubber_bg = if rt { srgb_rgba(38, 40, 48, 0.98) } else { srgb_rgba(30, 32, 40, 0.78) };
+        base.timeline_scrubber_fg = srgb_rgba(235, 238, 245, 0.92);
+        base.media_hud_bg = if rt { srgb_rgba(28, 30, 38, 0.98) } else { srgb_rgba(24, 26, 34, 0.80) };
+        base.skeleton_bg = srgb_rgba(255, 255, 255, if rt { 0.12 } else { 0.07 });
+    } else {
+        base.syntax_keyword = srgb_rgba(173, 61, 164, 1.0);
+        base.syntax_string = srgb_rgba(209, 47, 27, 1.0);
+        base.syntax_comment = srgb_rgba(112, 127, 140, 1.0);
+        base.syntax_number = srgb_rgba(39, 42, 216, 1.0);
+        base.syntax_type = srgb_rgba(11, 79, 121, 1.0);
+        base.syntax_func = srgb_rgba(62, 128, 135, 1.0);
+        base.syntax_line_num = srgb_rgba(100, 116, 139, if rt { 0.86 } else { 0.68 });
+        base.md_quote_border = srgb_rgba(0, 122, 255, if rt { 0.82 } else { 0.65 });
+        base.md_code_bg = if rt { srgb_rgba(238, 241, 247, 1.0) } else { srgb_rgba(15, 23, 42, 0.05) };
+        base.hex_offset_fg = srgb_rgba(2, 106, 167, 0.94);
+        base.hex_ascii_fg = srgb_rgba(21, 128, 61, 0.94);
+        base.timeline_scrubber_bg = if rt { srgb_rgba(242, 244, 248, 0.98) } else { srgb_rgba(252, 253, 255, 0.82) };
+        base.timeline_scrubber_fg = srgb_rgba(30, 41, 59, 0.92);
+        base.media_hud_bg = if rt { srgb_rgba(246, 248, 252, 0.98) } else { srgb_rgba(252, 253, 255, 0.84) };
+        base.skeleton_bg = srgb_rgba(15, 23, 42, if rt { 0.09 } else { 0.055 });
+    }
 }
 
 fn apply_ops_v3_colors(base: &mut FilesColors, dark: bool, rt: bool) {

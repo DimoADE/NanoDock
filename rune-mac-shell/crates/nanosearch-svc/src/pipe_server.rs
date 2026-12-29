@@ -4,15 +4,17 @@
 //! dispatches `Hello`, `ListVolumes`, `EnumMft`, `SubscribeUsn`, `Unsubscribe`, and
 //! `VolumeRemoved` broadcasts across connected clients.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use shell_search::ipc::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
-use shell_search::usn::Usn;
+use shell_search::ipc::{
+    ClientFrame, PROTOCOL_VERSION, PackedMftRecord, PackedUsnRecord, ServerFrame,
+};
+use shell_search::usn::types::{Fid, Usn, file_attr};
 use windows::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY,
     ERROR_PIPE_NOT_CONNECTED, HANDLE, WAIT_OBJECT_0,
@@ -26,7 +28,8 @@ use crate::pipe_io::{
 };
 use crate::security::{
     MAX_PIPE_INSTANCES, OwnedHandle, PipeClientIdentity, PipeSecurityDescriptor,
-    authenticate_pipe_client, create_manual_reset_event, create_secure_pipe_instance, signal_event,
+    authenticate_pipe_client, create_manual_reset_event, create_secure_pipe_instance,
+    is_path_allowed_for_client, is_users_child_allowed_for_client, signal_event,
     verify_user_profile_isolation,
 };
 use crate::volume_actor::{ServiceVolumeSource, UsnPollOutcome};
@@ -112,12 +115,19 @@ struct ActiveSubscription {
     join_handle: Option<JoinHandle<()>>,
 }
 
+#[derive(Default)]
+struct VolumeProfileFilter {
+    users_dir_fids: HashSet<Fid>,
+    blocked_dir_fids: HashSet<Fid>,
+}
+
 struct ClientRegistryEntry {
     pipe: Arc<OwnedHandle>,
     writer: Arc<PipeWriter>,
     client_cancel: Arc<AtomicBool>,
     owner_sid: Option<String>,
     subscriptions: HashMap<String, ActiveSubscription>,
+    profile_filters: HashMap<String, Arc<Mutex<VolumeProfileFilter>>>,
 }
 
 type ClientRegistry = Arc<Mutex<HashMap<u64, ClientRegistryEntry>>>;
@@ -327,6 +337,7 @@ impl PipeServer {
                     client_cancel: Arc::clone(&client_cancel),
                     owner_sid: None,
                     subscriptions: HashMap::new(),
+                    profile_filters: HashMap::new(),
                 },
             );
         }
@@ -454,6 +465,115 @@ fn dispatch_client_frame(ctx: &ClientSessionCtx, frame: ClientFrame) -> io::Resu
     }
 }
 
+fn get_or_create_profile_filter(
+    clients: &ClientRegistry,
+    client_id: u64,
+    canonical_key: &str,
+) -> Arc<Mutex<VolumeProfileFilter>> {
+    let mut reg = clients.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = reg.get_mut(&client_id) {
+        Arc::clone(
+            entry
+                .profile_filters
+                .entry(canonical_key.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(VolumeProfileFilter::default()))),
+        )
+    } else {
+        Arc::new(Mutex::new(VolumeProfileFilter::default()))
+    }
+}
+
+fn filter_mft_chunks_for_client(
+    chunks: Vec<Vec<PackedMftRecord>>,
+    identity: &PipeClientIdentity,
+    filter: &mut VolumeProfileFilter,
+) -> Vec<Vec<PackedMftRecord>> {
+    if identity.is_elevated_or_system() {
+        return chunks;
+    }
+    let mut dirs: HashMap<Fid, (Fid, &str)> = HashMap::new();
+    for chunk in &chunks {
+        for rec in chunk {
+            if (rec.file_attributes & file_attr::DIRECTORY) != 0 {
+                dirs.insert(rec.fid, (rec.parent_fid, rec.name.as_str()));
+            }
+        }
+    }
+    filter.users_dir_fids.clear();
+    filter.blocked_dir_fids.clear();
+    for (&fid, &(parent_fid, name)) in &dirs {
+        if name.eq_ignore_ascii_case("users")
+            && (parent_fid == fid
+                || !dirs.contains_key(&parent_fid)
+                || dirs.get(&parent_fid).is_some_and(|&(gp, gn)| gp == parent_fid || gn == "\\" || gn == "."))
+        {
+            filter.users_dir_fids.insert(fid);
+        }
+    }
+    for (&fid, &(parent_fid, name)) in &dirs {
+        if filter.users_dir_fids.contains(&parent_fid) && !is_users_child_allowed_for_client(identity, name) {
+            filter.blocked_dir_fids.insert(fid);
+        }
+    }
+    for &fid in dirs.keys() {
+        if filter.blocked_dir_fids.contains(&fid) {
+            continue;
+        }
+        let (mut cur, mut chain) = (fid, Vec::new());
+        for _ in 0..256 {
+            let Some(&(parent_fid, _)) = dirs.get(&cur) else { break };
+            if parent_fid == cur { break; }
+            chain.push(cur);
+            if filter.blocked_dir_fids.contains(&parent_fid) {
+                filter.blocked_dir_fids.extend(chain);
+                break;
+            }
+            cur = parent_fid;
+        }
+    }
+    chunks
+        .into_iter()
+        .filter_map(|mut chunk| {
+            chunk.retain(|rec| {
+                !filter.blocked_dir_fids.contains(&rec.fid)
+                    && !filter.blocked_dir_fids.contains(&rec.parent_fid)
+                    && !(filter.users_dir_fids.contains(&rec.parent_fid)
+                        && !is_users_child_allowed_for_client(identity, &rec.name))
+                    && is_path_allowed_for_client(identity, &rec.name)
+            });
+            (!chunk.is_empty()).then_some(chunk)
+        })
+        .collect()
+}
+
+fn filter_usn_records_for_client(
+    records: Vec<PackedUsnRecord>,
+    identity: &PipeClientIdentity,
+    filter: &mut VolumeProfileFilter,
+) -> Vec<PackedUsnRecord> {
+    if identity.is_elevated_or_system() {
+        return records;
+    }
+    records
+        .into_iter()
+        .filter(|rec| {
+            let is_dir = (rec.file_attributes & file_attr::DIRECTORY) != 0;
+            let denied_profile_root = filter.users_dir_fids.contains(&rec.parent_fid)
+                && !is_users_child_allowed_for_client(identity, &rec.name);
+            if denied_profile_root
+                || filter.blocked_dir_fids.contains(&rec.fid)
+                || filter.blocked_dir_fids.contains(&rec.parent_fid)
+            {
+                if is_dir {
+                    filter.blocked_dir_fids.insert(rec.fid);
+                }
+                return false;
+            }
+            is_path_allowed_for_client(identity, &rec.name)
+        })
+        .collect()
+}
+
 fn handle_enum_mft(ctx: &ClientSessionCtx, volume_guid: &str) -> io::Result<()> {
     let Some(identity) = ctx.client_identity.as_ref() else {
         return send_io_error(
@@ -467,40 +587,78 @@ fn handle_enum_mft(ctx: &ClientSessionCtx, volume_guid: &str) -> io::Result<()> 
             &io::Error::new(io::ErrorKind::PermissionDenied, "invalid client PID"),
         );
     }
-    if let Err(err) = ctx.source.authorize_volume(volume_guid) {
-        return send_io_error(&ctx.writer, &err);
-    }
+    let canonical_path = match ctx.source.authorize_volume(volume_guid) {
+        Ok(path) => path,
+        Err(err) => return send_io_error(&ctx.writer, &err),
+    };
+    let canonical_key = canonical_path.to_ascii_lowercase();
     let mut send_err: Option<io::Error> = None;
+
+    if identity.is_elevated_or_system() {
+        let res = ctx
+            .source
+            .stream_mft_chunks(volume_guid, &ctx.client_cancel, &mut |records| {
+                if records.is_empty() {
+                    return Ok(());
+                }
+                if let Err(err) = ctx.writer.send_frame(&ServerFrame::MftChunk {
+                    volume_guid: volume_guid.to_string(),
+                    records,
+                }) {
+                    send_err = Some(err);
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "client disconnected during MFT chunk",
+                    ));
+                }
+                Ok(())
+            });
+        if let Some(err) = send_err {
+            return Err(err);
+        }
+        return match res {
+            Ok(summary) => ctx.writer.send_frame(&ServerFrame::MftDone {
+                volume_guid: volume_guid.to_string(),
+                journal_id: summary.journal_id,
+                next_usn: summary.next_usn,
+            }),
+            Err(err) => send_io_error(&ctx.writer, &err),
+        };
+    }
+
+    // Standard non-elevated client: collect MFT chunks to resolve full `C:\Users\<OtherUser>`
+    // subtree FIDs and strip other users' profiles before streaming chunks to the client.
+    let mut buffered_chunks: Vec<Vec<PackedMftRecord>> = Vec::new();
     let res = ctx
         .source
         .stream_mft_chunks(volume_guid, &ctx.client_cancel, &mut |records| {
-            if records.is_empty() {
-                return Ok(());
-            }
-            if let Err(err) = ctx.writer.send_frame(&ServerFrame::MftChunk {
-                volume_guid: volume_guid.to_string(),
-                records,
-            }) {
-                send_err = Some(err);
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "client disconnected during MFT chunk",
-                ));
+            if !records.is_empty() {
+                buffered_chunks.push(records);
             }
             Ok(())
         });
 
-    if let Some(err) = send_err {
-        return Err(err);
-    }
-    match res {
-        Ok(summary) => ctx.writer.send_frame(&ServerFrame::MftDone {
+    let summary = match res {
+        Ok(summary) => summary,
+        Err(err) => return send_io_error(&ctx.writer, &err),
+    };
+
+    let filter_arc = get_or_create_profile_filter(&ctx.clients, ctx.client_id, &canonical_key);
+    let filtered_chunks = {
+        let mut filter = filter_arc.lock().unwrap_or_else(|e| e.into_inner());
+        filter_mft_chunks_for_client(buffered_chunks, identity, &mut filter)
+    };
+    for records in filtered_chunks {
+        ctx.writer.send_frame(&ServerFrame::MftChunk {
             volume_guid: volume_guid.to_string(),
-            journal_id: summary.journal_id,
-            next_usn: summary.next_usn,
-        }),
-        Err(err) => send_io_error(&ctx.writer, &err),
+            records,
+        })?;
     }
+    ctx.writer.send_frame(&ServerFrame::MftDone {
+        volume_guid: volume_guid.to_string(),
+        journal_id: summary.journal_id,
+        next_usn: summary.next_usn,
+    })
 }
 
 struct UsnPumpArgs {
@@ -508,6 +666,8 @@ struct UsnPumpArgs {
     writer: Arc<PipeWriter>,
     clients: ClientRegistry,
     client_id: u64,
+    client_identity: PipeClientIdentity,
+    profile_filter: Arc<Mutex<VolumeProfileFilter>>,
     volume_guid: String,
     canonical_key: String,
     journal_id: u64,
@@ -570,12 +730,15 @@ fn handle_subscribe_usn(
         }
     }
 
+    let profile_filter = get_or_create_profile_filter(&ctx.clients, ctx.client_id, &canonical_key);
     let sub_cancel = Arc::new(AtomicBool::new(false));
     let args = UsnPumpArgs {
         source: Arc::clone(&ctx.source),
         writer: Arc::clone(&ctx.writer),
         clients: Arc::clone(&ctx.clients),
         client_id: ctx.client_id,
+        client_identity: identity.clone(),
+        profile_filter,
         volume_guid: volume_guid.clone(),
         canonical_key: canonical_key.clone(),
         journal_id,
@@ -619,6 +782,15 @@ fn run_usn_pump(args: UsnPumpArgs) {
             UsnPollOutcome::Idle => {}
             UsnPollOutcome::Batch { next_usn, records } => {
                 current_usn = next_usn;
+                let records = if args.client_identity.is_elevated_or_system() {
+                    records
+                } else {
+                    let mut filter = args.profile_filter.lock().unwrap_or_else(|e| e.into_inner());
+                    filter_usn_records_for_client(records, &args.client_identity, &mut filter)
+                };
+                if records.is_empty() {
+                    continue;
+                }
                 if args
                     .writer
                     .send_frame(&ServerFrame::UsnBatch {
@@ -769,5 +941,47 @@ fn reap_finished_threads(threads: &mut Vec<JoinHandle<()>>) {
         } else {
             i += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod profile_isolation_tests {
+    use super::*;
+    use crate::security::user_profile_prefix_for_account;
+
+    #[test]
+    fn mft_and_usn_filter_isolates_other_users_profiles_for_standard_clients() {
+        let mft = |fid, parent, dir, name: &str| PackedMftRecord {
+            fid: Fid::from_ntfs(fid), parent_fid: Fid::from_ntfs(parent), usn: fid as i64,
+            file_attributes: if dir { file_attr::DIRECTORY } else { 0 }, name: name.into(),
+        };
+        let alice = PipeClientIdentity {
+            sid: "S-1-5-21-100-200-300-1001".into(), client_pid: 1001, is_system_or_admin: false,
+            account_name: Some("Alice".into()), allowed_user_profile_prefix: user_profile_prefix_for_account("Alice"),
+        };
+        let chunks = vec![vec![
+            mft(10, 5, true, "Users"), mft(11, 10, true, "Alice"), mft(12, 10, true, "Bob"),
+            mft(13, 10, true, "Public"), mft(20, 11, false, "alice_notes.txt"),
+            mft(21, 12, true, "Documents"), mft(22, 21, false, "bob_secret.docx"), mft(23, 13, false, "shared.txt"),
+        ]];
+        let mut filter = VolumeProfileFilter::default();
+        let filtered = filter_mft_chunks_for_client(chunks.clone(), &alice, &mut filter);
+        let names: Vec<&str> = filtered.iter().flatten().map(|r| r.name.as_str()).collect();
+        assert!(names.contains(&"Alice") && names.contains(&"alice_notes.txt") && names.contains(&"shared.txt"));
+        assert!(!names.contains(&"Bob") && !names.contains(&"Documents") && !names.contains(&"bob_secret.docx"));
+
+        let usn = vec![
+            PackedUsnRecord { fid: Fid::from_ntfs(30), parent_fid: Fid::from_ntfs(21), usn: 9, timestamp_100ns: 0, reason: 0, file_attributes: 0, name: "bob_new.txt".into() },
+            PackedUsnRecord { fid: Fid::from_ntfs(31), parent_fid: Fid::from_ntfs(11), usn: 10, timestamp_100ns: 0, reason: 0, file_attributes: 0, name: "alice_new.txt".into() },
+        ];
+        let usn_kept = filter_usn_records_for_client(usn, &alice, &mut filter);
+        assert_eq!(usn_kept.len(), 1);
+        assert_eq!(usn_kept[0].name, "alice_new.txt");
+
+        let system = PipeClientIdentity {
+            sid: "S-1-5-18".into(), client_pid: 4, is_system_or_admin: true,
+            account_name: Some("SYSTEM".into()), allowed_user_profile_prefix: None,
+        };
+        assert_eq!(filter_mft_chunks_for_client(chunks, &system, &mut VolumeProfileFilter::default()).iter().flatten().count(), 8);
     }
 }

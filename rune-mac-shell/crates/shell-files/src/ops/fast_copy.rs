@@ -346,7 +346,7 @@ fn finalize_fast_copy<F: FnMut(TransferProgress)>(
         cb(final_progress);
         return Err(io::Error::new(io::ErrorKind::Interrupted, "copy cancelled"));
     }
-    if shared.failed.load(Ordering::Acquire) {
+    if shared.failed.load(Ordering::Acquire) || !final_progress.elevation_candidates.is_empty() {
         let err = into_ok(shared.first_error).unwrap_or_else(|| io::Error::other("fast copy failed"));
         final_progress.failed_or_skipped = true;
         final_progress.error = Some(err.to_string());
@@ -526,17 +526,13 @@ fn schedule_copy_tasks(tasks: Vec<FileCopyTask>) -> VecDeque<FileCopyTask> {
 
     let mut out = VecDeque::with_capacity(large.len() + small_by_parent.len() * 4);
     out.extend(large);
-    loop {
-        let mut progressed = false;
+    while !small_by_parent.is_empty() {
         for bucket in small_by_parent.values_mut() {
             if let Some(task) = bucket.pop_front() {
                 out.push_back(task);
-                progressed = true;
             }
         }
-        if !progressed {
-            break;
-        }
+        small_by_parent.retain(|_, v| !v.is_empty());
     }
     out
 }
@@ -561,12 +557,20 @@ fn copy_worker_loop<F: FnMut(TransferProgress)>(shared: &SharedCopyState<'_, F>,
             if err.kind() == io::ErrorKind::Interrupted {
                 return;
             }
-            shared.failed.store(true, Ordering::Release);
             record_item_failure(&mut lock_ok(&shared.progress), &task.src, &err);
-            let mut first = lock_ok(&shared.first_error);
-            if first.is_none() {
-                *first = Some(err);
+            let access_denied = is_access_denied_error(&err);
+            {
+                let mut first = lock_ok(&shared.first_error);
+                if first.is_none() {
+                    *first = Some(err);
+                }
             }
+            if access_denied {
+                // Continue completing all remaining non-elevated items so only the denied subset
+                // needs UAC elevation (`OP-P1-04`).
+                continue;
+            }
+            shared.failed.store(true, Ordering::Release);
             return;
         }
     }

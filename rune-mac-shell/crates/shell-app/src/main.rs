@@ -36,6 +36,15 @@ fn main() {
     if let Some(code) = shell_files::dispatch_files_elevated_cli(&early_args) {
         std::process::exit(code);
     }
+    if let Some(code) = shell_files::dispatch_files_video_host_cli(&early_args) {
+        std::process::exit(code);
+    }
+    if let Some(code) = shell_files::dispatch_files_thumb_host_cli(&early_args) {
+        std::process::exit(code);
+    }
+    if let Some(code) = shell_files::dispatch_files_portable_host_cli(&early_args) {
+        std::process::exit(code);
+    }
     if let Some(code) = shell_app::dispatch_monitor_inspection_helper() {
         std::process::exit(code);
     }

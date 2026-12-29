@@ -80,6 +80,7 @@ pub fn build_columns_view(
     theme: &MacTheme,
     colors: &FilesColors,
 ) -> El {
+    let s = files_strings(state.locale);
     let hairline = theme.hairline_dip();
     let mut columns_row = row()
         .key(format!("nanofiles-cols-p{pane_idx}"))
@@ -127,7 +128,7 @@ pub fn build_columns_view(
             );
         cum_x += col_w;
         splitters.push(build_column_splitter(
-            pane_idx, 0, cum_x, col_w, max_w, theme,
+            pane_idx, 0, cum_x, col_w, max_w, s.col_resize_label, theme,
         ));
         cum_x += hairline;
     } else {
@@ -156,7 +157,7 @@ pub fn build_columns_view(
                 );
             cum_x += col_w;
             splitters.push(build_column_splitter(
-                pane_idx, level_idx, cum_x, col_w, max_w, theme,
+                pane_idx, level_idx, cum_x, col_w, max_w, s.col_resize_label, theme,
             ));
             cum_x += hairline;
         }
@@ -186,12 +187,13 @@ fn build_column_splitter(
     seam_x: f32,
     start_w: f32,
     max_w: f32,
+    resize_label: &'static str,
     theme: &MacTheme,
 ) -> El {
     let hit_x = (seam_x - COLUMN_DIVIDER_HIT_W_DIP * 0.5).max(0.0);
     el().key(format!("nanofiles-col-splitter-p{pane_idx}-{level_idx}"))
         .role("splitter")
-        .label("Resize column")
+        .label(resize_label)
         .pin(Some(hit_x), Some(0.0), None, Some(0.0))
         .w(COLUMN_DIVIDER_HIT_W_DIP)
         .hit()
@@ -329,6 +331,11 @@ fn build_single_column(
                 *prev_win = next_win;
                 if !use_tab_scroll {
                     write_column_scroll_offset(pane_idx, level_idx, &col_path, offset_y);
+                    if let Some(cb) = &on_action {
+                        cb(FilesAction::View(
+                            FilesViewAction::UpdateColumnScrollOffset(col_path.clone(), offset_y),
+                        ));
+                    }
                 }
                 if let Some(cb) = &on_action {
                     cb(FilesAction::View(FilesViewAction::UpdateScrollOffset(pane_idx, offset_y)));
@@ -404,6 +411,8 @@ fn build_column_row(
             st.active_pane = pane_idx;
             if is_dir {
                 st.dispatch(FilesAction::Nav(FilesNavAction::Navigate(pane_idx, nav_path.clone())));
+            } else if !active_level {
+                st.dispatch(FilesAction::Nav(FilesNavAction::RevealInFolder(nav_path.clone())));
             } else {
                 let mods = tx.mods();
                 st.dispatch(FilesAction::Selection(FilesSelectionAction::SelectEntry {

@@ -220,6 +220,12 @@ pub fn detect_archive_volume_set(path: &Path) -> io::Result<ArchiveVolumeSet> {
 pub(crate) fn open_archive_index_cached(
     archive_path: &Path,
 ) -> Result<Arc<ArchiveIndex>, ArchiveError> {
+    if crate::win_shell::is_online_only_path(archive_path) {
+        return Err(ArchiveError::Io(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "cloud online-only placeholder; download required before opening archive",
+        )));
+    }
     let cached_pw = cached_archive_password(archive_path);
     let pw_fp = cached_pw.as_deref().map(fnv1a_fingerprint);
     let key = normalize_archive_cache_key(archive_path);
@@ -279,6 +285,9 @@ pub fn open_shared_archive_index(
 ) -> io::Result<Arc<ArchiveIndex>> {
     if password.is_none() {
         return open_archive_index_cached(archive_path).map_err(archive_error_to_io);
+    }
+    if crate::win_shell::is_online_only_path(archive_path) {
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, "cloud online-only placeholder"));
     }
     let index =
         open_archive(archive_path, password, DEFAULT_LOCALE).map_err(archive_error_to_io)?;

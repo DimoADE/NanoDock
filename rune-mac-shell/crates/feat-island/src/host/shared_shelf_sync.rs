@@ -7,10 +7,10 @@
 //!   `origin == SharedShelfOrigin::NanoFiles` and reconciles `ShelfService` without re-emitting
 //!   back to the hub (strict zero-feedback-loop guard).
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use nano_shell_api::{
     SharedShelfHub, SharedShelfItem, SharedShelfOrigin, global_shared_shelf_hub,
@@ -34,11 +34,34 @@ impl SharedShelfHubRef {
     }
 }
 
-struct ApplyingGuard<'a>(&'a AtomicBool);
+thread_local! {
+    static APPLYING_REMOTE: Cell<bool> = const { Cell::new(false) };
+}
 
-impl Drop for ApplyingGuard<'_> {
+struct ApplyingRemoteGuard {
+    prev: bool,
+}
+
+impl ApplyingRemoteGuard {
+    fn enter() -> Option<Self> {
+        APPLYING_REMOTE.with(|flag| {
+            if Cell::get(flag) {
+                None
+            } else {
+                let prev = flag.replace(true);
+                Some(Self { prev })
+            }
+        })
+    }
+
+    fn is_active() -> bool {
+        APPLYING_REMOTE.with(Cell::get)
+    }
+}
+
+impl Drop for ApplyingRemoteGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        APPLYING_REMOTE.with(|flag| flag.set(self.prev));
     }
 }
 
@@ -47,7 +70,6 @@ impl Drop for ApplyingGuard<'_> {
 pub(super) struct SharedShelfSync {
     hub_ref: SharedShelfHubRef,
     token: u64,
-    applying_remote: Arc<AtomicBool>,
 }
 
 impl SharedShelfSync {
@@ -57,20 +79,17 @@ impl SharedShelfSync {
         shelf_plugin: Arc<ShelfPlugin>,
         on_remote_sync: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        let applying_remote = Arc::new(AtomicBool::new(false));
         let cb_shelf = Arc::clone(&shelf);
         let cb_plugin = Arc::clone(&shelf_plugin);
-        let cb_applying = Arc::clone(&applying_remote);
         let cb_notify = Arc::clone(&on_remote_sync);
 
         let token = hub_ref.hub().subscribe(Arc::new(move |snap| {
             if snap.origin != SharedShelfOrigin::NanoFiles {
                 return;
             }
-            if cb_applying.swap(true, Ordering::AcqRel) {
+            let Some(_guard) = ApplyingRemoteGuard::enter() else {
                 return;
-            }
-            let _guard = ApplyingGuard(&cb_applying);
+            };
             if apply_shared_shelf_items(&cb_shelf, &snap.items) {
                 let _ = cb_plugin.notify_changed();
                 cb_notify();
@@ -81,26 +100,21 @@ impl SharedShelfSync {
         let initial = hub_ref.hub().snapshot();
         if initial.origin == SharedShelfOrigin::NanoFiles
             && !initial.items.is_empty()
-            && !applying_remote.swap(true, Ordering::AcqRel)
+            && let Some(_guard) = ApplyingRemoteGuard::enter()
+            && apply_shared_shelf_items(&shelf, &initial.items)
         {
-            let _guard = ApplyingGuard(&applying_remote);
-            if apply_shared_shelf_items(&shelf, &initial.items) {
-                let _ = shelf_plugin.notify_changed();
-                on_remote_sync();
-            }
+            let _ = shelf_plugin.notify_changed();
+            on_remote_sync();
         }
 
-        Self {
-            hub_ref,
-            token,
-            applying_remote,
-        }
+        Self { hub_ref, token }
     }
 
     /// Publishes `shelf`'s staged files to the shared hub as [`SharedShelfOrigin::NanoIsland`],
-    /// skipping publication if currently applying a remote [`SharedShelfOrigin::NanoFiles`] update.
+    /// skipping publication only on the current thread if currently applying a remote
+    /// [`SharedShelfOrigin::NanoFiles`] update.
     pub(super) fn publish_from_shelf(&self, shelf: &ShelfService) -> u64 {
-        if self.applying_remote.load(Ordering::Acquire) {
+        if ApplyingRemoteGuard::is_active() {
             return self.hub_ref.hub().snapshot().revision;
         }
         let items = shelf_entries_to_shared_items(&shelf.snapshot().files);
@@ -340,5 +354,28 @@ mod tests {
             1,
             "initial hydration must not emit a redundant revision back to the hub"
         );
+    }
+
+    #[test]
+    fn thread_local_applying_remote_guard_does_not_suppress_other_threads() {
+        let shared = Arc::new(SharedShelfHub::new());
+        let hub = build_enabled_headless_hub(Arc::clone(&shared));
+
+        let _guard = super::ApplyingRemoteGuard::enter().expect("enter TLS guard on main thread");
+        assert!(super::ApplyingRemoteGuard::is_active());
+        // Same-thread re-entry is suppressed.
+        assert!(super::ApplyingRemoteGuard::enter().is_none());
+
+        // Another thread performing a local NanoIsland edit MUST still publish to the hub.
+        let hub_other = Arc::clone(&hub);
+        let handle = std::thread::spawn(move || {
+            assert!(!super::ApplyingRemoteGuard::is_active());
+            hub_other.add_dropped_files(vec![r"C:\Temp\cross_thread.txt".to_owned()])
+        });
+        assert_eq!(handle.join().expect("cross-thread edit"), 1);
+        let snap = shared.snapshot();
+        assert_eq!(snap.origin, SharedShelfOrigin::NanoIsland);
+        assert_eq!(snap.items.len(), 1);
+        assert_eq!(snap.items[0].path, r"C:\Temp\cross_thread.txt");
     }
 }

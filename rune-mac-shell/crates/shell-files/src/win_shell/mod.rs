@@ -12,6 +12,8 @@ mod network;
 pub mod shell_host;
 mod sta_worker;
 pub mod taskbar_progress;
+pub mod thumb_host;
+pub mod video_host;
 mod volumes;
 
 pub use acl_takeover::{
@@ -49,4 +51,18 @@ pub use shell_host::{
 };
 pub use sta_worker::{StaShellWorker, StaWorkerStats};
 pub use taskbar_progress::{TaskbarProgressState, apply_taskbar_progress};
+pub use thumb_host::{
+    ExtractedShellThumbnail, FILES_THUMB_HOST_FLAG, IsolatedThumbHostClient, MAX_SHELL_THUMB_EDGE,
+    ThumbHostCircuitState, ThumbHostConfig, ThumbHostRequest, ThumbHostResponse,
+    bgra_dib_to_straight_rgba, decode_thumb_host_request, decode_thumb_host_response,
+    dispatch_files_thumb_host_cli, encode_thumb_host_request, encode_thumb_host_response,
+    is_shell_thumbnail_fallback_extension, run_thumb_host_loop,
+};
+pub use video_host::{
+    DecodedVideoFrame, FILES_VIDEO_HOST_FLAG, IsolatedVideoHostClient, MAX_VIDEO_FRAME_EDGE,
+    VideoHostCircuitState, VideoHostConfig, VideoHostRequest, VideoHostResponse,
+    bgra_stride_to_rgba, decode_video_host_request, decode_video_host_response,
+    dispatch_files_video_host_cli, downscale_rgba_bilinear, encode_video_host_request,
+    encode_video_host_response, run_video_host_loop,
+};
 pub use volumes::{detect_onedrive_paths, enumerate_known_folders, enumerate_volumes};

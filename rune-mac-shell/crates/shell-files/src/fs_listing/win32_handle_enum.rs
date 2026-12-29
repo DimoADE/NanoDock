@@ -50,6 +50,7 @@ const FIRST_CHUNK_ENTRIES: usize = 256;
 const FIRST_CHUNK_DELAY: Duration = Duration::from_millis(35);
 const PROGRESSIVE_BATCH_ENTRIES: usize = 4_096;
 const PROGRESSIVE_BATCH_DELAY: Duration = Duration::from_millis(45);
+const PROGRESSIVE_PREVIEW_MAX_ENTRIES: usize = 2_048;
 const PARALLEL_SORT_THRESHOLD: usize = 8_192;
 const MAX_INLINE_SYMLINK_RESOLVE: usize = 128;
 
@@ -239,10 +240,13 @@ where
         self.emitted_first = true;
         self.last_emit_count = count;
         self.last_emit_at = Instant::now();
+        // Cap partial preview payload to the first 2,048 entries so large directories emit
+        // instant viewport previews in O(1) per chunk without O(N²) full-Vec cloning (`FS-P0-01`).
+        let preview_len = count.min(PROGRESSIVE_PREVIEW_MAX_ENTRIES);
         cb(DirSnapshot {
             generation: self.generation,
             location: BrowseLocation::Local(self.dir.to_path_buf()),
-            entries: self.entries.clone(),
+            entries: self.entries[..preview_len].to_vec(),
             total_count: count,
             total_size_bytes: self.total_size_bytes,
             is_network_path: self.is_network,
@@ -267,7 +271,19 @@ where
             is_similar_fallback: false,
         };
         if let Some(mut cb) = self.on_chunk {
-            cb(snapshot.clone());
+            // Emit lightweight completion marker without cloning `snapshot.entries` (callers use
+            // the returned `DirSnapshot` for the full sorted entry list).
+            cb(DirSnapshot {
+                generation: self.generation,
+                location: BrowseLocation::Local(self.dir.to_path_buf()),
+                entries: Vec::new(),
+                total_count,
+                total_size_bytes: self.total_size_bytes,
+                is_network_path: self.is_network,
+                truncated: false,
+                is_partial: false,
+                is_similar_fallback: false,
+            });
         }
         snapshot
     }

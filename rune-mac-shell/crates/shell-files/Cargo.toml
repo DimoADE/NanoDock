@@ -22,9 +22,16 @@ ureq = { workspace = true }
 windows-registry = { workspace = true }
 zip = { workspace = true }
 windows = { workspace = true, features = [
+    "Data_Pdf",
+    "Foundation",
+    "Storage_Streams",
     "Win32_Devices_PortableDevices",
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
     "Win32_NetworkManagement_NetManagement",
     "Win32_NetworkManagement_WNet",
     "Win32_Security",

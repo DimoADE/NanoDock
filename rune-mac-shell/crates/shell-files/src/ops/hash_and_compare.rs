@@ -453,7 +453,7 @@ pub fn compare_folders(left_dir: &Path, right_dir: &Path, cancel: &CancelToken) 
     items.sort_unstable_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
-            .then_with(|| a.relative_name.to_ascii_lowercase().cmp(&b.relative_name.to_ascii_lowercase()))
+            .then_with(|| cmp_ascii_ci(&a.relative_name, &b.relative_name))
             .then_with(|| a.relative_name.cmp(&b.relative_name))
     });
 
@@ -469,6 +469,17 @@ pub fn compare_folders(left_dir: &Path, right_dir: &Path, cancel: &CancelToken) 
         identical_count,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+#[inline]
+fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    for (ba, bb) in a.bytes().zip(b.bytes()) {
+        let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 fn classify_pair_diff(left: &DirEntryRecord, right: &DirEntryRecord) -> FolderCompareDiffKind {

@@ -244,35 +244,33 @@ impl SharedShelfHub {
         Self::default()
     }
 
-    /// Replaces the shared shelf list from `origin`, deduplicating by case-insensitive path key,
-    /// and notifies all registered listeners outside the lock.
-    pub fn replace_items(&self, origin: SharedShelfOrigin, items: Vec<SharedShelfItem>) -> u64 {
-        let mut deduped = Vec::with_capacity(items.len());
-        let mut seen = std::collections::HashSet::with_capacity(items.len());
-        for item in items {
-            let key = item.path.trim().to_ascii_lowercase();
-            if !key.is_empty() && seen.insert(key) {
-                deduped.push(item);
-            }
-        }
+    fn commit_update(
+        &self,
+        origin: SharedShelfOrigin,
+        transform: impl FnOnce(&[SharedShelfItem]) -> Vec<SharedShelfItem>,
+    ) -> u64 {
         let (snap, listeners) = {
             let mut guard = self
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.items == deduped {
+            let next = dedup_shelf_items(transform(&guard.items));
+            if guard.items == next {
                 return guard.revision;
             }
             guard.revision = guard.revision.saturating_add(1);
             guard.last_origin = Some(origin);
-            guard.items = deduped;
+            guard.items = next;
             let snap = SharedShelfSnapshot {
                 revision: guard.revision,
                 origin,
                 items: guard.items.clone(),
             };
-            let listeners: Vec<SharedShelfListener> =
-                guard.listeners.iter().map(|(_, cb)| std::sync::Arc::clone(cb)).collect();
+            let listeners: Vec<SharedShelfListener> = guard
+                .listeners
+                .iter()
+                .map(|(_, cb)| std::sync::Arc::clone(cb))
+                .collect();
             (snap, listeners)
         };
         for cb in listeners {
@@ -281,23 +279,34 @@ impl SharedShelfHub {
         snap.revision
     }
 
-    /// Appends `items` into the shared shelf (deduplicating by case-insensitive path) and notifies listeners.
-    pub fn push_items(&self, origin: SharedShelfOrigin, items: Vec<SharedShelfItem>) -> u64 {
-        let mut merged = self.snapshot().items;
-        merged.extend(items);
-        self.replace_items(origin, merged)
+    /// Replaces the shared shelf list from `origin`, deduplicating by case-insensitive path key,
+    /// and notifies all registered listeners outside the lock.
+    pub fn replace_items(&self, origin: SharedShelfOrigin, items: Vec<SharedShelfItem>) -> u64 {
+        self.commit_update(origin, |_| items)
     }
 
-    /// Removes a single path from the shared shelf and notifies listeners when present.
+    /// Atomically appends `items` into the shared shelf under a single write lock (deduplicating
+    /// by case-insensitive path) and notifies listeners outside the lock.
+    pub fn push_items(&self, origin: SharedShelfOrigin, items: Vec<SharedShelfItem>) -> u64 {
+        self.commit_update(origin, |existing| {
+            let mut merged = Vec::with_capacity(existing.len() + items.len());
+            merged.extend_from_slice(existing);
+            merged.extend(items);
+            merged
+        })
+    }
+
+    /// Atomically removes a single path from the shared shelf under a single write lock and
+    /// notifies listeners outside the lock when present.
     pub fn remove_path(&self, origin: SharedShelfOrigin, path: &str) -> u64 {
         let target = path.trim().to_ascii_lowercase();
-        let filtered: Vec<SharedShelfItem> = self
-            .snapshot()
-            .items
-            .into_iter()
-            .filter(|i| i.path.trim().to_ascii_lowercase() != target)
-            .collect();
-        self.replace_items(origin, filtered)
+        self.commit_update(origin, |existing| {
+            existing
+                .iter()
+                .filter(|i| i.path.trim().to_ascii_lowercase() != target)
+                .cloned()
+                .collect()
+        })
     }
 
     /// Clears all shared shelf items.
@@ -341,9 +350,71 @@ impl SharedShelfHub {
     }
 }
 
+fn dedup_shelf_items(items: Vec<SharedShelfItem>) -> Vec<SharedShelfItem> {
+    let mut deduped = Vec::with_capacity(items.len());
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
+    for item in items {
+        let key = item.path.trim().to_ascii_lowercase();
+        if !key.is_empty() && seen.insert(key) {
+            deduped.push(item);
+        }
+    }
+    deduped
+}
+
 /// Returns the process-wide shared [`SharedShelfHub`] bridging NanoFiles and NanoIsland.
 #[must_use]
 pub fn global_shared_shelf_hub() -> &'static SharedShelfHub {
     static HUB: std::sync::OnceLock<SharedShelfHub> = std::sync::OnceLock::new();
     HUB.get_or_init(SharedShelfHub::new)
+}
+
+#[cfg(test)]
+mod shared_shelf_tests {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    use super::{SharedShelfHub, SharedShelfItem, SharedShelfOrigin};
+
+    #[test]
+    fn concurrent_push_items_and_remove_path_are_atomic_without_lost_updates() {
+        let hub = Arc::new(SharedShelfHub::new());
+        let threads = 4usize;
+        let per_thread = 25usize;
+        let barrier = Arc::new(Barrier::new(threads));
+
+        let handles: Vec<_> = (0..threads)
+            .map(|tid| {
+                let hub = Arc::clone(&hub);
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    barrier.wait();
+                    for idx in 0..per_thread {
+                        let path = format!(r"C:\Temp\t{tid}_item_{idx}.txt");
+                        hub.push_items(
+                            SharedShelfOrigin::NanoFiles,
+                            vec![SharedShelfItem {
+                                path,
+                                name: format!("t{tid}_item_{idx}.txt"),
+                                is_dir: false,
+                                size_bytes: Some(idx as u64),
+                            }],
+                        );
+                    }
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().expect("push worker thread");
+        }
+
+        let snap = hub.snapshot();
+        assert_eq!(snap.items.len(), threads * per_thread);
+        assert_eq!(snap.revision, (threads * per_thread) as u64);
+
+        let rev_after = hub.remove_path(SharedShelfOrigin::NanoIsland, r"C:\Temp\t0_item_0.txt");
+        assert_eq!(rev_after, snap.revision + 1);
+        assert_eq!(hub.snapshot().items.len(), threads * per_thread - 1);
+    }
 }

@@ -14,7 +14,9 @@ use nano_shell_api::{
 use rune::raw_window_handle::RawWindowHandle;
 use rune::{App, AppHandle, WindowHandle, WindowOptions};
 use serde_json::json;
-use shell_files::fs_listing::{FolderSizeResult, IndexSearchProvider, SearchOptions};
+use shell_files::fs_listing::{
+    FolderSizeResult, IndexSearchProvider, IndexedSearchResult, SearchOptions,
+};
 use shell_files::{
     FileEntry, FileKind, SearchCategoryFilter, SearchScope, SortColumn, SortOrder,
 };
@@ -365,7 +367,9 @@ fn map_search_sort(column: SortColumn) -> DirectorySearchSort {
 
 fn build_directory_search_request(
     root_dir: String,
+    query_override: Option<&str>,
     options: &SearchOptions,
+    limit_override: Option<usize>,
     force_global: bool,
 ) -> DirectorySearchRequest {
     let scope = if force_global {
@@ -373,11 +377,11 @@ fn build_directory_search_request(
     } else {
         map_search_scope(options.scope)
     };
-    let mut req = DirectorySearchRequest::new(
-        root_dir,
-        options.filter.query.clone(),
-        options.max_results.max(1),
-    );
+    let query = query_override
+        .filter(|q| !q.is_empty())
+        .map_or_else(|| options.filter.query.clone(), str::to_owned);
+    let max_results = limit_override.unwrap_or(options.max_results).max(1);
+    let mut req = DirectorySearchRequest::new(root_dir, query, max_results);
     req.scope = scope;
     req.recursive = !matches!(scope, DirectorySearchScope::CurrentLevelOnly) && options.max_depth > 0;
     req.category = map_search_category(options.category);
@@ -408,6 +412,11 @@ fn map_hit_to_file_entry(hit: DirectorySearchHit) -> FileEntry {
         .modified_unix_secs
         .and_then(|s| i64::try_from(s).ok())
         .unwrap_or(0);
+    let cloud_state = if shell_files::fs_listing::is_network_path(&path) {
+        shell_files::CloudFileState::Local
+    } else {
+        shell_files::win_shell::cloud::probe_path_cloud_state_no_open(&path)
+    };
     FileEntry {
         id: hit.path,
         path,
@@ -426,7 +435,7 @@ fn map_hit_to_file_entry(hit: DirectorySearchHit) -> FileEntry {
         expanded: false,
         has_children: hit.is_dir,
         child_count: None,
-        cloud_state: shell_files::CloudFileState::Local,
+        cloud_state,
         link_target: None,
         vcs_status: shell_files::VcsFileStatus::None,
         tags: Vec::new(),
@@ -442,27 +451,75 @@ fn map_hit_to_file_entry(hit: DirectorySearchHit) -> FileEntry {
     }
 }
 
-impl IndexSearchProvider for DirectorySearchServiceAdapter {
-    fn search_indexed(&self, root: &Path, options: &SearchOptions) -> Option<Vec<FileEntry>> {
+impl DirectorySearchServiceAdapter {
+    fn run_search_with_meta(
+        &self,
+        root_dir: String,
+        query_override: Option<&str>,
+        options: &SearchOptions,
+        limit_override: Option<usize>,
+        force_global: bool,
+    ) -> Option<IndexedSearchResult> {
         if !self.service.is_index_ready() {
             return None;
         }
         let req = build_directory_search_request(
-            root.to_string_lossy().into_owned(),
+            root_dir,
+            query_override,
             options,
-            false,
+            limit_override,
+            force_global,
         );
         let hits = self.service.search_directory(&req).ok()?;
-        Some(hits.into_iter().map(map_hit_to_file_entry).collect())
+        let is_similar_fallback = hits.iter().any(|h| h.is_similar_fallback);
+        let entries = hits.into_iter().map(map_hit_to_file_entry).collect();
+        Some(IndexedSearchResult {
+            entries,
+            is_similar_fallback,
+        })
+    }
+}
+
+impl IndexSearchProvider for DirectorySearchServiceAdapter {
+    fn search_indexed(&self, root: &Path, options: &SearchOptions) -> Option<Vec<FileEntry>> {
+        self.run_search_with_meta(
+            root.to_string_lossy().into_owned(),
+            None,
+            options,
+            None,
+            false,
+        )
+        .map(|res| res.entries)
     }
 
     fn search_global(&self, options: &SearchOptions) -> Option<Vec<FileEntry>> {
-        if !self.service.is_index_ready() {
-            return None;
-        }
-        let req = build_directory_search_request(String::new(), options, true);
-        let hits = self.service.search_directory(&req).ok()?;
-        Some(hits.into_iter().map(map_hit_to_file_entry).collect())
+        self.run_search_with_meta(String::new(), None, options, None, true)
+            .map(|res| res.entries)
+    }
+
+    fn search_directory_with_meta(
+        &self,
+        root: &Path,
+        query: &str,
+        opts: &SearchOptions,
+        limit: usize,
+    ) -> Option<IndexedSearchResult> {
+        self.run_search_with_meta(
+            root.to_string_lossy().into_owned(),
+            Some(query),
+            opts,
+            Some(limit),
+            false,
+        )
+    }
+
+    fn search_global_with_meta(
+        &self,
+        query: &str,
+        opts: &SearchOptions,
+        limit: usize,
+    ) -> Option<IndexedSearchResult> {
+        self.run_search_with_meta(String::new(), Some(query), opts, Some(limit), true)
     }
 
     fn query_child_dir_sizes(&self, parent: &Path) -> Option<Vec<FolderSizeResult>> {

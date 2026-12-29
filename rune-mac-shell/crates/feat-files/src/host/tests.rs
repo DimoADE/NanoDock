@@ -295,7 +295,7 @@ fn ole_drop_effect_and_snap_scenes_are_deterministic() {
         FilesDropEffect::Copy
     );
 
-    assert_eq!(FILES_SCENES.len(), 33);
+    assert_eq!(FILES_SCENES.len(), 37);
     let mut st = NanoFilesState::default();
     apply_initial_scene(&mut st, "files-columns-light");
     assert!(!st.dark && !st.reduce_transparency && st.view_mode == FilesViewMode::Columns);

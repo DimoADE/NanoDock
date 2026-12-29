@@ -17,7 +17,7 @@ use super::action::{
     FilesAction, FilesFileOpAction, FilesNavAction, FilesSelectionAction, FilesTabAction,
     FilesViewAction,
 };
-use super::content_grid::grid_columns;
+use super::content_grid::grid_columns_for_zoom;
 use super::content_list::list_row_height_for_tab;
 use super::keyboard_nav::{
     FilesKeyboardNavIntent, compute_next_cursor_index, compute_tab_switch_index,
@@ -403,17 +403,18 @@ pub fn build_default_palette_entries(state: &NanoFilesState) -> Vec<FilesPalette
 /// Appends the localized set of high-frequency NanoFiles commands for the Command Palette.
 fn append_standard_palette_commands(entries: &mut Vec<FilesPaletteEntry>, locale: UiLocale) {
     let s: &FilesStrings = files_strings(locale);
-    let specs: [(&str, &str, &str, Option<&str>); 14] = [
+    let specs: [(&str, &str, &str, Option<&str>); 15] = [
         ("tab.new", s.new_tab, "New Tab", Some("Ctrl+T")),
         ("window.new", s.new_window, "New Window", Some("Ctrl+N")),
         ("view.list", s.view_list, "List View", None),
         ("view.grid", s.view_grid, "Icon Grid View", None),
         ("view.columns", s.view_columns, "Miller Columns View", None),
+        ("view.photos", s.view_photos, "Photos Wall View", None),
         ("sort.name", s.col_name, "Sort by Name", None),
         ("sort.modified", s.col_modified, "Sort by Date Modified", None),
         ("sort.size", s.col_size, "Sort by Size", None),
         ("nav.refresh", s.nav_refresh, "Refresh Active Folder", Some("F5")),
-        ("view.toggle_preview", s.toggle_preview, "Toggle Preview Inspector", None),
+        ("view.toggle_preview", s.toggle_preview, "Toggle Preview Inspector", Some("Alt+P")),
         ("search.global", s.search_scope_this_pc, "Global Search Across This PC", Some("Ctrl+F")),
         ("file.new_folder", s.ctx_new_folder, "Create New Folder", None),
         ("folder.compare", s.ctx_compare_folders, "Compare Folders", None),
@@ -507,10 +508,12 @@ pub(super) fn handle_keyboard_nav_and_type_ahead(
             };
             let rect_w = rune::Live::get(&state.content_viewport_rect)[2];
             let pane_w = if rect_w > 100.0 { rect_w } else { 680.0 };
-            let cols = grid_columns(pane_w);
+            let cols = grid_columns_for_zoom(pane_w, state.grid_zoom_px);
             let row_h = list_row_height_for_tab(state.compact_rows, has_subline).max(1.0);
             let page_rows = match state.view_mode {
-                FilesViewMode::Grid => (state.viewport_height / 124.0).floor().max(1.0) as usize,
+                FilesViewMode::Grid | FilesViewMode::Photos => {
+                    (state.viewport_height / 124.0).floor().max(1.0) as usize
+                }
                 FilesViewMode::List | FilesViewMode::Columns => {
                     (state.viewport_height / row_h).floor().max(1.0) as usize
                 }
@@ -548,14 +551,17 @@ pub(super) fn handle_keyboard_nav_and_type_ahead(
     }
 }
 
-/// Returns `true` when any entry in `tab` displays a parent folder or content snippet subline.
+/// Returns `true` when any entry in an active search tab displays a parent folder or content
+/// snippet subline. Immediately returns `false` outside search mode to stay `O(1)` in normal List
+/// browsing.
 #[inline]
 pub(super) fn tab_has_search_subline(tab: &super::model::FilesTabState) -> bool {
-    tab.search_active
-        || tab
-            .entries
-            .iter()
-            .any(|e| e.parent_location.is_some() || e.content_snippet.is_some())
+    if !tab.search_active {
+        return false;
+    }
+    tab.entries
+        .iter()
+        .any(|e| e.parent_location.is_some() || e.content_snippet.is_some())
 }
 
 fn first_selected_index(tab: &super::model::FilesTabState) -> Option<usize> {
@@ -622,4 +628,56 @@ pub(super) fn trigger_open_palette(state: &mut NanoFilesState, mode: FilesPalett
     let entries = build_default_palette_entries(state);
     state.palette.open_with(mode, entries);
     state.dispatch(FilesAction::View(FilesViewAction::OpenPalette(mode)));
+}
+
+/// Computes `(scroll_key, centered_y, item_top, item_bottom, visible_h)` for scrolling an entry
+/// into view across List, Grid, Columns, and Photos Wall modes.
+pub(super) fn scroll_target_for_index(
+    state: &NanoFilesState,
+    pane_idx: usize,
+    tab: &super::model::FilesTabState,
+    index: usize,
+    pane_w: f32,
+    viewport_h: f32,
+) -> (String, f32, f32, f32, f32) {
+    let (key, row, stride, visible_h) = match state.view_mode {
+        FilesViewMode::List => (
+            format!("nanofiles-list-scroll-p{pane_idx}"),
+            index,
+            list_row_height_for_tab(state.compact_rows, tab_has_search_subline(tab)),
+            (viewport_h - super::model::NANOFILES_LIST_HEADER_HEIGHT_DIP).max(1.0),
+        ),
+        FilesViewMode::Grid => {
+            let (_, _, stride) = super::content_grid::grid_tile_metrics(state.grid_zoom_px);
+            (
+                format!("nanofiles-grid-scroll-p{pane_idx}"),
+                index / super::content_grid::grid_columns_for_zoom(pane_w, state.grid_zoom_px),
+                stride,
+                viewport_h.max(1.0),
+            )
+        }
+        FilesViewMode::Photos => (
+            "nanofiles-photos-scroll".to_owned(),
+            index / 3,
+            state.photos_row_height + super::content_photos::PHOTOS_DEFAULT_GAP_DIP,
+            viewport_h.max(1.0),
+        ),
+        FilesViewMode::Columns => {
+            let active_col = tab
+                .column_levels
+                .iter()
+                .position(|lvl| lvl.path.eq_ignore_ascii_case(&tab.path))
+                .unwrap_or(0);
+            (
+                format!("nanofiles-col-p{pane_idx}-{active_col}"),
+                index,
+                super::content_columns::MILLER_ROW_STRIDE_DIP,
+                viewport_h.max(1.0),
+            )
+        }
+    };
+    let item_top = row as f32 * stride;
+    let item_bottom = item_top + stride;
+    let centered = (item_top - (visible_h - stride) / 2.0).max(0.0);
+    (key, centered, item_top, item_bottom, visible_h)
 }

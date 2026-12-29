@@ -141,14 +141,18 @@ pub fn files_view(state: &NanoFilesState, cx: &mut Cx<NanoFilesState>) -> El {
     let shell = build_window_shell(state, sidebar_el, main_col, &theme, &colors);
     let overlays = build_files_overlays(state, header_h, win_w, win_h, &theme, &colors);
 
-    shell_ui::settings_window::window_frame(shell, overlays.build_layers(), &theme)
+    let root = shell_ui::settings_window::window_frame(shell, overlays.build_layers(), &theme)
         .key("nanofiles-root")
         .focusable(true)
         .no_focus_ring()
         .on_mount(|_st: &mut NanoFilesState, tx: &mut Tx| {
             tx.focus("nanofiles-root", false);
-        })
-        .on_key_preview(handle_files_key_shortcut)
+        });
+    // Production windows register `App::on_key_capture(handle_files_key_shortcut)` in
+    // `window_host.rs`; keep `.on_key_preview` only under `cfg(test)` for direct `Runtime` tests.
+    #[cfg(test)]
+    let root = root.on_key_preview(handle_files_key_shortcut);
+    root
 }
 
 fn build_files_overlays(
@@ -281,7 +285,11 @@ fn build_archive_browse_banner(
     let accent = theme.accent_color();
     let pane = state.active_pane;
     let is_writable = state.active_tab().is_some_and(|t| t.is_archive_writable);
-    let banner_bg = accent.alpha(if theme.dark { 0.14 } else { 0.10 });
+    let banner_bg = if theme.reduce_transparency {
+        colors.quick_look_surface_bg
+    } else {
+        accent.alpha(if theme.dark { 0.14 } else { 0.10 })
+    };
     let hairline = theme.hairline_dip();
     let mut bar = row()
         .key("nanofiles-archive-banner")
@@ -514,11 +522,10 @@ fn build_single_pane(
     } else if let Some(tab) = state.pane(pane_idx).current_tab() {
         match state.view_mode {
             FilesViewMode::List => build_list_view(state, pane_idx, tab, viewport_h, theme, colors),
-            FilesViewMode::Grid => {
-                build_grid_view(state, pane_idx, tab, pane_w, viewport_h, theme, colors)
-            }
-            FilesViewMode::Columns => {
-                build_columns_view(state, pane_idx, tab, pane_w, viewport_h, theme, colors)
+            FilesViewMode::Grid => build_grid_view(state, pane_idx, tab, pane_w, viewport_h, theme, colors),
+            FilesViewMode::Columns => build_columns_view(state, pane_idx, tab, pane_w, viewport_h, theme, colors),
+            FilesViewMode::Photos => {
+                super::content_photos::build_photos_pane_view(state, pane_idx, tab, pane_w, viewport_h, theme, colors)
             }
         }
     } else {
@@ -545,7 +552,7 @@ fn build_single_pane(
             let tab_id = tab.id;
             let index = tab.focused_index.unwrap_or_default();
             let (key, offset, _, _, _) =
-                scroll_target_for_index(state, pane_idx, tab, index, pane_w, viewport_h);
+                super::search_highlight::scroll_target_for_index(state, pane_idx, tab, index, pane_w, viewport_h);
             // The directory may finish loading before the first native window is ready.
             // Only acknowledge after the matching pane has mounted.
             pane_col = pane_col.child(
@@ -570,7 +577,7 @@ fn build_single_pane(
         } else if let Some((nonce, index)) = tab.pending_scroll_to {
             let tab_id = tab.id;
             let (key, centered, item_top, item_bottom, visible_h) =
-                scroll_target_for_index(state, pane_idx, tab, index, pane_w, viewport_h);
+                super::search_highlight::scroll_target_for_index(state, pane_idx, tab, index, pane_w, viewport_h);
             pane_col = pane_col.child(
                 el().key(format!("nanofiles-scroll-to-{tab_id}-{nonce}"))
                     .absolute(0.0, 0.0)
@@ -595,50 +602,6 @@ fn build_single_pane(
     pane_col.child(content)
 }
 
-fn scroll_target_for_index(
-    state: &NanoFilesState,
-    pane_idx: usize,
-    tab: &super::model::FilesTabState,
-    index: usize,
-    pane_w: f32,
-    viewport_h: f32,
-) -> (String, f32, f32, f32, f32) {
-    let (key, row, stride, visible_h) = match state.view_mode {
-        FilesViewMode::List => (
-            format!("nanofiles-list-scroll-p{pane_idx}"),
-            index,
-            super::list_row_height_for_tab(
-                state.compact_rows,
-                super::search_highlight::tab_has_search_subline(tab),
-            ),
-            (viewport_h - super::model::NANOFILES_LIST_HEADER_HEIGHT_DIP).max(1.0),
-        ),
-        FilesViewMode::Grid => (
-            format!("nanofiles-grid-scroll-p{pane_idx}"),
-            index / super::content_grid::grid_columns(pane_w),
-            super::content_grid::GRID_ROW_STRIDE_DIP,
-            viewport_h.max(1.0),
-        ),
-        FilesViewMode::Columns => {
-            let active_col = tab
-                .column_levels
-                .iter()
-                .position(|lvl| lvl.path.eq_ignore_ascii_case(&tab.path))
-                .unwrap_or(0);
-            (
-                format!("nanofiles-col-p{pane_idx}-{active_col}"),
-                index,
-                super::content_columns::MILLER_ROW_STRIDE_DIP,
-                viewport_h.max(1.0),
-            )
-        }
-    };
-    let item_top = row as f32 * stride;
-    let item_bottom = item_top + stride;
-    let centered = (item_top - (visible_h - stride) / 2.0).max(0.0);
-    (key, centered, item_top, item_bottom, visible_h)
-}
-
 /// Global keyboard shortcut handler for NanoFiles windows.
 pub fn handle_files_key_shortcut(state: &mut NanoFilesState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Escape {
@@ -657,10 +620,26 @@ pub fn handle_files_key_shortcut(state: &mut NanoFilesState, ev: &KeyEvent, tx: 
         return true;
     }
 
+    if state.quick_look.visible {
+        if super::quick_look::handle_quick_look_key(state, ev, tx) {
+            return true;
+        }
+        return !is_system_passthrough_key(ev);
+    }
+
+    let modal_open = state.properties_modal.as_ref().is_some_and(|p| p.visible)
+        || state.palette.open
+        || state.dialog != FilesDialogState::None;
+    if modal_open {
+        if tx.text_focused() || (!ctrl && !alt && matches!(ev.key, Key::Tab | Key::Enter)) {
+            return false;
+        }
+        return !is_system_passthrough_key(ev);
+    }
+
     if ctrl
         && !alt
-        && shortcut_letter(ev) == Some('p')
-        && matches!(state.dialog, FilesDialogState::None)
+        && matches!(shortcut_letter(ev), Some('p' | 'k'))
         && state.inline_rename_path.is_none()
         && !state.path_bar_editing
     {
@@ -691,7 +670,6 @@ pub fn handle_files_key_shortcut(state: &mut NanoFilesState, ev: &KeyEvent, tx: 
         && !shift
         && !state.path_bar_editing
         && state.inline_rename_path.is_none()
-        && matches!(state.dialog, FilesDialogState::None)
     {
         state.dismiss_popups();
         state.dispatch(FilesAction::Nav(FilesNavAction::Refresh(pane)));
@@ -723,6 +701,10 @@ pub fn handle_files_key_shortcut(state: &mut NanoFilesState, ev: &KeyEvent, tx: 
             }
             Key::Enter if !shift => {
                 return super::search_highlight::handle_keyboard_nav_and_type_ahead(state, ev, pane);
+            }
+            _ if !shift && shortcut_letter(ev) == Some('p') => {
+                state.dispatch(FilesAction::View(FilesViewAction::ToggleInspectorPreview));
+                return true;
             }
             _ => {}
         }
@@ -815,16 +797,19 @@ fn handle_escape_shortcut(state: &mut NanoFilesState, tx: &mut Tx) -> bool {
         state.dispatch(FilesAction::FileOp(FilesFileOpAction::PropertiesEvent(
             PropertiesModalEvent::Close,
         )));
+        tx.focus("nanofiles-root", false);
         return true;
     }
     if state.dialog != FilesDialogState::None {
         state.dialog = FilesDialogState::None;
         state.dispatch(FilesAction::Dialog(FilesDialogAction::Cancel));
+        tx.focus("nanofiles-root", false);
         return true;
     }
     if state.quick_look.visible {
         state.quick_look.visible = false;
         state.dispatch(FilesAction::View(FilesViewAction::CloseQuickLook));
+        tx.focus("nanofiles-root", false);
         return true;
     }
     if !state.cut_paths.is_empty() {
@@ -833,6 +818,10 @@ fn handle_escape_shortcut(state: &mut NanoFilesState, tx: &mut Tx) -> bool {
         return true;
     }
     false
+}
+
+fn is_system_passthrough_key(ev: &KeyEvent) -> bool {
+    ev.mods.alt && ev.key == Key::Function(4)
 }
 
 fn close_active_tab_or_window(state: &mut NanoFilesState, pane: usize, tx: &mut Tx) {

@@ -118,6 +118,7 @@ impl NanoFilesState {
                     language: "yaml".into(),
                     truncated: false,
                 },
+                ..Default::default()
             }
         } else {
             FilesQuickLookState::default()

@@ -281,7 +281,10 @@ where
         .key("nanofiles-props-scrim")
         .w_full().h_full().fill(colors.modal_scrim).center()
         .hit().no_window_drag()
-        .on_background_press(move |st: &mut S| on_event(st, PropertiesModalEvent::Close))
+        .on_background_press(move |st: &mut S, tx: &mut Tx| {
+            on_event(st, PropertiesModalEvent::Close);
+            tx.focus("nanofiles-root", false);
+        })
         .child(elevated)
 }
 
@@ -322,7 +325,10 @@ where
         .role("button").label(s.dlg_close).help(s.dlg_close)
         .size(24.0, 24.0).radius(12.0).center().hover(colors.row_hover_bg)
         .hit().no_window_drag()
-        .on_press(move |st: &mut S| on_event(st, PropertiesModalEvent::Close))
+        .on_press(move |st: &mut S, tx: &mut Tx| {
+            on_event(st, PropertiesModalEvent::Close);
+            tx.focus("nanofiles-root", false);
+        })
         .child(icon(&MacIcon::XMARK, 11.0).color(palette.label_secondary).a11y_hidden());
 
     row()
@@ -657,9 +663,10 @@ where
                     let next = edit_lens(st).text.clone();
                     on_change(st, PropertiesModalEvent::ExpectedHashChanged(next));
                 })
-                .on_input_key(move |st: &mut S, ev: &KeyEvent, _tx: &mut Tx| {
+                .on_input_key(move |st: &mut S, ev: &KeyEvent, tx: &mut Tx| {
                     if ev.key == Key::Escape {
                         on_key(st, PropertiesModalEvent::Close);
+                        tx.focus("nanofiles-root", false);
                         true
                     } else {
                         false
@@ -701,7 +708,10 @@ where
             MacButton::new(s.dlg_close)
                 .key("nanofiles-props-close-btn").size(ControlSize::Small)
                 .role(ButtonRole::Prominent).cancel_button(true)
-                .on_press(move |st: &mut S| close_cb(st, PropertiesModalEvent::Close))
+                .on_press_tx(move |st: &mut S, tx: &mut Tx| {
+                    close_cb(st, PropertiesModalEvent::Close);
+                    tx.focus("nanofiles-root", false);
+                })
                 .build(theme),
         )
 }

@@ -7,9 +7,10 @@ use std::sync::Arc;
 use crate::fs_listing::FolderSizeResult;
 use crate::model::{
     ArchiveUri, BrowseLocation, ContextMenuPinConfig, CustomExternalCommand, DirDeltaBatch,
-    DirSnapshot, FileHashProgress, FileHashResult, FilePropertiesSummary, FileTagDef,
-    FolderCompareResult, KnownFolderInfo, PreviewContent, RemoteConnectionProfile, SmartFolderDef,
-    TransferKind, TransferProgress, VcsFileStatus, VcsRepoSummary, VolumeInfo,
+    DirSnapshot, ExifPhotoMeta, FileHashProgress, FileHashResult, FilePropertiesSummary,
+    FileTagDef, FolderCompareResult, HighlightedLine, KnownFolderInfo, PdfPagePreview,
+    PreviewContent, RemoteConnectionProfile, SmartFolderDef, TransferKind, TransferProgress,
+    VcsFileStatus, VcsRepoSummary, VolumeInfo,
 };
 
 /// Optional UI wakeup hook invoked whenever `FilesEngine` enqueues a new `FilesEvent`.
@@ -54,6 +55,42 @@ pub enum FilesEvent {
         request_id: u64,
         path: PathBuf,
         error: String,
+    },
+    /// Lazily loaded chunk of lines for large text/log Quick Look scrolling (`QL-P1-01`).
+    TextChunkReady {
+        request_id: u64,
+        path: PathBuf,
+        start_line: usize,
+        lines: Vec<HighlightedLine>,
+        has_more: bool,
+        total_bytes: u64,
+    },
+    /// Rasterized PDF page bitmap ready for Quick Look / Inspector virtualized pager (`QL-P1-02`).
+    PdfPageReady {
+        request_id: u64,
+        path: PathBuf,
+        page: PdfPagePreview,
+    },
+    /// Batch of image dimensions + EXIF timestamps for the Photos Wall Masonry view (`QL-P2-02`).
+    PhotoMetadataBatchReady {
+        dir: PathBuf,
+        items: Vec<(PathBuf, ExifPhotoMeta)>,
+    },
+    /// Decoded video/audio frame & playback position from the isolated media host (`QL-P2-01`).
+    VideoFrameReady {
+        session_id: u64,
+        position_ms: u64,
+        duration_ms: u64,
+        playing: bool,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    /// Zero-disk-write preview decoded directly from an archive entry (`QL-P2-03`).
+    ArchiveEntryPreviewReady {
+        request_id: u64,
+        uri: ArchiveUri,
+        content: PreviewContent,
     },
     TransferUpdated(TransferProgress),
     /// Aggregated multi-selection properties summary ready for the Properties modal (`OP-P2-01`).

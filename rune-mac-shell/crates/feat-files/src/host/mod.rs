@@ -11,9 +11,14 @@ mod fs_v2;
 mod instances;
 mod mapping;
 mod ops_v3;
+mod preview_v4;
+mod preview_v4_map;
+mod preview_v4_ql;
 mod routing;
 #[cfg(any(test, feature = "dev-tooling"))]
 mod scenes;
+#[cfg(any(test, feature = "dev-tooling"))]
+mod scenes_ql;
 mod search_v2;
 mod sidebar;
 mod transfer_sync;
@@ -27,6 +32,8 @@ mod module1_fs_tests;
 mod module2_sr_tests;
 #[cfg(test)]
 mod module3_op_tests;
+#[cfg(test)]
+mod module4_ql_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

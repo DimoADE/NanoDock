@@ -212,7 +212,7 @@ pub fn compute_next_cursor_index(
             CursorMove::Home => 0,
             CursorMove::End => last,
         }),
-        FilesViewMode::Grid => {
+        FilesViewMode::Grid | FilesViewMode::Photos => {
             let cols = grid_cols.max(1);
             let page_stride = step.saturating_mul(cols);
             Some(match mv {

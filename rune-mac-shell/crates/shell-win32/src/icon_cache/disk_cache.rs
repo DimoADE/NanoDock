@@ -10,6 +10,7 @@ use crate::icons::{IconRgba, StraightIconRgba};
 use crate::{Result, ShellWin32Error};
 
 use super::cache_key::IconCacheKey;
+use super::segmented_cache::SegmentedDiskCache;
 
 /// 8-byte binary header magic identifying a `rune-mac-shell` straight-alpha icon cache file.
 pub const ICON_CACHE_MAGIC: [u8; 8] = *b"RNICON01";
@@ -61,6 +62,12 @@ impl DiskIconCache {
     /// Opens the default NanoFiles thumbnail cache directory without touching disk eagerly.
     pub fn open_default_file_thumbnails() -> Option<Self> {
         Self::default_file_thumbnails_dir().map(Self::new)
+    }
+
+    /// Opens the default NanoFiles append-only packed segmented thumbnail cache under
+    /// `%LOCALAPPDATA%\rune-mac-shell\icon_cache\file_thumbnails`.
+    pub fn open_default_file_thumbnails_segmented() -> Option<SegmentedDiskCache> {
+        Self::default_file_thumbnails_dir().map(SegmentedDiskCache::open)
     }
 
     /// Creates a [`DiskIconCache`] rooted at `dir`.
@@ -210,9 +217,11 @@ impl DiskIconCache {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if (name.ends_with(".rgba") || name.contains(".tmp."))
-                && fs::remove_file(&path).is_ok()
-            {
+            let is_cache_file = name.ends_with(".rgba")
+                || name.ends_with(".pack")
+                || name == "index.bin"
+                || name.contains(".tmp.");
+            if is_cache_file && fs::remove_file(&path).is_ok() {
                 removed += 1;
             }
         }

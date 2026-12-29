@@ -822,3 +822,146 @@ fn module3_snap_scenes_registered_and_render_cleanly() {
         }
     }
 }
+
+#[test]
+fn isolated_shell_menu_never_falls_back_in_process_on_host_failure() {
+    use shell_files::win_shell::{IsolatedShellHostClient, ShellHostConfig};
+    use std::path::Path;
+
+    let broken_client = IsolatedShellHostClient::new(ShellHostConfig {
+        host_exe: Some(PathBuf::from(r"C:\nonexistent-nanodock-shell-host-binary.exe")),
+        ..ShellHostConfig::default()
+    });
+    let target = Path::new(r"C:\Work\demo.txt");
+
+    // Failed isolated host must degrade cleanly to empty list and false — never fall back to STA.
+    assert!(
+        super::ops_v3::query_shell_menu_isolated_strict(Some(&broken_client), target).is_empty()
+    );
+    assert!(super::ops_v3::query_shell_menu_isolated_strict(None, target).is_empty());
+    assert!(!super::ops_v3::invoke_shell_menu_isolated_strict(
+        Some(&broken_client),
+        target,
+        42,
+    ));
+    assert!(!super::ops_v3::invoke_shell_menu_isolated_strict(
+        None, target, 42
+    ));
+}
+
+#[test]
+fn search_error_surfaces_toast_and_properties_summary_localizes_zh_cn() {
+    let arc = make_controller(false, None);
+    let mut state = NanoFilesState::sample_state(false, false, false);
+
+    {
+        let mut ctrl = arc.lock().unwrap();
+        ctrl.handle_search_error_v2("Regex syntax error: unclosed group", &mut state);
+    }
+    assert_eq!(state.op_toasts.len(), 1);
+    assert_eq!(state.op_toasts[0].kind, OpToastKind::Error);
+    assert_eq!(
+        state.op_toasts[0].detail.as_deref(),
+        Some("Regex syntax error: unclosed group")
+    );
+
+    // Multi-item & folder summaries emitted in English by core must localize cleanly in ZhCn.
+    {
+        let ctrl = arc.lock().unwrap();
+        ctrl.apply_properties_summary(
+            &FilePropertiesSummary {
+                paths: vec![PathBuf::from(r"C:\Work\a.txt"), PathBuf::from(r"C:\Work\b.txt")],
+                display_name: "2 items".into(),
+                parent_dir: r"C:\Work".into(),
+                item_count: 2,
+                file_count: 2,
+                dir_count: 0,
+                total_size_bytes: 128,
+                size_on_disk_bytes: 4096,
+                created_unix_secs: None,
+                modified_unix_secs: None,
+                accessed_unix_secs: None,
+                is_read_only: false,
+                is_hidden: false,
+                is_system: false,
+                is_online_only: false,
+                link_target: None,
+                kind_label: "Multiple items".into(),
+            },
+            &mut state,
+        );
+    }
+    let modal = state.properties_modal.as_ref().expect("properties modal");
+    assert_eq!(modal.display_name, "2 项");
+    assert_eq!(modal.kind_label, "2 项");
+}
+
+#[test]
+fn delta_patch_o_n_handles_upsert_remove_rename_and_large_batch() {
+    use shell_files::fs_listing::CompiledFilter;
+    use shell_files::{DirDeltaOp, FileEntry, FilterSpec};
+
+    let make = |name: &str, size: u64, hidden: bool| {
+        FileEntry::new(
+            PathBuf::from(r"C:\Delta").join(name),
+            name.to_owned(),
+            false,
+            false,
+            Some(size),
+            100,
+            100,
+            hidden,
+            false,
+            false,
+        )
+    };
+
+    let mut entries: Vec<FileEntry> = (0..1_000)
+        .map(|i| make(&format!("item_{i:04}.txt"), i as u64, false))
+        .collect();
+    let compiled = CompiledFilter::new(&FilterSpec::default());
+
+    let ops = vec![
+        // Update existing entry in-place
+        DirDeltaOp::Upsert(make("item_0010.txt", 99_999, false)),
+        // Upsert hidden entry removes existing item when show_hidden == false
+        DirDeltaOp::Upsert(make("item_0020.txt", 20, true)),
+        // Insert brand new entry
+        DirDeltaOp::Upsert(make("added.txt", 777, false)),
+        // Remove existing entry
+        DirDeltaOp::Remove {
+            path: PathBuf::from(r"C:\Delta\item_0030.txt"),
+        },
+        // Rename existing entry
+        DirDeltaOp::Rename {
+            from: PathBuf::from(r"C:\Delta\item_0040.txt"),
+            to: make("renamed_40.txt", 40, false),
+        },
+        // Case-only rename on Windows
+        DirDeltaOp::Rename {
+            from: PathBuf::from(r"C:\Delta\item_0050.txt"),
+            to: make("ITEM_0050.TXT", 50, false),
+        },
+    ];
+
+    assert!(super::fs_v2::apply_delta_ops_to_vec(
+        &mut entries,
+        &ops,
+        &compiled
+    ));
+    // 1000 - 1 (hidden) + 1 (added) - 1 (removed) = 999
+    assert_eq!(entries.len(), 999);
+    assert_eq!(
+        entries
+            .iter()
+            .find(|e| e.name == "item_0010.txt")
+            .and_then(|e| e.size_bytes),
+        Some(99_999)
+    );
+    assert!(!entries.iter().any(|e| e.name == "item_0020.txt"));
+    assert!(!entries.iter().any(|e| e.name == "item_0030.txt"));
+    assert!(!entries.iter().any(|e| e.name == "item_0040.txt"));
+    assert!(entries.iter().any(|e| e.name == "added.txt"));
+    assert!(entries.iter().any(|e| e.name == "renamed_40.txt"));
+    assert!(entries.iter().any(|e| e.name == "ITEM_0050.TXT"));
+}

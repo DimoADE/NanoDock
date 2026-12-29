@@ -16,9 +16,10 @@ use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, IsWellKnownSid, PSECURITY_DESCRIPTOR, RevertToSelf, SECURITY_ATTRIBUTES,
-    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser, WinAnonymousSid,
-    WinBuiltinAdministratorsSid, WinBuiltinGuestsSid, WinLocalSystemSid, WinNullSid,
+    GetTokenInformation, IsWellKnownSid, LookupAccountSidW, PSECURITY_DESCRIPTOR, PSID,
+    RevertToSelf, SECURITY_ATTRIBUTES, SID_NAME_USE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+    TokenElevation, TokenUser, WinAnonymousSid, WinBuiltinAdministratorsSid, WinBuiltinGuestsSid,
+    WinLocalSystemSid, WinNullSid,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
@@ -220,15 +221,86 @@ pub struct PipeClientIdentity {
     pub sid: String,
     pub client_pid: u32,
     pub is_system_or_admin: bool,
+    pub account_name: Option<String>,
+    pub allowed_user_profile_prefix: Option<String>,
 }
 
 impl PipeClientIdentity {
+    /// Returns `true` when this client runs as `LocalSystem` or an elevated Administrator.
+    #[inline]
+    pub fn is_elevated_or_system(&self) -> bool {
+        self.is_system_or_admin
+    }
+
+    /// Returns the lowercase `c:\users\<account>` profile directory prefix allowed for a standard
+    /// non-elevated interactive client, or `None` for elevated/SYSTEM clients (unrestricted).
+    #[inline]
+    pub fn allowed_profile_prefix(&self) -> Option<&str> {
+        if self.is_elevated_or_system() {
+            None
+        } else {
+            self.allowed_user_profile_prefix.as_deref()
+        }
+    }
+
     /// Returns `true` when this client is permitted to access resources owned by `owner_sid`
     /// (same user SID, or `LocalSystem`/elevated Administrator).
     #[inline]
     pub fn allows_owner_sid(&self, owner_sid: &str) -> bool {
         self.is_system_or_admin || is_same_user_sid(&self.sid, owner_sid)
     }
+}
+
+/// Computes the canonical lowercase `c:\users\<account>` profile prefix for an account name.
+pub fn user_profile_prefix_for_account(account_name: &str) -> Option<String> {
+    let trimmed = account_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(format!("c:\\users\\{}", trimmed.to_ascii_lowercase()))
+}
+
+/// Returns `true` when a direct child directory name under `C:\Users` is visible to `client`:
+/// elevated/SYSTEM clients see all profiles; standard users see their own profile plus shared
+/// system folders (`Public`, `Default`, `Default User`, `All Users`) while other users are isolated.
+pub fn is_users_child_allowed_for_client(
+    client: &PipeClientIdentity,
+    users_child_name: &str,
+) -> bool {
+    if client.is_elevated_or_system() {
+        return true;
+    }
+    let lower = users_child_name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "public" | "default" | "default user" | "all users"
+    ) {
+        return true;
+    }
+    let Some(allowed_prefix) = client.allowed_profile_prefix() else {
+        return false;
+    };
+    let allowed_user = allowed_prefix
+        .strip_prefix("c:\\users\\")
+        .unwrap_or(allowed_prefix);
+    lower == allowed_user
+}
+
+/// Enforces `C:\Users\<OtherUser>\` path isolation for non-elevated interactive clients.
+pub fn is_path_allowed_for_client(client: &PipeClientIdentity, path: &str) -> bool {
+    if client.is_elevated_or_system() {
+        return true;
+    }
+    let norm = path.replace('/', "\\").to_ascii_lowercase();
+    let trimmed = norm.strip_prefix(r"\\?\").unwrap_or(&norm);
+    let Some(after_users) = trimmed.strip_prefix("c:\\users\\") else {
+        return true;
+    };
+    let first_seg = after_users.split('\\').next().unwrap_or("");
+    if first_seg.is_empty() {
+        return true;
+    }
+    is_users_child_allowed_for_client(client, first_seg)
 }
 
 struct ImpersonationGuard;
@@ -279,7 +351,7 @@ pub fn authenticate_pipe_client(pipe: HANDLE) -> io::Result<PipeClientIdentity> 
         .map_err(|e| io::Error::from_raw_os_error(e.code().0))?;
     let token = OwnedHandle::new(raw_token)?;
 
-    let (sid, is_system_or_admin) = extract_token_user_sid(token.raw())?;
+    let (sid, is_system_or_admin, account_name) = extract_token_user_sid(token.raw())?;
     drop(token);
     drop(_revert);
 
@@ -289,14 +361,65 @@ pub fn authenticate_pipe_client(pipe: HANDLE) -> io::Result<PipeClientIdentity> 
             format!("unauthorized pipe client SID: {sid}"),
         ));
     }
+    let allowed_user_profile_prefix = if is_system_or_admin {
+        None
+    } else {
+        account_name
+            .as_deref()
+            .and_then(user_profile_prefix_for_account)
+    };
     Ok(PipeClientIdentity {
         sid,
         client_pid,
         is_system_or_admin,
+        account_name,
+        allowed_user_profile_prefix,
     })
 }
 
-fn extract_token_user_sid(token: HANDLE) -> io::Result<(String, bool)> {
+fn lookup_account_name(sid: PSID) -> Option<String> {
+    let mut name_len = 0u32;
+    let mut domain_len = 0u32;
+    let mut sid_use = SID_NAME_USE::default();
+    // SAFETY: First call probes required UTF-16 buffer lengths for `sid`.
+    let _ = unsafe {
+        LookupAccountSidW(
+            PCWSTR::null(),
+            sid,
+            None,
+            &mut name_len,
+            None,
+            &mut domain_len,
+            &mut sid_use,
+        )
+    };
+    if name_len == 0 || name_len > 1024 {
+        return None;
+    }
+    let mut name_buf = vec![0u16; name_len as usize];
+    let mut domain_buf = vec![0u16; domain_len.max(1) as usize];
+    // SAFETY: Buffers are allocated to the lengths reported by `LookupAccountSidW`.
+    unsafe {
+        LookupAccountSidW(
+            PCWSTR::null(),
+            sid,
+            Some(PWSTR(name_buf.as_mut_ptr())),
+            &mut name_len,
+            Some(PWSTR(domain_buf.as_mut_ptr())),
+            &mut domain_len,
+            &mut sid_use,
+        )
+    }
+    .ok()?;
+    let actual_len = (name_len as usize).min(name_buf.len());
+    let name = String::from_utf16_lossy(&name_buf[..actual_len])
+        .trim_end_matches('\0')
+        .trim()
+        .to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+fn extract_token_user_sid(token: HANDLE) -> io::Result<(String, bool, Option<String>)> {
     let mut needed = 0u32;
     // SAFETY: First call probes the required buffer size for `TokenUser`.
     let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
@@ -363,8 +486,9 @@ fn extract_token_user_sid(token: HANDLE) -> io::Result<(String, bool)> {
     // SAFETY: `sid_ptr` was allocated on the LocalAlloc heap by `ConvertSidToStringSidW`.
     let _ = unsafe { LocalFree(Some(HLOCAL(sid_ptr.0.cast()))) };
     let sid = sid_res?;
+    let account_name = lookup_account_name(user_sid);
 
-    Ok((sid, is_well_known_priv || is_elevated))
+    Ok((sid, is_well_known_priv || is_elevated, account_name))
 }
 
 /// Validates that a canonical Windows SID string represents an authorized local/domain user,
@@ -474,18 +598,36 @@ mod sid_isolation_tests {
             sid: "S-1-5-21-100-200-300-1001".to_string(),
             client_pid: 4242,
             is_system_or_admin: false,
+            account_name: Some("Alice".to_string()),
+            allowed_user_profile_prefix: user_profile_prefix_for_account("Alice"),
         };
         let user_b_sid = "S-1-5-21-100-200-300-1002";
+        assert!(!user_a.is_elevated_or_system());
+        assert_eq!(user_a.allowed_profile_prefix(), Some("c:\\users\\alice"));
         assert!(verify_user_profile_isolation(&user_a, &user_a.sid).is_ok());
         let err = verify_user_profile_isolation(&user_a, user_b_sid).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        assert!(is_users_child_allowed_for_client(&user_a, "Alice"));
+        assert!(is_users_child_allowed_for_client(&user_a, "Public"));
+        assert!(!is_users_child_allowed_for_client(&user_a, "Bob"));
+        assert!(is_path_allowed_for_client(&user_a, r"C:\Users\Alice\Documents\a.txt"));
+        assert!(is_path_allowed_for_client(&user_a, r"C:\Users\Public\shared.txt"));
+        assert!(is_path_allowed_for_client(&user_a, r"C:\Projects\repo\main.rs"));
+        assert!(!is_path_allowed_for_client(&user_a, r"C:\Users\Bob\Documents\secret.docx"));
 
         let admin = PipeClientIdentity {
             sid: "S-1-5-18".to_string(),
             client_pid: 100,
             is_system_or_admin: true,
+            account_name: Some("SYSTEM".to_string()),
+            allowed_user_profile_prefix: None,
         };
+        assert!(admin.is_elevated_or_system());
+        assert_eq!(admin.allowed_profile_prefix(), None);
         assert!(verify_user_profile_isolation(&admin, user_b_sid).is_ok());
+        assert!(is_users_child_allowed_for_client(&admin, "Bob"));
+        assert!(is_path_allowed_for_client(&admin, r"C:\Users\Bob\Documents\secret.docx"));
     }
 
     #[test]

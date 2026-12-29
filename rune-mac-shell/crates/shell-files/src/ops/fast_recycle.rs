@@ -1,6 +1,7 @@
 //! O(1) direct `$Recycle.Bin` fast recycle with Windows `$I` v2 metadata codec,
 //! strict multi-point safety guards, lossless fallback, and `Ctrl+Z` restore (`OP-P1-03`).
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
@@ -11,7 +12,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
@@ -40,7 +41,8 @@ const RECYCLE_INFO_V2_HEADER: u64 = 2;
 const RECYCLE_INFO_V2_FIXED_BYTES: usize = 28;
 const DRIVE_FIXED: u32 = 3;
 const WINDOWS_TO_UNIX_EPOCH_SECS: u64 = 11_644_473_600;
-const MAX_SIZE_WALK_ITEMS: usize = 100_000;
+const MAX_SIZE_WALK_ITEMS: usize = 2_048;
+const MAX_SIZE_WALK_BUDGET: Duration = Duration::from_millis(40);
 const MAX_SIZE_WALK_DEPTH: usize = 64;
 const BASE36_CHARS: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
@@ -145,27 +147,20 @@ pub fn can_use_fast_recycle(path: &Path) -> bool {
 /// Verifies every safety invariant for direct `$Recycle.Bin` recycling and returns the validated
 /// per-user recycle bin directory (`X:\$Recycle.Bin\<SID>`) on success.
 pub fn probe_fast_recycle_eligibility(path: &Path) -> Result<PathBuf, FastRecycleFallback> {
-    let clean = strip_extended_prefix(path);
-    let meta = fs::symlink_metadata(to_extended_win32_path(path))
-        .map_err(|e| FastRecycleFallback::new(format!("metadata probe failed: {e}")))?;
-    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
-        return Err(FastRecycleFallback::new("reparse points fall back to shell recycle"));
-    }
+    let mut cache = HashMap::new();
+    probe_item_eligibility_cached(path, &mut cache)
+}
 
-    let drive_root = extract_local_drive_root(&clean)
-        .ok_or_else(|| FastRecycleFallback::new("not a local drive path"))?;
-    if !is_fixed_ntfs_drive(&drive_root) {
+fn probe_volume_recycle_bin(drive_root: &str) -> Result<PathBuf, FastRecycleFallback> {
+    if !is_fixed_ntfs_drive(drive_root) {
         return Err(FastRecycleFallback::new("volume is not a fixed NTFS drive"));
     }
-    if is_in_cloud_sync_root(&clean) || is_online_only_path(&clean) {
-        return Err(FastRecycleFallback::new("cloud sync root or online-only placeholder excluded"));
-    }
-    if is_recycle_disabled_by_policy(&drive_root) {
+    if is_recycle_disabled_by_policy(drive_root) {
         return Err(FastRecycleFallback::new("recycle bin disabled by Windows policy"));
     }
 
     let current_user = query_current_user_sid()?;
-    let bin_dir = PathBuf::from(&drive_root).join("$Recycle.Bin").join(&current_user.sid_string);
+    let bin_dir = PathBuf::from(drive_root).join("$Recycle.Bin").join(&current_user.sid_string);
     let bin_meta = fs::symlink_metadata(to_extended_win32_path(&bin_dir))
         .map_err(|_| FastRecycleFallback::new("user $Recycle.Bin directory does not exist"))?;
     if !bin_meta.is_dir() {
@@ -175,13 +170,36 @@ pub fn probe_fast_recycle_eligibility(path: &Path) -> Result<PathBuf, FastRecycl
         return Err(FastRecycleFallback::new("user $Recycle.Bin is not owned by current user SID"));
     }
     verify_existing_metadata_are_v2(&bin_dir)?;
+    Ok(bin_dir)
+}
+
+fn probe_item_eligibility_cached(
+    path: &Path,
+    volume_cache: &mut HashMap<String, Result<PathBuf, FastRecycleFallback>>,
+) -> Result<PathBuf, FastRecycleFallback> {
+    let clean = strip_extended_prefix(path);
+    let meta = fs::symlink_metadata(to_extended_win32_path(path))
+        .map_err(|e| FastRecycleFallback::new(format!("metadata probe failed: {e}")))?;
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(FastRecycleFallback::new("reparse points fall back to shell recycle"));
+    }
+
+    let drive_root = extract_local_drive_root(&clean)
+        .ok_or_else(|| FastRecycleFallback::new("not a local drive path"))?;
+    if is_in_cloud_sync_root(&clean) || is_online_only_path(&clean) {
+        return Err(FastRecycleFallback::new("cloud sync root or online-only placeholder excluded"));
+    }
 
     let clean_lower = clean.to_string_lossy().to_ascii_lowercase();
     let bin_root_lower = format!("{}$recycle.bin", drive_root.to_ascii_lowercase());
     if clean_lower.starts_with(&bin_root_lower) {
         return Err(FastRecycleFallback::new("source is already inside $Recycle.Bin"));
     }
-    Ok(bin_dir)
+
+    volume_cache
+        .entry(drive_root.clone())
+        .or_insert_with(|| probe_volume_recycle_bin(&drive_root))
+        .clone()
 }
 
 /// Moves a single eligible file or folder directly into `$Recycle.Bin\<SID>` in O(1) time.
@@ -193,17 +211,23 @@ pub fn fast_recycle_item(path: &Path, cancel: &CancelToken) -> Result<RecycledIt
     fast_recycle_into_bin_dir(path, &bin_dir, cancel)
 }
 
-/// Batch helper attempting fast recycling for each item; stops on first fallback and returns remaining items.
+/// Batch helper attempting fast recycling for each item; caches per-volume eligibility once per
+/// volume, stops on first fallback, and returns remaining items.
 pub fn fast_recycle_items(
     paths: &[PathBuf],
     cancel: &CancelToken,
 ) -> (Vec<RecycledItemRecord>, Vec<PathBuf>, Option<FastRecycleFallback>) {
     let mut completed = Vec::with_capacity(paths.len());
+    let mut volume_cache: HashMap<String, Result<PathBuf, FastRecycleFallback>> = HashMap::new();
     for (idx, path) in paths.iter().enumerate() {
         if cancel.is_cancelled() {
             return (completed, paths[idx..].to_vec(), Some(FastRecycleFallback::new("cancelled")));
         }
-        match fast_recycle_item(path, cancel) {
+        let bin_dir = match probe_item_eligibility_cached(path, &mut volume_cache) {
+            Ok(dir) => dir,
+            Err(fb) => return (completed, paths[idx..].to_vec(), Some(fb)),
+        };
+        match fast_recycle_into_bin_dir(path, &bin_dir, cancel) {
             Ok(rec) => completed.push(rec),
             Err(fb) => return (completed, paths[idx..].to_vec(), Some(fb)),
         }
@@ -455,6 +479,7 @@ fn compute_bounded_item_size(path: &Path, cancel: &CancelToken) -> Result<u64, F
     if !meta.is_dir() {
         return Ok(meta.len());
     }
+    let started = Instant::now();
     let mut total = 0u64;
     let mut visited = 0usize;
     let mut stack = vec![(root, 0usize)];
@@ -462,10 +487,15 @@ fn compute_bounded_item_size(path: &Path, cancel: &CancelToken) -> Result<u64, F
         if cancel.is_cancelled() {
             return Err(FastRecycleFallback::new("cancelled during size calculation"));
         }
+        if started.elapsed() >= MAX_SIZE_WALK_BUDGET {
+            return Ok(total);
+        }
         let Ok(iter) = fs::read_dir(&dir) else { continue };
         for entry in iter.flatten() {
             visited += 1;
-            if visited > MAX_SIZE_WALK_ITEMS {
+            if visited > MAX_SIZE_WALK_ITEMS
+                || (visited.is_multiple_of(64) && started.elapsed() >= MAX_SIZE_WALK_BUDGET)
+            {
                 return Ok(total);
             }
             let child = entry.path();

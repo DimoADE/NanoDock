@@ -3,22 +3,31 @@
 //! (`FS-P1-04`), adaptive zero-CLI VCS scanning (`FS-P2-03`), and cross-directory color tags
 //! (`FS-P2-04`).
 
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::archive::{
     add_paths_to_archive, delete_archive_entries, rename_archive_entry, set_archive_password,
 };
 use crate::fs_listing::{is_network_path, list_directory};
+use crate::model::path_ext::to_extended_win32_path;
 use crate::model::{
-    ArchiveUri, BrowseLocation, FileEntry, FileTagDef, FilterSpec, RemoteConnectionProfile,
-    SortSpec, TransferKind, TransferProgress,
+    ArchiveUri, BrowseLocation, FileEntry, FileTagDef, FilterSpec, PortableUri,
+    RemoteConnectionProfile, RemoteProtocol, RemoteUri, SortSpec, TransferKind, TransferProgress,
 };
 use crate::ops::CancelToken;
-use crate::portable::portable_devices_to_volumes;
-use crate::remote::{RemoteCredentialStore, RemoteSecret};
+use crate::portable::{
+    FILES_PORTABLE_HOST_FLAG, PortableHostClient, PortableHostConfig, portable_devices_to_volumes,
+};
+use crate::preview::preview_entry_bytes_with_options;
+use crate::remote::{
+    FtpClient, RemoteCredentialStore, RemoteFilesystem, RemoteProfileStore, RemoteSecret,
+    SftpClient, WebDavClient,
+};
 use crate::tags::{TagStore, default_tag_defs};
 use crate::vcs::{
     VcsThrottle, find_git_repo, find_svn_root, is_unsafe_vcs_path, query_directory_vcs_status,
@@ -28,6 +37,55 @@ use crate::win_shell::{create_symlink, read_reparse_target};
 
 use super::engine::{FilesEngine, emit};
 use super::events::{FilesEvent, FilesWakeCallback};
+
+const MAX_PORTABLE_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_REMOTE_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REMOTE_TRANSFER_BYTES: usize = 256 * 1024 * 1024;
+static PORTABLE_PREVIEW_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempFileCleanupGuard(PathBuf);
+
+impl Drop for TempFileCleanupGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn resolve_portable_host_exe() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let parent_name = exe
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .and_then(|name| name.to_str());
+    let in_cargo_deps = parent_name.is_some_and(|name| name.eq_ignore_ascii_case("deps"));
+    let in_cargo_gc_test_out = parent_name.is_some_and(|name| name.eq_ignore_ascii_case("out"))
+        && exe.components().any(|comp| {
+            comp.as_os_str()
+                .to_str()
+                .is_some_and(|seg| seg.eq_ignore_ascii_case("build"))
+        });
+    if in_cargo_deps || in_cargo_gc_test_out {
+        return None;
+    }
+    Some(exe)
+}
+
+pub(super) fn create_isolated_portable_host() -> Arc<PortableHostClient> {
+    let host_exe = resolve_portable_host_exe();
+    let host_args = if host_exe.is_some() {
+        vec![FILES_PORTABLE_HOST_FLAG.to_owned()]
+    } else {
+        Vec::new()
+    };
+    Arc::new(PortableHostClient::new(PortableHostConfig {
+        host_exe,
+        host_args,
+        ..PortableHostConfig::default()
+    }))
+}
 
 impl FilesEngine {
     /// Installs a host-provided remote credential store (e.g. DPAPI / Windows Credential Manager).
@@ -220,6 +278,380 @@ impl FilesEngine {
         });
     }
 
+    /// Streams an MTP/WPD portable device object into a local file via the isolated WPD host,
+    /// emitting `TransferUpdated`, `DirectoryChanged`, or `ActionError` (`FS-P2-02`).
+    pub fn copy_portable_object_to_local_async(
+        &self,
+        uri: PortableUri,
+        dest_path: PathBuf,
+    ) -> u64 {
+        let task_id = self.next_task_id.fetch_add(1, Ordering::AcqRel);
+        let client = Arc::clone(&self.portable_client);
+        let tx = self.event_tx.clone();
+        let wake = self.wake_cb.clone();
+        let dest_dir = dest_path.parent().map(Path::to_path_buf);
+
+        self.worker_pool.submit(move || {
+            let mut progress = TransferProgress::started(task_id, TransferKind::Copy, 1, 0);
+            progress.current_item = uri.display_uri();
+            progress.dest_dir = dest_dir.clone();
+            emit(&tx, &wake, FilesEvent::TransferUpdated(progress.clone()));
+
+            let io_dest = to_extended_win32_path(&dest_path);
+            match client.read_object_to_file(&uri.device_id, &uri.object_id, &io_dest, None) {
+                Ok(bytes_written) => {
+                    progress.items_done = 1;
+                    progress.bytes_done = bytes_written;
+                    progress.bytes_total = bytes_written;
+                    progress.finished = true;
+                    emit(&tx, &wake, FilesEvent::TransferUpdated(progress));
+                    if let Some(parent) = dest_dir
+                        && !parent.as_os_str().is_empty()
+                    {
+                        emit(&tx, &wake, FilesEvent::DirectoryChanged(parent));
+                    }
+                }
+                Err(err) => {
+                    emit_transfer_action_error(
+                        progress,
+                        "copy_portable_object",
+                        err.to_string(),
+                        &tx,
+                        &wake,
+                    );
+                }
+            }
+        });
+        task_id
+    }
+
+    /// Streams up to 16 MiB of an MTP/WPD portable device object for Quick Look preview via the
+    /// isolated WPD host, emitting `PreviewReady` or `PreviewError` (`FS-P2-02`).
+    pub fn preview_portable_object_async(&self, uri: PortableUri) -> u64 {
+        let request_id = self.next_preview_id.fetch_add(1, Ordering::AcqRel);
+        let client = Arc::clone(&self.portable_client);
+        let tx = self.event_tx.clone();
+        let wake = self.wake_cb.clone();
+
+        self.worker_pool.submit(move || {
+            let display_path = PathBuf::from(uri.display_uri());
+            let file_name = uri
+                .display_path
+                .rsplit('/')
+                .next()
+                .filter(|seg| !seg.is_empty())
+                .unwrap_or(&uri.object_id)
+                .to_owned();
+            let seq = PORTABLE_PREVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = std::env::temp_dir().join(format!(
+                "nanofiles-mtp-preview-{}-{seq}.bin",
+                std::process::id()
+            ));
+            let _cleanup = TempFileCleanupGuard(tmp_path.clone());
+
+            let outcome = client
+                .read_object_to_file(
+                    &uri.device_id,
+                    &uri.object_id,
+                    &tmp_path,
+                    Some(MAX_PORTABLE_PREVIEW_BYTES),
+                )
+                .and_then(|_| fs::read(&tmp_path))
+                .map(|bytes| preview_entry_bytes_with_options(&file_name, &bytes, false));
+
+            match outcome {
+                Ok(content) => emit(
+                    &tx,
+                    &wake,
+                    FilesEvent::PreviewReady {
+                        request_id,
+                        path: display_path,
+                        content,
+                    },
+                ),
+                Err(err) => emit(
+                    &tx,
+                    &wake,
+                    FilesEvent::PreviewError {
+                        request_id,
+                        path: display_path,
+                        error: err.to_string(),
+                    },
+                ),
+            }
+        });
+        request_id
+    }
+
+    /// Creates a remote subdirectory `name` inside `uri` on the isolated network worker pool,
+    /// emitting `DirectoryChanged` or `ActionError` (`FS-P2-01`).
+    pub fn remote_create_dir_async(&self, uri: RemoteUri, name: String) {
+        let profiles = Arc::clone(&self.remote_profiles);
+        let credentials = Arc::clone(&self.remote_credentials);
+        let tx = self.event_tx.clone();
+        let wake = self.wake_cb.clone();
+
+        self.net_worker_pool.submit(move || {
+            let res = validate_remote_child_name(&name).and_then(|clean| {
+                let (profile, creds, client) =
+                    resolve_remote_context(&profiles, &credentials, &uri.connection_id)?;
+                let target = uri.join_child(clean);
+                client.create_dir(&target, &profile, creds.as_ref())
+            });
+            match res {
+                Ok(()) => emit(
+                    &tx,
+                    &wake,
+                    FilesEvent::DirectoryChanged(PathBuf::from(uri.display_uri())),
+                ),
+                Err(err) => emit(
+                    &tx,
+                    &wake,
+                    FilesEvent::ActionError {
+                        action: "remote_create_dir".to_owned(),
+                        error: err.to_string(),
+                    },
+                ),
+            }
+        });
+    }
+
+    /// Deletes a remote file or directory at `uri` on the isolated network worker pool, emitting
+    /// `DirectoryChanged` or `ActionError` (`FS-P2-01`).
+    pub fn remote_delete_async(&self, uri: RemoteUri) {
+        let profiles = Arc::clone(&self.remote_profiles);
+        let credentials = Arc::clone(&self.remote_credentials);
+        let tx = self.event_tx.clone();
+        let wake = self.wake_cb.clone();
+
+        self.net_worker_pool.submit(move || {
+            let res = resolve_remote_context(&profiles, &credentials, &uri.connection_id)
+                .and_then(|(profile, creds, client)| {
+                    client
+                        .remove(&uri, false, &profile, creds.as_ref())
+                        .or_else(|_| client.remove(&uri, true, &profile, creds.as_ref()))
+                });
+            match res {
+                Ok(()) => {
+                    let parent = uri.parent_uri().unwrap_or(uri);
+                    emit(
+                        &tx,
+                        &wake,
+                        FilesEvent::DirectoryChanged(PathBuf::from(parent.display_uri())),
+                    );
+                }
+                Err(err) => emit(
+                    &tx,
+                    &wake,
+                    FilesEvent::ActionError {
+                        action: "remote_delete".to_owned(),
+                        error: err.to_string(),
+                    },
+                ),
+            }
+        });
+    }
+
+    /// Renames a remote file or directory at `uri` to `new_name` on the isolated network worker
+    /// pool, emitting `DirectoryChanged` or `ActionError` (`FS-P2-01`).
+    pub fn remote_rename_async(&self, uri: RemoteUri, new_name: String) {
+        let profiles = Arc::clone(&self.remote_profiles);
+        let credentials = Arc::clone(&self.remote_credentials);
+        let tx = self.event_tx.clone();
+        let wake = self.wake_cb.clone();
+
+        self.net_worker_pool.submit(move || {
+            let res = validate_remote_child_name(&new_name).and_then(|clean| {
+                let parent = uri.parent_uri().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "cannot rename remote root '/'")
+                })?;
+                let (profile, creds, client) =
+                    resolve_remote_context(&profiles, &credentials, &uri.connection_id)?;
+                let target = parent.join_child(clean);
+                client.rename(&uri, &target, &profile, creds.as_ref())?;
+                Ok(parent)
+            });
+            match res {
+                Ok(parent) => emit(
+                    &tx,
+                    &wake,
+                    FilesEvent::DirectoryChanged(PathBuf::from(parent.display_uri())),
+                ),
+                Err(err) => emit(
+                    &tx,
+                    &wake,
+                    FilesEvent::ActionError {
+                        action: "remote_rename".to_owned(),
+                        error: err.to_string(),
+                    },
+                ),
+            }
+        });
+    }
+
+    /// Downloads a remote file at `uri` to `dest_path` on the isolated network worker pool,
+    /// emitting `TransferUpdated`, `DirectoryChanged`, or `ActionError` (`FS-P2-01`).
+    pub fn remote_download_async(&self, uri: RemoteUri, dest_path: PathBuf) -> u64 {
+        let task_id = self.next_task_id.fetch_add(1, Ordering::AcqRel);
+        let profiles = Arc::clone(&self.remote_profiles);
+        let credentials = Arc::clone(&self.remote_credentials);
+        let tx = self.event_tx.clone();
+        let wake = self.wake_cb.clone();
+        let dest_dir = dest_path.parent().map(Path::to_path_buf);
+
+        self.net_worker_pool.submit(move || {
+            let mut progress = TransferProgress::started(task_id, TransferKind::Copy, 1, 0);
+            progress.current_item = uri.display_uri();
+            progress.dest_dir = dest_dir.clone();
+            emit(&tx, &wake, FilesEvent::TransferUpdated(progress.clone()));
+
+            let outcome = resolve_remote_context(&profiles, &credentials, &uri.connection_id)
+                .and_then(|(profile, creds, client)| {
+                    let bytes =
+                        client.read_bytes(&uri, &profile, creds.as_ref(), MAX_REMOTE_TRANSFER_BYTES)?;
+                    let io_dest = to_extended_win32_path(&dest_path);
+                    if let Some(parent) = io_dest.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&io_dest, &bytes)?;
+                    Ok(bytes.len() as u64)
+                });
+
+            match outcome {
+                Ok(bytes_written) => {
+                    progress.items_done = 1;
+                    progress.bytes_done = bytes_written;
+                    progress.bytes_total = bytes_written;
+                    progress.finished = true;
+                    emit(&tx, &wake, FilesEvent::TransferUpdated(progress));
+                    if let Some(parent) = dest_dir
+                        && !parent.as_os_str().is_empty()
+                    {
+                        emit(&tx, &wake, FilesEvent::DirectoryChanged(parent));
+                    }
+                }
+                Err(err) => {
+                    emit_transfer_action_error(
+                        progress,
+                        "remote_download",
+                        err.to_string(),
+                        &tx,
+                        &wake,
+                    );
+                }
+            }
+        });
+        task_id
+    }
+
+    /// Uploads a local file at `local_path` into remote directory `dest_dir` on the isolated
+    /// network worker pool, emitting `TransferUpdated`, `DirectoryChanged`, or `ActionError`
+    /// (`FS-P2-01`).
+    pub fn remote_upload_async(&self, local_path: PathBuf, dest_dir: RemoteUri) -> u64 {
+        let task_id = self.next_task_id.fetch_add(1, Ordering::AcqRel);
+        let profiles = Arc::clone(&self.remote_profiles);
+        let credentials = Arc::clone(&self.remote_credentials);
+        let tx = self.event_tx.clone();
+        let wake = self.wake_cb.clone();
+
+        self.net_worker_pool.submit(move || {
+            let mut progress = TransferProgress::started(task_id, TransferKind::Copy, 1, 0);
+            progress.current_item = local_path.display().to_string();
+            emit(&tx, &wake, FilesEvent::TransferUpdated(progress.clone()));
+
+            let outcome = (|| -> io::Result<u64> {
+                let name = local_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "upload path has no file name")
+                    })?;
+                let bytes = fs::read(to_extended_win32_path(&local_path))?;
+                let (profile, creds, client) =
+                    resolve_remote_context(&profiles, &credentials, &dest_dir.connection_id)?;
+                let target = dest_dir.join_child(name);
+                client.write_bytes(&target, &profile, creds.as_ref(), &bytes)?;
+                Ok(bytes.len() as u64)
+            })();
+
+            match outcome {
+                Ok(bytes_sent) => {
+                    progress.items_done = 1;
+                    progress.bytes_done = bytes_sent;
+                    progress.bytes_total = bytes_sent;
+                    progress.finished = true;
+                    emit(&tx, &wake, FilesEvent::TransferUpdated(progress));
+                    emit(
+                        &tx,
+                        &wake,
+                        FilesEvent::DirectoryChanged(PathBuf::from(dest_dir.display_uri())),
+                    );
+                }
+                Err(err) => {
+                    emit_transfer_action_error(
+                        progress,
+                        "remote_upload",
+                        err.to_string(),
+                        &tx,
+                        &wake,
+                    );
+                }
+            }
+        });
+        task_id
+    }
+
+    /// Reads up to 16 MiB of a remote file at `uri` on the isolated network worker pool and
+    /// decodes a Quick Look preview, emitting `PreviewReady` or `PreviewError` (`FS-P2-01`).
+    pub fn remote_preview_async(&self, uri: RemoteUri) -> u64 {
+        let request_id = self.next_preview_id.fetch_add(1, Ordering::AcqRel);
+        let profiles = Arc::clone(&self.remote_profiles);
+        let credentials = Arc::clone(&self.remote_credentials);
+        let tx = self.event_tx.clone();
+        let wake = self.wake_cb.clone();
+
+        self.net_worker_pool.submit(move || {
+            let display_path = PathBuf::from(uri.display_uri());
+            let file_name = uri
+                .path
+                .rsplit('/')
+                .next()
+                .filter(|seg| !seg.is_empty())
+                .unwrap_or("remote")
+                .to_owned();
+            let outcome = resolve_remote_context(&profiles, &credentials, &uri.connection_id)
+                .and_then(|(profile, creds, client)| {
+                    client.read_bytes(&uri, &profile, creds.as_ref(), MAX_REMOTE_PREVIEW_BYTES)
+                })
+                .map(|bytes| preview_entry_bytes_with_options(&file_name, &bytes, false));
+
+            match outcome {
+                Ok(content) => emit(
+                    &tx,
+                    &wake,
+                    FilesEvent::PreviewReady {
+                        request_id,
+                        path: display_path,
+                        content,
+                    },
+                ),
+                Err(err) => emit(
+                    &tx,
+                    &wake,
+                    FilesEvent::PreviewError {
+                        request_id,
+                        path: display_path,
+                        error: err.to_string(),
+                    },
+                ),
+            }
+        });
+        request_id
+    }
+
     /// Returns all defined file color tags (`FS-P2-04`).
     #[must_use]
     pub fn tag_defs(&self) -> Vec<FileTagDef> {
@@ -390,36 +822,111 @@ pub(super) fn sync_moved_tags(
     }
 }
 
-pub(super) fn has_enclosing_vcs_repo(dir: &Path) -> bool {
-    !is_unsafe_vcs_path(dir) && (find_git_repo(dir).is_some() || find_svn_root(dir).is_some())
+fn emit_transfer_action_error(
+    mut progress: TransferProgress,
+    action: &str,
+    msg: String,
+    tx: &mpsc::Sender<FilesEvent>,
+    wake: &Option<FilesWakeCallback>,
+) {
+    progress.finished = true;
+    progress.failed_or_skipped = true;
+    progress.error = Some(msg.clone());
+    emit(tx, wake, FilesEvent::TransferUpdated(progress));
+    emit(
+        tx,
+        wake,
+        FilesEvent::ActionError {
+            action: action.to_owned(),
+            error: msg,
+        },
+    );
 }
 
-pub(super) fn run_vcs_scan_for_dir(
+fn validate_remote_child_name(name: &str) -> io::Result<&str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid remote entry name: '{name}'"),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn build_remote_client(protocol: RemoteProtocol) -> Box<dyn RemoteFilesystem> {
+    match protocol {
+        RemoteProtocol::WebDav => Box::new(WebDavClient::new()),
+        RemoteProtocol::Ftp | RemoteProtocol::Ftps => Box::new(FtpClient::new()),
+        RemoteProtocol::Sftp => Box::new(SftpClient::new()),
+    }
+}
+
+type RemoteOpContext = (
+    RemoteConnectionProfile,
+    Arc<dyn RemoteCredentialStore>,
+    Box<dyn RemoteFilesystem>,
+);
+
+fn resolve_remote_context(
+    profiles: &Arc<Mutex<RemoteProfileStore>>,
+    credentials: &Arc<Mutex<Arc<dyn RemoteCredentialStore>>>,
+    connection_id: &str,
+) -> io::Result<RemoteOpContext> {
+    let profile = profiles
+        .lock()
+        .map_err(|_| io::Error::other("remote profile store lock poisoned"))?
+        .find(connection_id)
+        .cloned()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("remote connection '{connection_id}' not found"),
+            )
+        })?;
+    let creds = credentials
+        .lock()
+        .map_err(|_| io::Error::other("remote credential store lock poisoned"))
+        .map(|guard| Arc::clone(&*guard))?;
+    let client = build_remote_client(profile.protocol);
+    Ok((profile, creds, client))
+}
+
+/// Atomically checks `VcsThrottle` for `dir`'s enclosing repo and records a scan reservation
+/// timestamp when eligible, preventing concurrent/back-to-back duplicate VCS scans (`A4-MEDIUM-3`).
+pub(super) fn claim_vcs_scan_slot(
+    dir: &Path,
+    vcs_throttle: &Arc<Mutex<VcsThrottle>>,
+) -> Option<PathBuf> {
+    if is_unsafe_vcs_path(dir) || is_network_path(dir) {
+        return None;
+    }
+    let repo_root = find_git_repo(dir)
+        .map(|(root, _)| root)
+        .or_else(|| find_svn_root(dir).map(|(root, _)| root))?;
+    let now = Instant::now();
+    let mut throttle = vcs_throttle.lock().ok()?;
+    if !throttle.should_refresh(&repo_root, now) {
+        return None;
+    }
+    let _ = throttle.record_scan(&repo_root, Duration::ZERO, now);
+    Some(repo_root)
+}
+
+pub(super) fn run_claimed_vcs_scan_for_dir(
     dir: PathBuf,
+    repo_root: PathBuf,
     prelisted_entries: Option<Vec<FileEntry>>,
     vcs_throttle: &Arc<Mutex<VcsThrottle>>,
     tx: &mpsc::Sender<FilesEvent>,
     wake: &Option<FilesWakeCallback>,
 ) {
-    if is_unsafe_vcs_path(&dir) || is_network_path(&dir) {
-        return;
-    }
-    let Some(repo_root) = find_git_repo(&dir)
-        .map(|(root, _)| root)
-        .or_else(|| find_svn_root(&dir).map(|(root, _)| root))
-    else {
-        return;
-    };
-
-    let now = Instant::now();
-    let allowed = vcs_throttle
-        .lock()
-        .ok()
-        .is_some_and(|throttle| throttle.should_refresh(&repo_root, now));
-    if !allowed {
-        return;
-    }
-
     let entries = match prelisted_entries {
         Some(entries) => entries,
         None => {
@@ -452,4 +959,17 @@ pub(super) fn run_vcs_scan_for_dir(
             },
         );
     }
+}
+
+pub(super) fn run_vcs_scan_for_dir(
+    dir: PathBuf,
+    prelisted_entries: Option<Vec<FileEntry>>,
+    vcs_throttle: &Arc<Mutex<VcsThrottle>>,
+    tx: &mpsc::Sender<FilesEvent>,
+    wake: &Option<FilesWakeCallback>,
+) {
+    let Some(repo_root) = claim_vcs_scan_slot(&dir, vcs_throttle) else {
+        return;
+    };
+    run_claimed_vcs_scan_for_dir(dir, repo_root, prelisted_entries, vcs_throttle, tx, wake);
 }

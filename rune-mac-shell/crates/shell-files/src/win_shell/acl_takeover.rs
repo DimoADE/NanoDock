@@ -7,12 +7,16 @@
 //! - Uses official `windows` crate bindings (`GetCurrentProcessToken`, `GetTokenInformation`,
 //!   `GetNamedSecurityInfoW`, `SetEntriesInAclW`, `SetNamedSecurityInfoW`, `ShellExecuteExW`).
 
+use std::collections::hash_map::RandomState;
 use std::ffi::c_void;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::hash::BuildHasher;
+use std::io::{self, Write};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{
@@ -41,6 +45,7 @@ use super::actions::to_wide_nul;
 pub const FILES_ELEVATED_FLAG: &str = "--files-elevated";
 
 const UAC_WAIT_TIMEOUT_MS: u32 = 120_000;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 static IPC_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 const PROTECTED_SYSTEM_PREFIXES: &[&str] = &[
@@ -123,28 +128,32 @@ impl Drop for TempIpcFilesGuard {
     }
 }
 
-/// Validates that `path` is a safe local directory target for ACL takeover / permission granting.
+/// Validates that `path` is a safe local target for UAC-elevated operations (`CopyItems`,
+/// `MoveItems`, `PermanentDelete`, and `TakeOwnershipAndGrantAccess`).
 ///
 /// Strictly rejects:
-/// - Empty, relative, or `..` parent-traversing paths
-/// - UNC / network paths (`\\server\share`, `\\?\UNC\...`)
+/// - Empty, relative, `.` (`CurDir`), or `..` (`ParentDir`) segments (including raw `\.` tricks)
+/// - UNC / network / device namespace paths (`\\server\share`, `\\?\UNC\...`)
 /// - Drive roots (`C:\`, `D:\`)
-/// - Windows system-critical paths (`\Windows`, `\Windows\System32`, `\Windows\SysWOW64`,
-///   `\Windows\WinSxS`, `\Program Files\WindowsApps`) and any descendants thereof.
-pub fn validate_acl_takeover_target(path: &Path) -> io::Result<()> {
+/// - Any existing target or ancestor carrying `FILE_ATTRIBUTE_REPARSE_POINT` (symlinks / junctions)
+/// - Windows system-critical directories (both static prefixes and dynamically resolved
+///   `%SystemRoot%`, `%SystemRoot%\System32`, `%SystemRoot%\SysWOW64`, `%SystemRoot%\WinSxS`,
+///   `%ProgramFiles%\WindowsApps`), verified both syntactically and after `fs::canonicalize`
+///   to defeat 8.3 short names, repeated slashes, and non-`C:` Windows installations.
+pub fn validate_elevated_target_path(path: &Path) -> io::Result<()> {
     if path.as_os_str().is_empty() || !path.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "ACL takeover requires an absolute local path",
+            "elevated operation requires an absolute local path",
         ));
     }
 
     for comp in path.components() {
         match comp {
-            Component::ParentDir => {
+            Component::CurDir | Component::ParentDir => {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "ACL takeover rejects parent-traversal (..) segments",
+                    "elevated operation rejects relative (. / ..) path segments",
                 ));
             }
             Component::Prefix(prefix) => match prefix.kind() {
@@ -154,7 +163,7 @@ pub fn validate_acl_takeover_target(path: &Path) -> io::Result<()> {
                 | Prefix::Verbatim(_) => {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        "ACL takeover rejects UNC and device namespace paths",
+                        "elevated operation rejects UNC and device namespace paths",
                     ));
                 }
                 Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
@@ -164,49 +173,281 @@ pub fn validate_acl_takeover_target(path: &Path) -> io::Result<()> {
     }
 
     let raw = path.to_string_lossy().replace('/', "\\");
-    let stripped = raw
-        .strip_prefix("\\\\?\\")
-        .unwrap_or(&raw)
-        .trim_end_matches('\\');
-
+    let stripped = raw.strip_prefix("\\\\?\\").unwrap_or(&raw);
     if stripped.starts_with("\\\\") {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "ACL takeover rejects UNC/network paths",
+            "elevated operation rejects UNC/network paths",
         ));
     }
 
-    // Require `X:\<non-empty-subpath>` (rejects drive roots like `C:` or `C:\`).
     let bytes = stripped.as_bytes();
     if bytes.len() <= 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "ACL takeover rejects drive roots and non-drive paths",
+            "elevated operation rejects drive roots and non-drive paths",
         ));
     }
 
-    let suffix_lower = stripped[2..].to_ascii_lowercase();
-    if suffix_lower.is_empty() || suffix_lower == "\\" {
+    // Reject raw `.` / `..` segments that `Path::components()` normalizes away (e.g. `C:\.\Windows`).
+    let mut non_empty_segments: Vec<&str> = Vec::new();
+    for seg in stripped[2..].split('\\') {
+        if seg == "." || seg == ".." {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "elevated operation rejects relative (. / ..) path segments",
+            ));
+        }
+        if !seg.is_empty() {
+            non_empty_segments.push(seg);
+        }
+    }
+    if non_empty_segments.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "ACL takeover rejects drive roots",
+            "elevated operation rejects drive roots",
         ));
     }
 
+    let dynamic_roots = resolve_protected_system_roots();
+    let drive_lower = (bytes[0] as char).to_ascii_lowercase();
+    let norm_lower = format!(
+        "{drive_lower}:\\{}",
+        non_empty_segments.join("\\").to_ascii_lowercase()
+    );
+    if matches_protected_system_path(&norm_lower, &dynamic_roots) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "elevated operation is forbidden on protected system path: {}",
+                path.display()
+            ),
+        ));
+    }
+
+    reject_reparse_ancestors(path)?;
+
+    if let Some(canonical) = canonicalize_with_tail(path) {
+        let Some(canon_lower) = normalize_drive_path_lower(&canonical) else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "elevated operation rejects non-local canonical path: {}",
+                    canonical.display()
+                ),
+            ));
+        };
+        if matches_protected_system_path(&canon_lower, &dynamic_roots) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "elevated operation is forbidden on canonical protected system path: {}",
+                    canonical.display()
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates that `path` is a safe local directory target for ACL takeover / permission granting.
+pub fn validate_acl_takeover_target(path: &Path) -> io::Result<()> {
+    validate_elevated_target_path(path)
+}
+
+fn reject_reparse_ancestors(path: &Path) -> io::Result<()> {
+    let mut cursor: Option<&Path> = Some(path);
+    while let Some(current) = cursor {
+        if current.parent().is_none() {
+            break;
+        }
+        if let Ok(meta) = fs::symlink_metadata(current)
+            && (meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "elevated operation rejects reparse point or junction: {}",
+                    current.display()
+                ),
+            ));
+        }
+        cursor = current.parent();
+    }
+    Ok(())
+}
+
+fn canonicalize_with_tail(path: &Path) -> Option<PathBuf> {
+    let mut tail = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(canon) = fs::canonicalize(cursor) {
+            let stripped = strip_verbatim_prefix(&canon);
+            let mut full = stripped;
+            for seg in tail.into_iter().rev() {
+                full.push(seg);
+            }
+            return Some(full);
+        }
+        let name = cursor.file_name()?;
+        tail.push(name.to_os_string());
+        cursor = cursor.parent()?;
+    }
+}
+
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix("\\\\?\\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn normalize_drive_path_lower(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let stripped = raw.strip_prefix("\\\\?\\").unwrap_or(&raw);
+    if stripped.starts_with("\\\\") {
+        return None;
+    }
+    let bytes = stripped.as_bytes();
+    if bytes.len() <= 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    let segs: Vec<&str> = stripped[2..]
+        .split('\\')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.is_empty() {
+        return None;
+    }
+    let drive_lower = (bytes[0] as char).to_ascii_lowercase();
+    Some(format!("{drive_lower}:\\{}", segs.join("\\").to_ascii_lowercase()))
+}
+
+fn resolve_protected_system_roots() -> Vec<String> {
+    let mut roots = Vec::new();
+    let mut push_norm = |candidate: &Path| {
+        if let Some(norm) = normalize_drive_path_lower(candidate)
+            && !roots.contains(&norm)
+        {
+            roots.push(norm);
+        }
+        if let Ok(canon) = fs::canonicalize(candidate)
+            && let Some(norm) = normalize_drive_path_lower(&strip_verbatim_prefix(&canon))
+            && !roots.contains(&norm)
+        {
+            roots.push(norm);
+        }
+    };
+
+    for env_key in ["SystemRoot", "WINDIR"] {
+        if let Some(val) = std::env::var_os(env_key)
+            && !val.is_empty()
+        {
+            let sys_root = PathBuf::from(val);
+            push_norm(&sys_root);
+            push_norm(&sys_root.join("System32"));
+            push_norm(&sys_root.join("SysWOW64"));
+            push_norm(&sys_root.join("WinSxS"));
+        }
+    }
+    for env_key in ["ProgramFiles", "ProgramW6432"] {
+        if let Some(val) = std::env::var_os(env_key)
+            && !val.is_empty()
+        {
+            push_norm(&PathBuf::from(val).join("WindowsApps"));
+        }
+    }
+    roots
+}
+
+fn matches_protected_system_path(norm_lower: &str, dynamic_roots: &[String]) -> bool {
+    for root in dynamic_roots {
+        if norm_lower == root.as_str()
+            || norm_lower
+                .strip_prefix(root.as_str())
+                .is_some_and(|tail| tail.starts_with('\\'))
+        {
+            return true;
+        }
+    }
+    let suffix_lower = &norm_lower[2..];
     for protected in PROTECTED_SYSTEM_PREFIXES {
         if suffix_lower == *protected
             || suffix_lower
                 .strip_prefix(*protected)
                 .is_some_and(|tail| tail.starts_with('\\'))
         {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("ACL takeover is forbidden on protected system path: {}", path.display()),
-            ));
+            return true;
         }
     }
+    false
+}
 
-    Ok(())
+fn validate_elevated_op_request(request: &ElevatedOpRequest) -> io::Result<()> {
+    match request {
+        ElevatedOpRequest::TakeOwnershipAndGrantAccess { dir } => {
+            validate_acl_takeover_target(dir)
+        }
+        ElevatedOpRequest::PermanentDelete { paths } => {
+            for path in paths {
+                validate_elevated_target_path(path)?;
+            }
+            Ok(())
+        }
+        ElevatedOpRequest::CopyItems {
+            sources, dest_dir, ..
+        }
+        | ElevatedOpRequest::MoveItems {
+            sources, dest_dir, ..
+        } => {
+            validate_elevated_target_path(dest_dir)?;
+            for src in sources {
+                validate_elevated_target_path(src)?;
+                if let Some(name) = src.file_name() {
+                    validate_elevated_target_path(&dest_dir.join(name))?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn elevated_ipc_dir() -> io::Result<PathBuf> {
+    let base = match std::env::var_os("LOCALAPPDATA") {
+        Some(local) if !local.is_empty() => PathBuf::from(local),
+        _ => std::env::temp_dir(),
+    };
+    let dir = base.join("NanoDock").join("elevated-ipc");
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn generate_high_entropy_ipc_token() -> String {
+    let seq = IPC_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let h1 = RandomState::new().hash_one((nanos, pid, seq));
+    let h2 = RandomState::new().hash_one((seq, nanos, pid));
+    format!("{pid:x}-{seq:x}-{nanos:x}-{h1:016x}{h2:016x}")
+}
+
+fn write_new_elevated_request_file(path: &Path, request: &ElevatedOpRequest) -> io::Result<()> {
+    let data = serde_json::to_string_pretty(request).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("failed to serialize elevated request: {e}"),
+        )
+    })?;
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(data.as_bytes())?;
+    file.flush()
 }
 
 /// Grants the current Windows user inherited read/write/execute access on `dir` via
@@ -464,26 +705,24 @@ pub fn dispatch_files_elevated_cli(args: &[String]) -> Option<i32> {
 }
 
 /// Launches `exe_path` elevated via Windows UAC (`ShellExecuteExW` with `"runas"` verb),
-/// passing `request` over temporary JSON IPC files and returning the parsed [`ElevatedOpResponse`].
+/// passing `request` over private high-entropy JSON IPC files and returning the parsed
+/// [`ElevatedOpResponse`].
 pub fn launch_elevated_op_via_uac(
     exe_path: &Path,
     request: &ElevatedOpRequest,
 ) -> io::Result<ElevatedOpResponse> {
-    if let ElevatedOpRequest::TakeOwnershipAndGrantAccess { dir } = request {
-        validate_acl_takeover_target(dir)?;
-    }
+    validate_elevated_op_request(request)?;
 
-    let seq = IPC_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let temp_dir = std::env::temp_dir();
-    let req_path = temp_dir.join(format!("nanofiles-uac-req-{pid}-{seq}.json"));
-    let resp_path = temp_dir.join(format!("nanofiles-uac-resp-{pid}-{seq}.json"));
+    let ipc_dir = elevated_ipc_dir()?;
+    let token = generate_high_entropy_ipc_token();
+    let req_path = ipc_dir.join(format!("req-{token}.json"));
+    let resp_path = ipc_dir.join(format!("resp-{token}.json"));
     let _cleanup = TempIpcFilesGuard {
         req_path: req_path.clone(),
         resp_path: resp_path.clone(),
     };
 
-    write_elevated_request_file(&req_path, request)?;
+    write_new_elevated_request_file(&req_path, request)?;
 
     let params = format!(
         "{FILES_ELEVATED_FLAG} \"{}\" \"{}\"",
@@ -543,6 +782,14 @@ fn exec_copy_or_move(
     overwrite: bool,
     is_move: bool,
 ) -> ElevatedOpResponse {
+    if let Err(err) = validate_elevated_target_path(dest_dir) {
+        return ElevatedOpResponse {
+            succeeded: false,
+            completed_count: 0,
+            failed: vec![(dest_dir.to_path_buf(), err.to_string())],
+            error: Some(err.to_string()),
+        };
+    }
     if let Err(err) = fs::create_dir_all(dest_dir) {
         return ElevatedOpResponse {
             succeeded: false,
@@ -555,11 +802,19 @@ fn exec_copy_or_move(
     let mut completed_count = 0usize;
     let mut failed = Vec::new();
     for src in sources {
+        if let Err(err) = validate_elevated_target_path(src) {
+            failed.push((src.clone(), err.to_string()));
+            continue;
+        }
         let Some(name) = src.file_name() else {
             failed.push((src.clone(), "source path has no filename".to_owned()));
             continue;
         };
         let target = dest_dir.join(name);
+        if let Err(err) = validate_elevated_target_path(&target) {
+            failed.push((src.clone(), err.to_string()));
+            continue;
+        }
         let outcome = if is_move {
             move_entry_recursive(src, &target, overwrite)
         } else {
@@ -583,6 +838,10 @@ fn exec_permanent_delete(paths: &[PathBuf]) -> ElevatedOpResponse {
     let mut completed_count = 0usize;
     let mut failed = Vec::new();
     for path in paths {
+        if let Err(err) = validate_elevated_target_path(path) {
+            failed.push((path.clone(), err.to_string()));
+            continue;
+        }
         let res = match fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_dir() => fs::remove_dir_all(path),
             Ok(_) => fs::remove_file(path),

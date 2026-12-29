@@ -5,9 +5,13 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::ffi::c_void;
+use std::fs::File;
+use std::io::Read;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::HWND;
@@ -19,7 +23,11 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapTransformRotate90, WICBitmapTransformRotate180, WICBitmapTransformRotate270,
     WICDecodeMetadataCacheOnDemand,
 };
-use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+    FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_SYSTEM, GetFileAttributesW,
+    INVALID_FILE_ATTRIBUTES,
+};
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::{
@@ -27,7 +35,7 @@ use windows::Win32::UI::Shell::{
     FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
     KF_FLAG_DEFAULT, SHGetKnownFolderPath, SIGDN_FILESYSPATH,
 };
-use windows::core::HSTRING;
+use windows::core::{HSTRING, PCWSTR};
 
 use crate::raii::OwnedCoTaskMemPwstr;
 use crate::{ComGuard, Result, ShellWin32Error};
@@ -35,6 +43,108 @@ use crate::{ComGuard, Result, ShellWin32Error};
 const MAX_PHOTO_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_WIC_SOURCE_EDGE_PX: u32 = 16_384;
 const MAX_PHOTO_LIST_LIMIT: usize = 128;
+const EXIF_HEADER_READ_LIMIT_BYTES: usize = 128 * 1024;
+
+/// Discrete thumbnail edge tiers (`QL-P0-04`) so varying DPIs and zoom steps share cache entries.
+pub const THUMBNAIL_TIERS_PX: [u32; 3] = [96, 192, 384];
+
+/// Process-wide decoded pixel allocation budget ceiling (`96 MiB`) preventing concurrent large
+/// PNG/TIFF decodes from OOMing the shell process.
+pub const MAX_DECODE_ALLOC_BYTES: usize = 96 * 1024 * 1024;
+
+/// Snaps any requested thumbnail target size to the nearest discrete tier in
+/// [`THUMBNAIL_TIERS_PX`] (`<= 96 -> 96`, `<= 192 -> 192`, `> 192 -> 384`).
+#[inline]
+pub fn snap_thumbnail_tier_px(target_px: u32) -> u32 {
+    if target_px <= THUMBNAIL_TIERS_PX[0] {
+        THUMBNAIL_TIERS_PX[0]
+    } else if target_px <= THUMBNAIL_TIERS_PX[1] {
+        THUMBNAIL_TIERS_PX[1]
+    } else {
+        THUMBNAIL_TIERS_PX[2]
+    }
+}
+
+/// Process-wide blocking byte budget for concurrent image decodes (`Mutex<usize>` + `Condvar`).
+pub struct DecodeMemoryBudget {
+    max_bytes: usize,
+    in_use: Mutex<usize>,
+    available: Condvar,
+}
+
+/// RAII reservation guard returned by [`DecodeMemoryBudget::acquire`] / `try_acquire`.
+/// Automatically releases reserved bytes and wakes waiting decoders on drop.
+pub struct DecodeMemoryPermit<'a> {
+    budget: &'a DecodeMemoryBudget,
+    reserved_bytes: usize,
+}
+
+impl DecodeMemoryPermit<'_> {
+    /// Returns the number of bytes reserved by this permit.
+    #[inline]
+    pub fn reserved_bytes(&self) -> usize { self.reserved_bytes }
+}
+
+impl Drop for DecodeMemoryPermit<'_> {
+    fn drop(&mut self) {
+        if self.reserved_bytes == 0 {
+            return;
+        }
+        let mut used = self.budget.in_use.lock().unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_sub(self.reserved_bytes);
+        self.budget.available.notify_all();
+    }
+}
+
+impl DecodeMemoryBudget {
+    /// Creates a new decode memory budget capped at `max_bytes`.
+    pub fn new(max_bytes: usize) -> Self {
+        Self { max_bytes: max_bytes.max(1), in_use: Mutex::new(0), available: Condvar::new() }
+    }
+
+    /// Returns the process-wide decode budget capped at [`MAX_DECODE_ALLOC_BYTES`] (`96 MiB`).
+    pub fn global() -> &'static Self {
+        static GLOBAL: OnceLock<DecodeMemoryBudget> = OnceLock::new();
+        GLOBAL.get_or_init(|| Self::new(MAX_DECODE_ALLOC_BYTES))
+    }
+
+    /// Returns the hard byte ceiling of this budget.
+    #[inline]
+    pub fn max_bytes(&self) -> usize { self.max_bytes }
+
+    /// Returns the number of bytes currently reserved across active permits.
+    #[inline]
+    pub fn in_use_bytes(&self) -> usize { *self.in_use.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    /// Blocks until `requested_bytes` (clamped to `max_bytes` so a single huge image never
+    /// deadlocks) fits under the ceiling, returning an RAII [`DecodeMemoryPermit`].
+    pub fn acquire(&self, requested_bytes: usize) -> DecodeMemoryPermit<'_> {
+        let reserve = requested_bytes.min(self.max_bytes);
+        if reserve == 0 {
+            return DecodeMemoryPermit { budget: self, reserved_bytes: 0 };
+        }
+        let mut used = self.in_use.lock().unwrap_or_else(|e| e.into_inner());
+        while used.saturating_add(reserve) > self.max_bytes {
+            used = self.available.wait(used).unwrap_or_else(|e| e.into_inner());
+        }
+        *used = used.saturating_add(reserve);
+        DecodeMemoryPermit { budget: self, reserved_bytes: reserve }
+    }
+
+    /// Attempts to reserve `requested_bytes` without blocking.
+    pub fn try_acquire(&self, requested_bytes: usize) -> Option<DecodeMemoryPermit<'_>> {
+        let reserve = requested_bytes.min(self.max_bytes);
+        if reserve == 0 {
+            return Some(DecodeMemoryPermit { budget: self, reserved_bytes: 0 });
+        }
+        let mut used = self.in_use.lock().unwrap_or_else(|e| e.into_inner());
+        if used.saturating_add(reserve) > self.max_bytes {
+            return None;
+        }
+        *used = used.saturating_add(reserve);
+        Some(DecodeMemoryPermit { budget: self, reserved_bytes: reserve })
+    }
+}
 
 /// Metadata for a single local image file enumerated by [`list_photos_in_folder`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,12 +229,8 @@ pub fn known_user_dir(kind: &str) -> Option<PathBuf> {
 fn is_supported_photo_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
-        .map(|ext| ext.to_ascii_lowercase())
         .is_some_and(|ext| {
-            matches!(
-                ext.as_str(),
-                "jpg" | "jpeg" | "png" | "webp" | "bmp" | "gif"
-            )
+            matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp" | "bmp" | "gif")
         })
 }
 
@@ -285,65 +391,200 @@ pub fn list_photos_in_folder(dir: &Path, limit: usize) -> Vec<PhotoFileEntry> {
         .collect()
 }
 
-fn parse_tiff_exif_orientation(tiff: &[u8]) -> Option<u16> {
-    if tiff.len() < 14 {
-        return None;
+fn is_jpeg_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
+}
+
+fn read_tiff_u16(tiff: &[u8], off: usize, le: bool) -> Option<u16> {
+    let b: [u8; 2] = tiff.get(off..off.checked_add(2)?)?.try_into().ok()?;
+    Some(if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
+}
+
+fn read_tiff_u32(tiff: &[u8], off: usize, le: bool) -> Option<u32> {
+    let b: [u8; 4] = tiff.get(off..off.checked_add(4)?)?.try_into().ok()?;
+    Some(if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+}
+
+fn read_tiff_ifd_scalar(tiff: &[u8], entry_off: usize, le: bool) -> Option<u32> {
+    match read_tiff_u16(tiff, entry_off.checked_add(2)?, le)? {
+        3 => Some(u32::from(read_tiff_u16(tiff, entry_off.checked_add(8)?, le)?)),
+        4 => read_tiff_u32(tiff, entry_off.checked_add(8)?, le),
+        _ => None,
     }
-    let le = match &tiff[0..4] {
-        [b'I', b'I', 0x2A, 0x00] => true,
-        [b'M', b'M', 0x00, 0x2A] => false,
-        _ => return None,
-    };
-    let rd16 = |off: usize| -> Option<u16> {
-        let b: [u8; 2] = tiff.get(off..off.checked_add(2)?)?.try_into().ok()?;
-        Some(if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
-    };
-    let rd32 = |off: usize| -> Option<u32> {
-        let b: [u8; 4] = tiff.get(off..off.checked_add(4)?)?.try_into().ok()?;
-        Some(if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
-    };
-    let ifd_off = rd32(4)? as usize;
-    let count = usize::from(rd16(ifd_off)?).min(128);
-    let entries_base = ifd_off.checked_add(2)?;
-    for i in 0..count {
-        let e = entries_base.checked_add(i * 12)?;
-        if rd16(e)? == 0x0112 {
-            let orient = rd16(e + 8)?;
+}
+
+fn tiff_byte_order(tiff: &[u8]) -> Option<bool> {
+    match tiff.get(0..4)? {
+        [b'I', b'I', 0x2A, 0x00] => Some(true),
+        [b'M', b'M', 0x00, 0x2A] => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_tiff_ifd0_orientation_and_next(tiff: &[u8], le: bool) -> Option<(Option<u16>, usize)> {
+    let ifd0_off = read_tiff_u32(tiff, 4, le)? as usize;
+    let count0 = usize::from(read_tiff_u16(tiff, ifd0_off, le)?).min(256);
+    let entries0 = ifd0_off.checked_add(2)?;
+    let mut orientation = None;
+    for i in 0..count0 {
+        let e = entries0.checked_add(i * 12)?;
+        if read_tiff_u16(tiff, e, le)? == 0x0112 {
+            let orient = read_tiff_u16(tiff, e + 8, le)?;
             if (1..=8).contains(&orient) {
-                return Some(orient);
+                orientation = Some(orient);
             }
         }
+    }
+    let next_ifd = read_tiff_u32(tiff, entries0.checked_add(count0.checked_mul(12)?)?, le)
+        .unwrap_or(0) as usize;
+    Some((orientation, next_ifd))
+}
+
+fn parse_tiff_exif_orientation(tiff: &[u8]) -> Option<u16> {
+    let le = tiff_byte_order(tiff)?;
+    parse_tiff_ifd0_orientation_and_next(tiff, le)?.0
+}
+
+fn parse_tiff_exif_ifd1_thumbnail(tiff: &[u8]) -> Option<(Vec<u8>, u16)> {
+    let le = tiff_byte_order(tiff)?;
+    let (orient_opt, ifd1_off) = parse_tiff_ifd0_orientation_and_next(tiff, le)?;
+    if ifd1_off == 0 {
+        return None;
+    }
+    let count1 = usize::from(read_tiff_u16(tiff, ifd1_off, le)?).min(256);
+    let entries1 = ifd1_off.checked_add(2)?;
+    let (mut thumb_off, mut thumb_len) = (None, None);
+    for i in 0..count1 {
+        let e = entries1.checked_add(i * 12)?;
+        match read_tiff_u16(tiff, e, le)? {
+            0x0201 => thumb_off = read_tiff_ifd_scalar(tiff, e, le).map(|v| v as usize),
+            0x0202 => thumb_len = read_tiff_ifd_scalar(tiff, e, le).map(|v| v as usize),
+            _ => {}
+        }
+    }
+    let (off, len) = (thumb_off?, thumb_len?);
+    if len < 64 {
+        return None;
+    }
+    let slice = tiff.get(off..off.checked_add(len)?)?;
+    slice.starts_with(&[0xFF, 0xD8]).then(|| (slice.to_vec(), orient_opt.unwrap_or(1)))
+}
+
+fn find_jpeg_app1_exif_tiff(bytes: &[u8]) -> Option<&[u8]> {
+    if !bytes.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let mut pos = 2usize;
+    while pos + 4 <= bytes.len() && bytes[pos] == 0xFF {
+        let marker = bytes[pos + 1];
+        if marker == 0xFF {
+            pos += 1;
+            continue;
+        }
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            pos += 2;
+            continue;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+        if seg_len < 2 || pos + 2 + seg_len > bytes.len() {
+            break;
+        }
+        if marker == 0xE1 && seg_len >= 8 && &bytes[pos + 4..pos + 10] == b"Exif\0\0" {
+            return Some(&bytes[pos + 10..pos + 2 + seg_len]);
+        }
+        pos += 2 + seg_len;
     }
     None
 }
 
+/// Returns `true` when `path` is a Windows cloud online-only placeholder (`FS-P0-04`).
+/// Uses `GetFileAttributesW` only so it never opens a handle or triggers cloud hydration.
+pub fn is_cloud_online_only(path: &Path) -> bool {
+    const ONLINE_MASK: u32 = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
+        | FILE_ATTRIBUTE_OFFLINE.0;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path.
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & ONLINE_MASK) != 0
+}
+
+/// Fast-path JPEG EXIF embedded-thumbnail extractor (`QL-P0-04`).
+///
+/// Reads at most the first `128 KiB` of `path`, parses APP1 Exif TIFF IFD0 (orientation) +
+/// IFD1 (`0x0201` `JPEGInterchangeFormat` + `0x0202` `JPEGInterchangeFormatLength`), and returns
+/// `(embedded_jpeg_bytes, exif_orientation)` when present.
+pub fn extract_jpeg_exif_thumbnail_bytes(path: &Path) -> Option<(Vec<u8>, u16)> {
+    if is_cloud_online_only(path) {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(32 * 1024);
+    file.take(EXIF_HEADER_READ_LIMIT_BYTES as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    parse_tiff_exif_ifd1_thumbnail(find_jpeg_app1_exif_tiff(&buf)?)
+}
+
+fn is_black_letterbox_row(rgba: &[u8], width: usize, row: usize) -> bool {
+    let start = row * width * 4;
+    rgba[start..start + width * 4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|px| px[0] <= 14 && px[1] <= 14 && px[2] <= 14 && px[3] >= 240)
+}
+
+fn is_black_letterbox_col(rgba: &[u8], width: usize, height: usize, col: usize) -> bool {
+    (0..height).all(|y| {
+        let i = (y * width + col) * 4;
+        rgba[i] <= 14 && rgba[i + 1] <= 14 && rgba[i + 2] <= 14 && rgba[i + 3] >= 240
+    })
+}
+
+fn trim_uniform_black_letterbox(photo: DecodedPhotoRgba, orientation: u16) -> DecodedPhotoRgba {
+    let (w, h) = (photo.width as usize, photo.height as usize);
+    if w < 16 || h < 16 || photo.rgba.len() != w * h * 4 {
+        return photo;
+    }
+    if !matches!(orientation, 5..=8) {
+        let top = (0..h / 4).take_while(|&r| is_black_letterbox_row(&photo.rgba, w, r)).count();
+        let bot = (0..h / 4).take_while(|&r| is_black_letterbox_row(&photo.rgba, w, h - 1 - r)).count();
+        if top >= 2 && bot >= 2 && top.abs_diff(bot) <= 4 && h > top + bot + h / 2 {
+            let new_h = h - top - bot;
+            return DecodedPhotoRgba {
+                width: photo.width,
+                height: new_h as u32,
+                rgba: photo.rgba[top * w * 4..(top + new_h) * w * 4].to_vec(),
+            };
+        }
+        return photo;
+    }
+    let left = (0..w / 4).take_while(|&c| is_black_letterbox_col(&photo.rgba, w, h, c)).count();
+    let right = (0..w / 4).take_while(|&c| is_black_letterbox_col(&photo.rgba, w, h, w - 1 - c)).count();
+    if left >= 2 && right >= 2 && left.abs_diff(right) <= 4 && w > left + right + w / 2 {
+        let new_w = w - left - right;
+        let mut cropped = Vec::with_capacity(new_w * h * 4);
+        for y in 0..h {
+            let start = (y * w + left) * 4;
+            cropped.extend_from_slice(&photo.rgba[start..start + new_w * 4]);
+        }
+        return DecodedPhotoRgba { width: new_w as u32, height: photo.height, rgba: cropped };
+    }
+    photo
+}
+
 pub(crate) fn extract_exif_orientation(bytes: &[u8], frame: Option<&IWICBitmapFrameDecode>) -> u16 {
     // 1. Direct JPEG APP1 (`FF E1 <len> "Exif\0\0"`) scan.
-    if bytes.starts_with(&[0xFF, 0xD8]) {
-        let mut pos = 2usize;
-        while pos + 4 <= bytes.len() && bytes[pos] == 0xFF {
-            let marker = bytes[pos + 1];
-            if marker == 0xFF {
-                pos += 1;
-                continue;
-            }
-            if marker == 0xDA || marker == 0xD9 {
-                break;
-            }
-            let seg_len = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
-            if seg_len < 2 || pos + 2 + seg_len > bytes.len() {
-                break;
-            }
-            if marker == 0xE1
-                && seg_len >= 8
-                && &bytes[pos + 4..pos + 10] == b"Exif\0\0"
-                && let Some(orient) =
-                    parse_tiff_exif_orientation(&bytes[pos + 10..pos + 2 + seg_len])
-            {
-                return orient;
-            }
-            pos += 2 + seg_len;
-        }
+    if let Some(tiff) = find_jpeg_app1_exif_tiff(bytes)
+        && let Some(orient) = parse_tiff_exif_orientation(tiff)
+    {
+        return orient;
     }
     // 2. Direct WebP RIFF `EXIF` chunk scan.
     if bytes.len() >= 20 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
@@ -428,80 +669,83 @@ pub(crate) fn unpremultiply_pbgra_to_straight_rgba(pbgra: &[u8]) -> Vec<u8> {
     rgba
 }
 
-/// Decodes a local image file via Win32 WIC, applying EXIF orientation and scaling down
-/// proportionally in premultiplied `32bppPBGRA` space so `max(w, h) <= max_edge_px`,
-/// returning straight-alpha RGBA8 pixels suitable for `rune::Pixels`.
-pub fn decode_photo_file_rgba(path: &Path, max_edge_px: u32) -> Result<DecodedPhotoRgba> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| ShellWin32Error::InvalidState(format!("photo metadata failed: {e}")))?;
-    if !meta.is_file() {
-        return Err(ShellWin32Error::InvalidState("photo path is not a file".into()));
-    }
-    if meta.len() == 0 || meta.len() > MAX_PHOTO_FILE_BYTES {
-        return Err(ShellWin32Error::InvalidState(format!(
-            "photo file size out of range ({} bytes)",
-            meta.len()
-        )));
-    }
-    let bytes = std::fs::read(path)
-        .map_err(|e| ShellWin32Error::InvalidState(format!("photo read failed: {e}")))?;
-
-    let cached_wic = thread_wic_factory()?;
-    let factory = cached_wic
-        .factory
-        .as_ref()
-        .ok_or_else(|| ShellWin32Error::InvalidState("WIC factory unavailable".into()))?;
-    let stream: IWICStream = unsafe { factory.CreateStream() }
-        .map_err(|e| ShellWin32Error::win32("IWICImagingFactory::CreateStream", e))?;
-    unsafe { stream.InitializeFromMemory(&bytes) }
-        .map_err(|e| ShellWin32Error::win32("IWICStream::InitializeFromMemory", e))?;
-
-    let decoder = unsafe {
-        factory.CreateDecoderFromStream(
-            &stream,
-            std::ptr::null(),
-            WICDecodeMetadataCacheOnDemand,
-        )
-    }
-    .map_err(|e| ShellWin32Error::win32("IWICImagingFactory::CreateDecoderFromStream", e))?;
-    let frame = unsafe { decoder.GetFrame(0) }
-        .map_err(|e| ShellWin32Error::win32("IWICBitmapDecoder::GetFrame(0)", e))?;
-
-    let orientation = extract_exif_orientation(&bytes, Some(&frame));
-    let transform = exif_orientation_to_wic_transform(orientation);
-    let oriented_source: IWICBitmapSource = if transform != WICBitmapTransformRotate0 {
-        let rotator = unsafe { factory.CreateBitmapFlipRotator() }
-            .map_err(|e| ShellWin32Error::win32("IWICImagingFactory::CreateBitmapFlipRotator", e))?;
-        if unsafe { rotator.Initialize(&frame, transform) }.is_ok() {
-            rotator.into()
-        } else {
-            frame.into()
+fn estimate_decode_budget_bytes(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    is_jpeg_dct: bool,
+) -> usize {
+    let dst_bytes = (dst_w as usize).saturating_mul(dst_h as usize).saturating_mul(4);
+    let dct_div = if is_jpeg_dct {
+        match src_w.max(src_h).max(1) / dst_w.max(dst_h).max(1) {
+            8.. => 8usize,
+            4..=7 => 4,
+            2..=3 => 2,
+            _ => 1,
         }
     } else {
-        frame.into()
+        1
     };
+    let w = (src_w as usize).div_ceil(dct_div);
+    let h = (src_h as usize).div_ceil(dct_div);
+    w.saturating_mul(h).saturating_mul(4).saturating_add(dst_bytes.saturating_mul(2))
+}
 
-    let mut width: u32 = 0;
-    let mut height: u32 = 0;
-    unsafe { oriented_source.GetSize(&mut width, &mut height) }
-        .map_err(|e| ShellWin32Error::win32("IWICBitmapSource::GetSize", e))?;
-    if width == 0
-        || height == 0
-        || width > MAX_WIC_SOURCE_EDGE_PX
-        || height > MAX_WIC_SOURCE_EDGE_PX
-    {
-        return Err(ShellWin32Error::InvalidState(format!(
-            "unsupported photo dimensions {width}x{height}"
-        )));
+fn scaled_dimensions(width: u32, height: u32, cap: u32) -> (u32, u32, bool) {
+    let max_dim = width.max(height);
+    if max_dim <= cap {
+        return (width, height, false);
     }
+    let scale = f64::from(cap) / f64::from(max_dim);
+    let tw = ((f64::from(width) * scale).round() as u32).max(1);
+    let th = ((f64::from(height) * scale).round() as u32).max(1);
+    (tw, th, true)
+}
 
-    // Convert to premultiplied `32bppPBGRA` BEFORE `IWICBitmapScaler` so transparent `(0,0,0,0)`
-    // neighbors never bleed dark straight-alpha halos into semi-transparent edges.
-    let premul_converter = unsafe { factory.CreateFormatConverter() }
+fn wic_scale(
+    factory: &IWICImagingFactory,
+    source: IWICBitmapSource,
+    tw: u32,
+    th: u32,
+    needs_scale: bool,
+) -> Result<IWICBitmapSource> {
+    if !needs_scale {
+        return Ok(source);
+    }
+    let scaler = unsafe { factory.CreateBitmapScaler() }
+        .map_err(|e| ShellWin32Error::win32("IWICImagingFactory::CreateBitmapScaler", e))?;
+    unsafe { scaler.Initialize(&source, tw, th, WICBitmapInterpolationModeFant) }
+        .map_err(|e| ShellWin32Error::win32("IWICBitmapScaler::Initialize", e))?;
+    Ok(scaler.into())
+}
+
+fn wic_rotate(
+    factory: &IWICImagingFactory,
+    source: IWICBitmapSource,
+    transform: WICBitmapTransformOptions,
+) -> Result<IWICBitmapSource> {
+    if transform == WICBitmapTransformRotate0 {
+        return Ok(source);
+    }
+    let rotator = unsafe { factory.CreateBitmapFlipRotator() }
+        .map_err(|e| ShellWin32Error::win32("IWICImagingFactory::CreateBitmapFlipRotator", e))?;
+    if unsafe { rotator.Initialize(&source, transform) }.is_ok() {
+        Ok(rotator.into())
+    } else {
+        Ok(source)
+    }
+}
+
+fn wic_to_pbgra(
+    factory: &IWICImagingFactory,
+    source: IWICBitmapSource,
+) -> Result<IWICBitmapSource> {
+    let converter = unsafe { factory.CreateFormatConverter() }
         .map_err(|e| ShellWin32Error::win32("IWICImagingFactory::CreateFormatConverter", e))?;
     unsafe {
-        premul_converter.Initialize(
-            &oriented_source,
+        converter.Initialize(
+            &source,
             &GUID_WICPixelFormat32bppPBGRA,
             WICBitmapDitherTypeNone,
             None::<&IWICPalette>,
@@ -510,22 +754,77 @@ pub fn decode_photo_file_rgba(path: &Path, max_edge_px: u32) -> Result<DecodedPh
         )
     }
     .map_err(|e| ShellWin32Error::win32("IWICFormatConverter::Initialize(32bppPBGRA)", e))?;
-    let premul_source: IWICBitmapSource = premul_converter.into();
+    Ok(converter.into())
+}
 
-    let cap = max_edge_px.max(64);
-    let max_dim = width.max(height);
-    let (dst_w, dst_h, final_source): (u32, u32, IWICBitmapSource) = if max_dim > cap {
-        let scale = f64::from(cap) / f64::from(max_dim);
-        let tw = ((f64::from(width) * scale).round() as u32).max(1);
-        let th = ((f64::from(height) * scale).round() as u32).max(1);
-        let scaler = unsafe { factory.CreateBitmapScaler() }
-            .map_err(|e| ShellWin32Error::win32("IWICImagingFactory::CreateBitmapScaler", e))?;
-        unsafe { scaler.Initialize(&premul_source, tw, th, WICBitmapInterpolationModeFant) }
-            .map_err(|e| ShellWin32Error::win32("IWICBitmapScaler::Initialize", e))?;
-        (tw, th, scaler.into())
+fn build_wic_pipeline(
+    factory: &IWICImagingFactory,
+    frame: IWICBitmapFrameDecode,
+    transform: WICBitmapTransformOptions,
+    cap: u32,
+    is_jpeg: bool,
+) -> Result<(u32, u32, u32, u32, IWICBitmapSource)> {
+    let mut src_w: u32 = 0;
+    let mut src_h: u32 = 0;
+    unsafe { frame.GetSize(&mut src_w, &mut src_h) }
+        .map_err(|e| ShellWin32Error::win32("IWICBitmapFrameDecode::GetSize", e))?;
+    if src_w == 0 || src_h == 0 || src_w > MAX_WIC_SOURCE_EDGE_PX || src_h > MAX_WIC_SOURCE_EDGE_PX {
+        return Err(ShellWin32Error::InvalidState(format!(
+            "unsupported photo dimensions {src_w}x{src_h}"
+        )));
+    }
+    let (tw, th, needs_scale) = scaled_dimensions(src_w, src_h, cap);
+    let src: IWICBitmapSource = frame.into();
+
+    // JPEG (opaque): attach scaler directly to frame so WIC runs native DCT 1/2, 1/4, 1/8 downscale.
+    // Non-JPEG: convert to premultiplied 32bppPBGRA before scaling to prevent dark transparent halos.
+    let pipeline_source = if is_jpeg {
+        let s = wic_scale(factory, src, tw, th, needs_scale)?;
+        let r = wic_rotate(factory, s, transform)?;
+        wic_to_pbgra(factory, r)?
     } else {
-        (width, height, premul_source)
+        let p = wic_to_pbgra(factory, src)?;
+        let s = wic_scale(factory, p, tw, th, needs_scale)?;
+        wic_rotate(factory, s, transform)?
     };
+
+    let mut dst_w: u32 = 0;
+    let mut dst_h: u32 = 0;
+    unsafe { pipeline_source.GetSize(&mut dst_w, &mut dst_h) }
+        .map_err(|e| ShellWin32Error::win32("IWICBitmapSource::GetSize", e))?;
+    Ok((src_w, src_h, dst_w, dst_h, pipeline_source))
+}
+
+fn decode_photo_bytes_rgba_inner(
+    bytes: &[u8],
+    max_edge_px: u32,
+    override_orientation: Option<u16>,
+) -> Result<DecodedPhotoRgba> {
+    if bytes.is_empty() {
+        return Err(ShellWin32Error::InvalidState("empty photo bytes".into()));
+    }
+    let cached_wic = thread_wic_factory()?;
+    let factory = cached_wic
+        .factory
+        .as_ref()
+        .ok_or_else(|| ShellWin32Error::InvalidState("WIC factory unavailable".into()))?;
+    let stream: IWICStream = unsafe { factory.CreateStream() }
+        .map_err(|e| ShellWin32Error::win32("IWICImagingFactory::CreateStream", e))?;
+    unsafe { stream.InitializeFromMemory(bytes) }
+        .map_err(|e| ShellWin32Error::win32("IWICStream::InitializeFromMemory", e))?;
+    let decoder = unsafe {
+        factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+    }
+    .map_err(|e| ShellWin32Error::win32("IWICImagingFactory::CreateDecoderFromStream", e))?;
+    let frame = unsafe { decoder.GetFrame(0) }
+        .map_err(|e| ShellWin32Error::win32("IWICBitmapDecoder::GetFrame(0)", e))?;
+
+    let orientation =
+        override_orientation.unwrap_or_else(|| extract_exif_orientation(bytes, Some(&frame)));
+    let transform = exif_orientation_to_wic_transform(orientation);
+    let is_jpeg = bytes.starts_with(&[0xFF, 0xD8]);
+    let (src_w, src_h, dst_w, dst_h, final_source) =
+        build_wic_pipeline(factory, frame, transform, max_edge_px.max(16), is_jpeg)?;
 
     let stride = dst_w
         .checked_mul(4)
@@ -533,16 +832,67 @@ pub fn decode_photo_file_rgba(path: &Path, max_edge_px: u32) -> Result<DecodedPh
     let total_bytes = (stride as usize)
         .checked_mul(dst_h as usize)
         .ok_or_else(|| ShellWin32Error::InvalidState("photo byte size overflow".into()))?;
+    let _budget_permit = DecodeMemoryBudget::global()
+        .acquire(estimate_decode_budget_bytes(src_w, src_h, dst_w, dst_h, is_jpeg));
+
     let mut pbgra = vec![0u8; total_bytes];
     unsafe { final_source.CopyPixels(std::ptr::null(), stride, &mut pbgra) }
         .map_err(|e| ShellWin32Error::win32("IWICBitmapSource::CopyPixels", e))?;
-
-    let rgba = unpremultiply_pbgra_to_straight_rgba(&pbgra);
     Ok(DecodedPhotoRgba {
         width: dst_w,
         height: dst_h,
-        rgba,
+        rgba: unpremultiply_pbgra_to_straight_rgba(&pbgra),
     })
+}
+
+/// Decodes in-memory image bytes (JPEG, PNG, WebP, TIFF, BMP, GIF, ICO, or embedded RAW/PSD/archive
+/// JPEG previews) via Win32 WIC, honoring EXIF orientation, using native JPEG DCT downscaling and
+/// the process-wide [`DecodeMemoryBudget`], and returning straight-alpha RGBA8 pixels.
+pub fn decode_photo_bytes_rgba(bytes: &[u8], max_edge_px: u32) -> Result<DecodedPhotoRgba> {
+    decode_photo_bytes_rgba_inner(bytes, max_edge_px, None)
+}
+
+/// Decodes a local image file via Win32 WIC, applying EXIF orientation and scaling down
+/// proportionally so `max(w, h) <= max_edge_px`, returning straight-alpha RGBA8 pixels.
+///
+/// For JPEG files requested at `max_edge_px <= 192`, attempts the EXIF IFD1 embedded thumbnail
+/// fast path first (reading at most `128 KiB` and trimming symmetric black letterbox bars).
+pub fn decode_photo_file_rgba(path: &Path, max_edge_px: u32) -> Result<DecodedPhotoRgba> {
+    if is_cloud_online_only(path) {
+        return Err(ShellWin32Error::InvalidState(
+            "photo is a cloud online-only placeholder".into(),
+        ));
+    }
+    let meta = std::fs::metadata(path)
+        .map_err(|e| ShellWin32Error::InvalidState(format!("photo metadata failed: {e}")))?;
+    if !meta.is_file() {
+        return Err(ShellWin32Error::InvalidState("photo path is not a file".into()));
+    }
+    if meta.len() == 0 {
+        return Err(ShellWin32Error::InvalidState("photo file is empty".into()));
+    }
+
+    if max_edge_px <= THUMBNAIL_TIERS_PX[1]
+        && is_jpeg_extension(path)
+        && let Some((thumb_bytes, orientation)) = extract_jpeg_exif_thumbnail_bytes(path)
+        && let Ok(decoded) =
+            decode_photo_bytes_rgba_inner(&thumb_bytes, max_edge_px, Some(orientation))
+    {
+        let trimmed = trim_uniform_black_letterbox(decoded, orientation);
+        if trimmed.width.max(trimmed.height) >= max_edge_px.min(120) {
+            return Ok(trimmed);
+        }
+    }
+
+    if meta.len() > MAX_PHOTO_FILE_BYTES {
+        return Err(ShellWin32Error::InvalidState(format!(
+            "photo file size out of range ({} bytes)",
+            meta.len()
+        )));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| ShellWin32Error::InvalidState(format!("photo read failed: {e}")))?;
+    decode_photo_bytes_rgba(&bytes, max_edge_px)
 }
 
 #[cfg(test)]

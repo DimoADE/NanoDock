@@ -245,6 +245,7 @@ fn shell_reveal_scrolls_to_the_selected_item_on_mount() {
             FilesViewMode::List => "nanofiles-row-p0-999",
             FilesViewMode::Grid => "nanofiles-tile-p0-999",
             FilesViewMode::Columns => "nanofiles-col-p0-0",
+            FilesViewMode::Photos => "nanofiles-photos-wall",
         };
         assert!(rt.presented(key).is_some(), "{key}");
     }
@@ -360,6 +361,7 @@ fn grid_columns_and_top_tabs_render() {
             FilesViewMode::List => assert!(rt.presented("nanofiles-list-view-p0").is_some()),
             FilesViewMode::Grid => assert!(rt.presented("nanofiles-tile-p0-0").is_some()),
             FilesViewMode::Columns => assert!(rt.presented("nanofiles-cols-p0").is_some()),
+            FilesViewMode::Photos => assert!(rt.presented("nanofiles-photos-wall").is_some()),
         }
         st = rt.state;
     }
@@ -402,8 +404,7 @@ fn containerless_quick_look_and_context_menu_clamping() {
     assert!(rt.presented("nanofiles-ql-pill").is_some());
     assert!(rt.presented("nanofiles-ql-card").is_none());
     assert!(rt.presented("nanofiles-ql-header").is_none());
-    assert!(rt.presented("nanofiles-ql-close").is_none());
-
+    assert!(rt.presented("nanofiles-ql-close").is_some());
     // Image Quick Look metadata formatting includes dimensions in pill
     let img_ql = FilesQuickLookState {
         visible: true,
@@ -413,13 +414,12 @@ fn containerless_quick_look_and_context_menu_clamping() {
         size_label: "1.6 MB".into(),
         modified_label: "2026/12/14 09:48".into(),
         preview_kind: QuickLookPreviewKind::Image(None, 1536, 1024),
+        ..Default::default()
     };
     assert_eq!(
         format_quick_look_meta(&img_ql),
         "PNG · 1536 × 1024 · 1.6 MB · 2026/12/14 09:48"
     );
-
-    // Archive Quick Look
     rt.update(|s, _| {
         s.quick_look = FilesQuickLookState {
             visible: true,
@@ -435,6 +435,7 @@ fn containerless_quick_look_and_context_menu_clamping() {
                 ],
                 total: 2,
             },
+            ..Default::default()
         };
     });
     rt.frame(1.0 / 60.0);

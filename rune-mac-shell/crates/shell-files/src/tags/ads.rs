@@ -15,6 +15,10 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::core::PCWSTR;
 
+use crate::model::path_ext::{
+    EXTENDED_PATH_THRESHOLD, encode_wide_extended_path, needs_extended_prefix,
+    to_extended_win32_path,
+};
 use crate::model::{SiteKind, classify_local_path_site};
 
 /// Alternate Data Stream name written beside tagged local NTFS/ReFS files.
@@ -44,10 +48,19 @@ const CLOUD_DIR_NAMES: &[&str] = &[
     "百度网盘",
 ];
 
-/// Returns the NTFS Alternate Data Stream path `<path>:nanofiles.tags`.
+/// Returns the NTFS Alternate Data Stream path `<path>:nanofiles.tags`, automatically applying
+/// the `\\?\` extended-length prefix when the stream path would approach or exceed `MAX_PATH`.
 #[must_use]
 pub fn ads_stream_path(path: &Path) -> PathBuf {
-    let mut os: OsString = path.as_os_str().to_os_string();
+    let wide_len = path.as_os_str().encode_wide().count();
+    let needs_ext = needs_extended_prefix(path)
+        || wide_len + TAGS_ADS_STREAM_NAME.len() + 1 >= EXTENDED_PATH_THRESHOLD;
+    let base = if needs_ext {
+        to_extended_win32_path(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut os: OsString = base.into_os_string();
     os.push(":");
     os.push(TAGS_ADS_STREAM_NAME);
     PathBuf::from(os)
@@ -198,11 +211,7 @@ impl Drop for OwnedFileHandle {
 }
 
 fn open_attr_handle(path: &Path) -> io::Result<OwnedFileHandle> {
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = encode_wide_extended_path(path);
     // SAFETY: Opens an attribute-only handle with full sharing so sibling ADS I/O can run concurrently.
     let handle = unsafe {
         CreateFileW(

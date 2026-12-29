@@ -23,7 +23,7 @@ use crate::model::{
 };
 use crate::ops::{CancelToken, PauseFlag, UndoStack};
 use crate::portable::PortableHostClient;
-use crate::preview::load_preview;
+use crate::preview::load_preview_with_options;
 use crate::remote::{
     MemoryCredentialStore, RemoteCredentialStore, RemoteProfileStore, list_remote_snapshot,
 };
@@ -35,18 +35,23 @@ use crate::win_shell::net_probe::{
     DEFAULT_PROBE_TIMEOUT, extract_unc_host, global_net_probe, probe_smb_host,
 };
 use crate::win_shell::{
-    CustomCommandsStore, IsolatedShellHostClient, StaShellWorker, detect_onedrive_paths,
-    enumerate_known_folders, enumerate_volumes, read_reparse_target,
+    CustomCommandsStore, IsolatedShellHostClient, IsolatedThumbHostClient, IsolatedVideoHostClient,
+    StaShellWorker, detect_onedrive_paths, enumerate_known_folders, enumerate_volumes,
+    read_reparse_target,
 };
 
 use super::events::{FilesEvent, FilesWakeCallback};
 use super::ops_v3::{
     TransferQueue, create_isolated_shell_host, load_custom_commands_store, load_undo_stack,
 };
+use super::preview_ops::{create_isolated_thumb_host, create_isolated_video_host};
 use super::search_ops::{
     invalidate_dir_size_cache_for_event, load_smart_folder_store, run_global_search_checked,
 };
-use super::vfs_ops::{apply_tags_from_store, has_enclosing_vcs_repo, run_vcs_scan_for_dir};
+use super::vfs_ops::{
+    apply_tags_from_store, claim_vcs_scan_slot, create_isolated_portable_host,
+    run_claimed_vcs_scan_for_dir,
+};
 
 struct PreviewSlotState {
     pending: Option<(u64, PathBuf)>,
@@ -181,6 +186,8 @@ pub struct FilesEngine {
     pub(super) undo_store_path: Option<PathBuf>,
     pub(super) custom_commands: Arc<Mutex<CustomCommandsStore>>,
     pub(super) shell_host: Arc<IsolatedShellHostClient>,
+    pub(super) video_host: Arc<IsolatedVideoHostClient>,
+    pub(super) thumb_host: Arc<IsolatedThumbHostClient>,
     pub(super) shelf: DropShelf,
     pub(super) watcher: DebouncedDirWatcher,
     pub(super) sta_worker: Arc<StaShellWorker>,
@@ -246,10 +253,12 @@ impl FilesEngine {
         let custom_commands = Arc::new(Mutex::new(load_custom_commands_store(&data_dir)));
         let (loaded_undo, undo_path) = load_undo_stack(&data_dir);
         let shell_host = create_isolated_shell_host();
+        let video_host = create_isolated_video_host();
+        let thumb_host = create_isolated_thumb_host();
         let remote_profiles = Arc::new(Mutex::new(remote_store));
         let default_creds: Arc<dyn RemoteCredentialStore> = Arc::new(MemoryCredentialStore::new());
         let remote_credentials = Arc::new(Mutex::new(default_creds));
-        let portable_client = Arc::new(PortableHostClient::default());
+        let portable_client = create_isolated_portable_host();
         let vcs_throttle = Arc::new(Mutex::new(VcsThrottle::default()));
 
         let change_tx = event_tx.clone();
@@ -303,6 +312,8 @@ impl FilesEngine {
             undo_store_path: Some(undo_path),
             custom_commands,
             shell_host,
+            video_host,
+            thumb_host,
             shelf: DropShelf::new(),
             watcher,
             sta_worker,
@@ -591,6 +602,8 @@ impl Drop for FilesEngine {
             }
         }
         self.shell_host.shutdown();
+        self.video_host.shutdown();
+        self.thumb_host.shutdown();
         self.portable_client.shutdown();
         if let Ok(mut state) = self.preview_slot.state.lock() {
             state.shutdown = true;
@@ -719,15 +732,26 @@ fn execute_local_navigation(dir: PathBuf, ctx: &NavJobCtx) {
             }
             apply_tags_from_store(&ctx.tag_store, &mut snapshot.entries);
 
-            let vcs_entries = (!snapshot.is_network_path && has_enclosing_vcs_repo(&dir))
-                .then(|| snapshot.entries.clone());
+            let vcs_claim = (!snapshot.is_network_path)
+                .then(|| {
+                    claim_vcs_scan_slot(&dir, &ctx.vcs_throttle)
+                        .map(|repo_root| (repo_root, snapshot.entries.clone()))
+                })
+                .flatten();
 
             emit(&ctx.tx, &ctx.wake, FilesEvent::DirLoaded(snapshot));
 
-            if let Some(entries) = vcs_entries
+            if let Some((repo_root, entries)) = vcs_claim
                 && ctx.gen_counter.load(Ordering::Acquire) == ctx.generation
             {
-                run_vcs_scan_for_dir(dir, Some(entries), &ctx.vcs_throttle, &ctx.tx, &ctx.wake);
+                run_claimed_vcs_scan_for_dir(
+                    dir,
+                    repo_root,
+                    Some(entries),
+                    &ctx.vcs_throttle,
+                    &ctx.tx,
+                    &ctx.wake,
+                );
             }
         }
         Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
@@ -890,7 +914,7 @@ fn run_preview_worker(
             job
         };
 
-        let result = load_preview(&path);
+        let result = load_preview_with_options(&path, false);
         let is_still_latest = slot
             .state
             .lock()

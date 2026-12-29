@@ -8,6 +8,7 @@ use shell_ui::UiLocale;
 use shell_ui::i18n::files::files_strings;
 
 use super::compare_view::FolderCompareView;
+use super::content_photos::clamp_photo_row_height;
 use super::keyboard_nav::TypeAheadBuffer;
 use super::model::{
     DEFAULT_MILLER_COLUMN_W_DIP, FilesAction, FilesColumnPreview, FilesContextMenuState,
@@ -15,11 +16,22 @@ use super::model::{
     FilesNewTemplateItem, FilesPaneState, FilesQuickLookState, FilesSelectionAction,
     FilesShelfItem, FilesSidebarEntry, FilesSmartFolderItem, FilesSortDir, FilesSortField,
     FilesTabState, FilesTagDef, FilesToolbarMenu, FilesTransferStatus, FilesViewMode,
-    INSPECTOR_MIN_W_DIP, MAX_MILLER_COLUMN_W_DIP, MIN_MILLER_COLUMN_W_DIP, QuickLookPreviewKind,
+    INSPECTOR_MIN_W_DIP, MAX_MILLER_COLUMN_W_DIP, MIN_MILLER_COLUMN_W_DIP, PhotoEntryMeta,
+    QuickLookPreviewKind,
 };
 use super::op_toasts::{AclTakeoverBannerView, OpToastItem, UacContinuationView};
 use super::palette::FilesPaletteState;
 use super::properties_window::PropertiesModalView;
+use super::quick_look_rich::QlExifStrip;
+
+/// Minimum Grid tile width in DIPs for continuous `Ctrl+Scroll` zoom (`QL-P2-02`).
+pub const GRID_MIN_ZOOM_PX: f32 = 72.0;
+/// Default Grid tile width in DIPs.
+pub const GRID_DEFAULT_ZOOM_PX: f32 = 112.0;
+/// Maximum Grid tile width in DIPs for continuous `Ctrl+Scroll` zoom (`QL-P2-02`).
+pub const GRID_MAX_ZOOM_PX: f32 = 220.0;
+/// Default Photos Wall target row height in DIPs (`QL-P2-02`).
+pub const PHOTOS_DEFAULT_STATE_ROW_H: f32 = 180.0;
 
 /// Returns the default set of localized "New" file templates for the command bar dropdown.
 pub fn default_new_file_templates(locale: UiLocale) -> Vec<FilesNewTemplateItem> {
@@ -124,6 +136,16 @@ pub struct NanoFilesState {
     pub column_widths: Vec<f32>,
     /// Live inline Quick Look preview for the selected item in Columns view / inspector panel.
     pub inline_preview: Option<(String, QuickLookPreviewKind)>,
+    /// Live inline EXIF summary strip paired with `inline_preview` for the selected photo.
+    pub inline_exif: Option<(String, QlExifStrip)>,
+    /// True after the 250ms skeleton threshold while waiting for an inline preview decode.
+    pub inspector_loading: bool,
+    /// Continuous Grid view tile size in DIPs (`72.0..=220.0`, default `112.0`).
+    pub grid_zoom_px: f32,
+    /// Photos Wall Masonry target row height in DIPs (`96.0..=320.0`, default `180.0`).
+    pub photos_row_height: f32,
+    /// Hydrated EXIF / dimension metadata keyed by lowercase path for Photos Wall Masonry.
+    pub photo_meta: std::collections::HashMap<String, PhotoEntryMeta>,
     pub context_menu: FilesContextMenuState,
     pub dialog: FilesDialogState,
     pub inline_rename_path: Option<String>,
@@ -232,6 +254,11 @@ impl Default for NanoFilesState {
             quick_look: FilesQuickLookState::default(),
             column_widths: Vec::new(),
             inline_preview: None,
+            inline_exif: None,
+            inspector_loading: false,
+            grid_zoom_px: GRID_DEFAULT_ZOOM_PX,
+            photos_row_height: PHOTOS_DEFAULT_STATE_ROW_H,
+            photo_meta: std::collections::HashMap::new(),
             context_menu: FilesContextMenuState::default(),
             dialog: FilesDialogState::None,
             inline_rename_path: None,
@@ -441,6 +468,24 @@ impl NanoFilesState {
         }
     }
 
+    /// Updates the continuous Grid tile zoom width clamped to `72.0..=220.0`.
+    pub fn set_grid_zoom(&mut self, zoom_px: f32) -> f32 {
+        let clamped = if zoom_px.is_finite() {
+            zoom_px.clamp(GRID_MIN_ZOOM_PX, GRID_MAX_ZOOM_PX)
+        } else {
+            GRID_DEFAULT_ZOOM_PX
+        };
+        self.grid_zoom_px = clamped;
+        clamped
+    }
+
+    /// Updates the Photos Wall Masonry target row height clamped to `96.0..=320.0`.
+    pub fn set_photos_row_height(&mut self, row_h: f32) -> f32 {
+        let clamped = clamp_photo_row_height(row_h);
+        self.photos_row_height = clamped;
+        clamped
+    }
+
     /// Returns a preview model for the currently selected item in the active tab (for inspector
     /// or trailing Miller column preview), merging any live inline Quick Look preview payload.
     pub fn selected_preview(&self) -> Option<FilesColumnPreview> {
@@ -451,14 +496,26 @@ impl NanoFilesState {
                 .filter(|(p, _)| p.eq_ignore_ascii_case(path))
                 .map(|(_, kind)| kind.clone())
         };
+        let exif_for = |path: &str| -> Option<QlExifStrip> {
+            self.inline_exif
+                .as_ref()
+                .filter(|(p, _)| p.eq_ignore_ascii_case(path))
+                .map(|(_, exif)| exif.clone())
+        };
         if let Some(mut preview) = tab.column_preview.clone() {
             if preview.preview_kind.is_none() {
                 preview.preview_kind = live_for(&preview.path);
             }
+            if preview.exif.is_none() {
+                preview.exif = exif_for(&preview.path);
+            }
+            preview.loading = preview.loading || (self.inspector_loading && preview.preview_kind.is_none());
             return Some(preview);
         }
         let selected_id = tab.selected_ids.first()?;
         let entry = tab.entries.iter().find(|e| &e.id == selected_id)?;
+        let preview_kind = live_for(&entry.path);
+        let loading = self.inspector_loading && preview_kind.is_none();
         Some(FilesColumnPreview {
             title: entry.display_name.clone(),
             path: entry.path.clone(),
@@ -469,7 +526,9 @@ impl NanoFilesState {
             thumbnail: entry.thumbnail.clone(),
             detail_note: None,
             link_target: entry.link_target.clone(),
-            preview_kind: live_for(&entry.path),
+            preview_kind,
+            exif: exif_for(&entry.path),
+            loading,
         })
     }
 

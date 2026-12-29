@@ -102,6 +102,7 @@ pub struct FilesWindowController {
     pub(super) thumb_pixels: HashMap<PathBuf, (i64, Option<u64>, Pixels)>,
     pub(super) pending_pref_commits: Vec<PendingFilesPrefCommit>,
     pub(super) ops_v3: super::ops_v3::OpsV3ControllerState,
+    pub(super) preview_v4: super::preview_v4::PreviewV4State,
 }
 
 impl FilesWindowController {
@@ -182,6 +183,7 @@ impl FilesWindowController {
             thumb_pixels: HashMap::new(),
             pending_pref_commits: Vec::new(),
             ops_v3: super::ops_v3::OpsV3ControllerState::default(),
+            preview_v4: super::preview_v4::PreviewV4State::default(),
         }
     }
 
@@ -533,6 +535,7 @@ impl FilesWindowController {
         self.inline_preview_stamp = None;
         self.context_menu_target = None;
         self.reset_ops_v3_on_close();
+        self.preview_v4.reset_on_close();
         self.thumb_pixels.clear();
         clear_archive_index_cache();
         for pane in &mut self.panes {
@@ -564,6 +567,9 @@ impl FilesWindowController {
             state.group_hover = None;
             state.quick_look = FilesQuickLookState::default();
             state.inline_preview = None;
+            state.inline_exif = None;
+            state.inspector_loading = false;
+            state.photo_meta.clear();
             state.recent_files.clear();
             state.transfers.clear();
             state.op_toasts.clear();

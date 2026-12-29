@@ -340,9 +340,10 @@ fn build_batch_rename_footer(
             MacButton::new(s.dlg_cancel)
                 .key("nanofiles-br-cancel")
                 .cancel_button(true)
-                .on_press(|st: &mut NanoFilesState| {
+                .on_press_tx(|st: &mut NanoFilesState, tx: &mut Tx| {
                     st.dialog = FilesDialogState::None;
                     st.dispatch(FilesAction::Dialog(FilesDialogAction::Cancel));
+                    tx.focus("nanofiles-root", false);
                 })
                 .build(theme),
         )
@@ -352,7 +353,7 @@ fn build_batch_rename_footer(
                 .role(ButtonRole::Prominent)
                 .default_button(true)
                 .disabled(disabled)
-                .on_press(move |st: &mut NanoFilesState| {
+                .on_press_tx(move |st: &mut NanoFilesState, tx: &mut Tx| {
                     recompute_batch_rename_preview(st);
                     if let FilesDialogState::BatchRename {
                         prefix,
@@ -388,6 +389,7 @@ fn build_batch_rename_footer(
                         });
                         st.dialog = FilesDialogState::None;
                         st.dispatch(action);
+                        tx.focus("nanofiles-root", false);
                     }
                 })
                 .build(theme),
@@ -722,9 +724,10 @@ fn build_new_folder_sheet(
             MacButton::new(s.dlg_cancel)
                 .key("nanofiles-nf-cancel")
                 .cancel_button(true)
-                .on_press(|st: &mut NanoFilesState| {
+                .on_press_tx(|st: &mut NanoFilesState, tx: &mut Tx| {
                     st.dialog = FilesDialogState::None;
                     st.dispatch(FilesAction::Dialog(FilesDialogAction::Cancel));
+                    tx.focus("nanofiles-root", false);
                 })
                 .build(theme),
         )
@@ -733,8 +736,8 @@ fn build_new_folder_sheet(
                 .key("nanofiles-nf-create")
                 .role(ButtonRole::Prominent)
                 .default_button(true)
-                .on_press(move |st: &mut NanoFilesState| {
-                    submit_rename_or_new_folder(st, pane, None);
+                .on_press_tx(move |st: &mut NanoFilesState, tx: &mut Tx| {
+                    submit_rename_or_new_folder(st, pane, Some(tx));
                 })
                 .build(theme),
         );
@@ -837,9 +840,10 @@ fn build_add_sidebar_group_sheet(
             MacButton::new(s.dlg_cancel)
                 .key("nanofiles-sg-cancel")
                 .cancel_button(true)
-                .on_press(|st: &mut NanoFilesState| {
+                .on_press_tx(|st: &mut NanoFilesState, tx: &mut Tx| {
                     st.dialog = FilesDialogState::None;
                     st.dispatch(FilesAction::Dialog(FilesDialogAction::Cancel));
+                    tx.focus("nanofiles-root", false);
                 })
                 .build(theme),
         )
@@ -848,7 +852,7 @@ fn build_add_sidebar_group_sheet(
                 .key("nanofiles-sg-create")
                 .role(ButtonRole::Prominent)
                 .default_button(true)
-                .on_press(|st: &mut NanoFilesState| {
+                .on_press_tx(|st: &mut NanoFilesState, tx: &mut Tx| {
                     let name = st.sidebar_group_edit.text.trim().to_owned();
                     let final_name = if name.is_empty() {
                         files_strings(st.locale).dlg_add_group_placeholder.to_owned()
@@ -856,12 +860,13 @@ fn build_add_sidebar_group_sheet(
                         name
                     };
                     if let FilesDialogState::AddSidebarGroup { paths, .. } = std::mem::take(&mut st.dialog) {
-                    st.dispatch(if paths.is_empty() {
-                        FilesAction::Nav(FilesNavAction::AddSidebarGroup(final_name))
-                    } else {
-                        FilesAction::Nav(FilesNavAction::CreatePinnedGroup { name: final_name, paths })
-                    });
-                }
+                        st.dispatch(if paths.is_empty() {
+                            FilesAction::Nav(FilesNavAction::AddSidebarGroup(final_name))
+                        } else {
+                            FilesAction::Nav(FilesNavAction::CreatePinnedGroup { name: final_name, paths })
+                        });
+                        tx.focus("nanofiles-root", false);
+                    }
                 })
                 .build(theme),
         );

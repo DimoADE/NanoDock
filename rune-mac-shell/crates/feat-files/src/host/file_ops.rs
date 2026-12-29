@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Weak};
 
-use shell_files::{BatchRenameRule, ConflictPolicy};
+use shell_files::BatchRenameRule;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, IsWindow};
@@ -157,16 +157,25 @@ impl FilesWindowController {
             if self.try_rename_in_active_archive(pane, raw_path, trimmed) {
                 return;
             }
-            if let Some(eng) = self.engine.as_mut()
-                && let Ok(target) = eng.rename_item(Path::new(raw_path), trimmed)
-            {
-                eng.notify_paths_moved_for_tags(&[(PathBuf::from(raw_path), target.clone())]);
-                if eng.shelf_mut().remove(Path::new(raw_path)) {
-                    eng.shelf_mut().add_path(target);
-                    state.shelf_items = eng.shelf().items().iter().map(map_shelf_item).collect();
-                    self.push_shelf_to_shared_hub();
+            if let Some(eng) = self.engine.as_mut() {
+                match eng.rename_item(Path::new(raw_path), trimmed) {
+                    Ok(target) => {
+                        eng.notify_paths_moved_for_tags(&[(
+                            PathBuf::from(raw_path),
+                            target.clone(),
+                        )]);
+                        if eng.shelf_mut().remove(Path::new(raw_path)) {
+                            eng.shelf_mut().add_path(target);
+                            state.shelf_items =
+                                eng.shelf().items().iter().map(map_shelf_item).collect();
+                            self.push_shelf_to_shared_hub();
+                        }
+                        self.reload_active_pane(pane);
+                    }
+                    Err(err) => {
+                        self.push_action_error_toast("rename", &err.to_string(), state);
+                    }
                 }
-                self.reload_active_pane(pane);
             }
         }
     }
@@ -208,15 +217,23 @@ impl FilesWindowController {
                 self.request_delete(self.selected_paths_in(pane), permanent, state);
             }
             FilesFileOpAction::Undo => {
-                if let Some(eng) = self.engine.as_ref() {
-                    let _ = eng.undo();
-                    self.reload_active_pane(self.active_pane);
+                let res = self.engine.as_ref().map(|eng| eng.undo());
+                match res {
+                    Some(Ok(Some(_))) => self.reload_active_pane(self.active_pane),
+                    Some(Ok(None)) | None => {}
+                    Some(Err(err)) => {
+                        self.push_action_error_toast("undo", &err.to_string(), state);
+                    }
                 }
             }
             FilesFileOpAction::Redo => {
-                if let Some(eng) = self.engine.as_ref() {
-                    let _ = eng.redo();
-                    self.reload_active_pane(self.active_pane);
+                let res = self.engine.as_ref().map(|eng| eng.redo());
+                match res {
+                    Some(Ok(Some(_))) => self.reload_active_pane(self.active_pane),
+                    Some(Ok(None)) | None => {}
+                    Some(Err(err)) => {
+                        self.push_action_error_toast("redo", &err.to_string(), state);
+                    }
                 }
             }
             FilesFileOpAction::OpenBatchRename(pane) => {
@@ -261,18 +278,28 @@ impl FilesWindowController {
                 state.sync_dialog_edits();
             }
             FilesFileOpAction::SubmitNewFolder(pane, name) => {
-                if let (Some(dir), Some(eng)) = (self.active_local_dir(pane), self.engine.as_ref())
-                    && let Ok(created) = eng.create_directory(&dir, name.trim())
-                {
-                    self.pending_select = Some(PendingSelect::single(created));
-                    self.reload_active_pane(pane);
+                if let Some(dir) = self.active_local_dir(pane) {
+                    let res = self
+                        .engine
+                        .as_ref()
+                        .map(|eng| eng.create_directory(&dir, name.trim()));
+                    match res {
+                        Some(Ok(created)) => {
+                            self.pending_select = Some(PendingSelect::single(created));
+                            self.reload_active_pane(pane);
+                        }
+                        Some(Err(err)) => {
+                            self.push_action_error_toast("new_folder", &err.to_string(), state);
+                        }
+                        None => {}
+                    }
                 }
             }
             FilesFileOpAction::CreateNewFile {
                 pane,
                 label,
                 extension,
-            } => self.create_new_file_in_pane(pane, &label, &extension),
+            } => self.create_new_file_in_pane(pane, &label, &extension, state),
             FilesFileOpAction::MoveSelectedToDir(pane) => {
                 self.move_selected_to_dir(pane, self_weak);
             }
@@ -322,34 +349,29 @@ impl FilesWindowController {
                         });
                 }
             }
-            FilesFileOpAction::ShowProperties(paths) => {
-                if let (Some(first), Some(sta)) = (paths.first().cloned(), self.sta_shell.clone()) {
-                    let target = PathBuf::from(first);
-                    if !self.is_path_os_shell_safe(&target) {
-                        return;
-                    }
-                    let _ = std::thread::Builder::new()
-                        .name("nanofiles-properties".into())
-                        .spawn(move || {
-                            let _ = sta.show_properties(target);
-                        });
-                }
-            }
             FilesFileOpAction::OpenWith(path) => {
+                let target = PathBuf::from(path);
+                if !self.is_path_os_shell_safe(&target) {
+                    return;
+                }
                 if let Some(sta) = self.sta_shell.clone() {
                     let _ = std::thread::Builder::new()
                         .name("nanofiles-open-with".into())
                         .spawn(move || {
-                            let _ = sta.open_with_dialog(PathBuf::from(path));
+                            let _ = sta.open_with_dialog(target);
                         });
                 }
             }
             FilesFileOpAction::OpenWithApp { path, app_id } => {
+                let target = PathBuf::from(path);
+                if !self.is_path_os_shell_safe(&target) {
+                    return;
+                }
                 if let Some(sta) = self.sta_shell.clone() {
                     let _ = std::thread::Builder::new()
                         .name("nanofiles-open-with-app".into())
                         .spawn(move || {
-                            let _ = sta.open_with_app(PathBuf::from(path), app_id);
+                            let _ = sta.open_with_app(target, app_id);
                         });
                 }
             }
@@ -455,12 +477,12 @@ impl FilesWindowController {
             };
             (plan.sources, plan.destination)
         };
-        self.start_transfer(
+        self.start_transfer_with_conflict_check(
             plan_sources,
             plan_dest,
             is_move,
-            ConflictPolicy::KeepBoth,
-            Some(state),
+            false,
+            state,
             self_weak,
         );
     }
@@ -637,22 +659,30 @@ impl FilesWindowController {
         );
     }
 
-    fn create_new_file_in_pane(&mut self, pane_idx: usize, label: &str, extension: &str) {
+    fn create_new_file_in_pane(
+        &mut self,
+        pane_idx: usize,
+        label: &str,
+        extension: &str,
+        state: &mut NanoFilesState,
+    ) {
         let pane = pane_idx.min(self.panes.len() - 1);
         let Some(dest_dir) = self.active_local_dir(pane) else {
             return;
         };
-        let Some(eng) = self.engine.as_ref() else {
-            return;
-        };
-        match eng.create_new_file(dest_dir, label.to_owned(), extension.to_owned()) {
-            Ok(created) => {
+        let res = self
+            .engine
+            .as_ref()
+            .map(|eng| eng.create_new_file(dest_dir, label.to_owned(), extension.to_owned()));
+        match res {
+            Some(Ok(created)) => {
                 self.pending_select = Some(PendingSelect::single(created));
                 self.reload_active_pane(pane);
             }
-            Err(err) => {
-                eprintln!("[feat-files] NanoFiles create_new_file failed: {err}");
+            Some(Err(err)) => {
+                self.push_action_error_toast("new_file", &err.to_string(), state);
             }
+            None => {}
         }
     }
 
@@ -670,6 +700,7 @@ impl FilesWindowController {
         let title = shell_ui::i18n::files::files_strings(self.locale)
             .cmd_move
             .to_owned();
+        let handle = self.handle.clone();
         let weak = Weak::clone(self_weak);
         let _ = std::thread::Builder::new()
             .name("nanofiles-move-picker".into())
@@ -680,18 +711,15 @@ impl FilesWindowController {
                 if current_dir.as_deref() == Some(dest_dir.as_path()) {
                     return;
                 }
-                if let Some(arc) = weak.upgrade()
-                    && let Ok(mut ctrl) = arc.lock()
-                {
-                    ctrl.start_transfer(
-                        sources,
-                        dest_dir,
-                        true,
-                        ConflictPolicy::KeepBoth,
-                        None,
-                        &weak,
-                    );
-                }
+                handle.update(move |st, _| {
+                    if let Some(arc) = weak.upgrade()
+                        && let Ok(mut ctrl) = arc.lock()
+                    {
+                        ctrl.start_transfer_with_conflict_check(
+                            sources, dest_dir, true, false, st, &weak,
+                        );
+                    }
+                });
             });
     }
 

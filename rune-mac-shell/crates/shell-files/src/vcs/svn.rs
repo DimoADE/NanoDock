@@ -1,6 +1,6 @@
 //! Zero-external-CLI Subversion (`.svn/wc.db`) status reader powered by dynamically loaded
-//! Windows system `winsqlite3.dll` (`LoadLibraryW` + `GetProcAddress`, zero `#[link]`, zero
-//! `svn.exe` spawning).
+//! Windows system `winsqlite3.dll` (`LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32)` +
+//! `GetProcAddress`, zero `#[link]`, zero `svn.exe` spawning).
 //!
 //! Read-only safety:
 //! - Only opens existing `.svn/wc.db` files on safe non-UNC local paths.
@@ -15,10 +15,13 @@ use std::ptr;
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::core::{PCSTR, PCWSTR};
 
 use crate::model::{FileEntry, VcsFileStatus, VcsKind, VcsRepoSummary};
+use crate::win_shell::is_online_only_path;
 
 use super::git::{VcsDirectoryStatus, is_unsafe_vcs_path};
 
@@ -82,8 +85,15 @@ fn load_winsqlite() -> Option<&'static WinSqliteHandle> {
     WINSQLITE_ONCE
         .get_or_init(|| {
             let dll_name: Vec<u16> = "winsqlite3.dll\0".encode_utf16().collect();
-            // SAFETY: `dll_name` is a NUL-terminated UTF-16 system DLL name.
-            let module = unsafe { LoadLibraryW(PCWSTR(dll_name.as_ptr())) }.ok()?;
+            // SAFETY: `dll_name` is a NUL-terminated UTF-16 system DLL name loaded strictly from System32.
+            let module = unsafe {
+                LoadLibraryExW(
+                    PCWSTR(dll_name.as_ptr()),
+                    None,
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            }
+            .ok()?;
             let api = load_symbols(module);
             if api.is_none() {
                 unsafe {
@@ -170,6 +180,9 @@ struct SvnNodeRow {
 #[must_use]
 pub fn query_svn_directory_status(dir: &Path, entries: &[FileEntry]) -> Option<VcsDirectoryStatus> {
     let (wc_root, wc_db) = find_svn_root(dir)?;
+    if is_online_only_path(&wc_db) {
+        return None;
+    }
     let api = load_winsqlite()?;
     let c_path = CString::new(wc_db.to_string_lossy().as_bytes()).ok()?;
 

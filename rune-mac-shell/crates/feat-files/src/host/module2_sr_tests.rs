@@ -152,6 +152,33 @@ fn directory_search_adapter_forwards_all_options_global_and_child_dir_sizes() {
     assert_eq!(sizes[0].file_count, 14);
     assert_eq!(sizes[0].dir_count, 2);
     assert!(!sizes[0].cancelled);
+
+    // Metadata-aware search preserves `is_similar_fallback` from `DirectorySearchHit` (`SR-P1-03`).
+    let similar_svc = Arc::new(MockDirectorySearchService {
+        ready: true,
+        recorded_reqs: Mutex::new(Vec::new()),
+        hits: vec![DirectorySearchHit {
+            path: r"C:\Work\reprot_2026.pdf".into(),
+            name: "reprot_2026.pdf".into(),
+            is_dir: false,
+            size_bytes: 1024,
+            modified_unix_secs: Some(1_767_000_000),
+            match_spans: vec![DirectorySearchMatchSpan { start: 0, end: 6 }],
+            is_similar_fallback: true,
+        }],
+        child_sizes: Vec::new(),
+    });
+    let similar_adapter = DirectorySearchServiceAdapter::new(similar_svc);
+    let dir_meta = similar_adapter
+        .search_directory_with_meta(Path::new(r"C:\Work"), "report", &opts, 50)
+        .expect("dir meta hits");
+    assert!(dir_meta.is_similar_fallback);
+    assert_eq!(dir_meta.entries.len(), 1);
+    let global_meta = similar_adapter
+        .search_global_with_meta("report", &opts, 50)
+        .expect("global meta hits");
+    assert!(global_meta.is_similar_fallback);
+    assert_eq!(global_meta.entries.len(), 1);
 }
 
 #[test]

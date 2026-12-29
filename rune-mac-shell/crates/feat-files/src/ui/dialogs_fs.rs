@@ -48,10 +48,11 @@ pub(super) fn build_archive_password_sheet(
             MacButton::new(s.dlg_cancel)
                 .key("nanofiles-arc-pwd-cancel")
                 .cancel_button(true)
-                .on_press(|st: &mut NanoFilesState| {
+                .on_press_tx(|st: &mut NanoFilesState, tx: &mut Tx| {
                     st.dialog = FilesDialogState::None;
                     st.archive_password_edit = TextEdit::default();
                     st.dispatch(FilesAction::Dialog(FilesDialogAction::Cancel));
+                    tx.focus("nanofiles-root", false);
                 })
                 .build(theme),
         )
@@ -60,8 +61,8 @@ pub(super) fn build_archive_password_sheet(
                 .key("nanofiles-arc-pwd-submit")
                 .role(ButtonRole::Prominent)
                 .default_button(true)
-                .on_press(move |st: &mut NanoFilesState| {
-                    submit_archive_password(st, pane, &arc_submit, &inner_submit, None);
+                .on_press_tx(move |st: &mut NanoFilesState, tx: &mut Tx| {
+                    submit_archive_password(st, pane, &arc_submit, &inner_submit, Some(tx));
                 })
                 .build(theme),
         );
@@ -258,10 +259,11 @@ pub(super) fn build_add_remote_connection_sheet(
             MacButton::new(s.dlg_cancel)
                 .key("nf-remote-cancel")
                 .cancel_button(true)
-                .on_press(|st: &mut NanoFilesState| {
+                .on_press_tx(|st: &mut NanoFilesState, tx: &mut Tx| {
                     st.dialog = FilesDialogState::None;
                     st.remote_password_edit = TextEdit::default();
                     st.dispatch(FilesAction::Dialog(FilesDialogAction::Cancel));
+                    tx.focus("nanofiles-root", false);
                 })
                 .build(theme),
         )
@@ -270,8 +272,8 @@ pub(super) fn build_add_remote_connection_sheet(
                 .key("nf-remote-connect")
                 .role(ButtonRole::Prominent)
                 .default_button(true)
-                .on_press(move |st: &mut NanoFilesState| {
-                    submit_remote_connection(st, protocol, allow_insecure_plaintext);
+                .on_press_tx(move |st: &mut NanoFilesState, tx: &mut Tx| {
+                    submit_remote_connection(st, protocol, allow_insecure_plaintext, Some(tx));
                 })
                 .build(theme),
         );
@@ -360,6 +362,7 @@ fn submit_remote_connection(
     st: &mut NanoFilesState,
     protocol: FilesRemoteProtocol,
     allow_insecure_plaintext: bool,
+    tx: Option<&mut Tx>,
 ) {
     let host = st.remote_host_edit.text.trim().to_owned();
     if host.is_empty() {
@@ -395,6 +398,9 @@ fn submit_remote_connection(
         root_path,
         allow_insecure_plaintext,
     }));
+    if let Some(tx) = tx {
+        tx.focus("nanofiles-root", false);
+    }
 }
 
 /// Builds the Create Symbolic Link sheet (`FS-P1-04`).
@@ -431,9 +437,10 @@ pub(super) fn build_create_symlink_sheet(
             MacButton::new(s.dlg_cancel)
                 .key("nf-symlink-cancel")
                 .cancel_button(true)
-                .on_press(|st: &mut NanoFilesState| {
+                .on_press_tx(|st: &mut NanoFilesState, tx: &mut Tx| {
                     st.dialog = FilesDialogState::None;
                     st.dispatch(FilesAction::Dialog(FilesDialogAction::Cancel));
+                    tx.focus("nanofiles-root", false);
                 })
                 .build(theme),
         )
@@ -442,7 +449,7 @@ pub(super) fn build_create_symlink_sheet(
                 .key("nf-symlink-create")
                 .role(ButtonRole::Prominent)
                 .default_button(true)
-                .on_press(move |st: &mut NanoFilesState| {
+                .on_press_tx(move |st: &mut NanoFilesState, tx: &mut Tx| {
                     let link_name = st.symlink_name_edit.text.trim().to_owned();
                     let target_path = st.symlink_target_edit.text.trim().to_owned();
                     if link_name.is_empty() || target_path.is_empty() {
@@ -456,6 +463,7 @@ pub(super) fn build_create_symlink_sheet(
                         target_path,
                         is_dir,
                     }));
+                    tx.focus("nanofiles-root", false);
                 })
                 .build(theme),
         );
@@ -557,9 +565,10 @@ pub(super) fn build_save_smart_folder_sheet(
             MacButton::new(s.dlg_cancel)
                 .key("nanofiles-smart-cancel")
                 .cancel_button(true)
-                .on_press(|st: &mut NanoFilesState| {
+                .on_press_tx(|st: &mut NanoFilesState, tx: &mut Tx| {
                     st.dialog = FilesDialogState::None;
                     st.dispatch(FilesAction::Dialog(FilesDialogAction::Cancel));
+                    tx.focus("nanofiles-root", false);
                 })
                 .build(theme),
         )
@@ -568,8 +577,8 @@ pub(super) fn build_save_smart_folder_sheet(
                 .key("nanofiles-smart-submit")
                 .role(ButtonRole::Prominent)
                 .default_button(true)
-                .on_press(|st: &mut NanoFilesState| {
-                    submit_save_smart_folder(st, None);
+                .on_press_tx(|st: &mut NanoFilesState, tx: &mut Tx| {
+                    submit_save_smart_folder(st, Some(tx));
                 })
                 .build(theme),
         );

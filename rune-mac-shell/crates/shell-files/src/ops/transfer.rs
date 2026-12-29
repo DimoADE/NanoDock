@@ -184,6 +184,7 @@ pub fn copy_items_with_options<F: FnMut(TransferProgress)>(
     speed.record(0);
     let mut journal = CopyJournal::default();
     let mut created_paths = Vec::with_capacity(sources.len());
+    let mut first_access_denied: Option<io::Error> = None;
 
     for src in sources {
         if wait_if_paused_with_progress(&options.pause, cancel, &mut speed, &mut progress, &mut on_progress) {
@@ -212,6 +213,13 @@ pub fn copy_items_with_options<F: FnMut(TransferProgress)>(
             copy_file_stream(src, &dest, &mut ctx, &mut on_progress, Some(&mut journal))
         };
         if let Err(err) = res {
+            if is_access_denied_error(&err) {
+                record_item_failure(&mut progress, src, &err);
+                if first_access_denied.is_none() {
+                    first_access_denied = Some(err);
+                }
+                continue;
+            }
             return fail_or_cancel_transfer(src, err, &mut progress, created_paths, &mut on_progress);
         }
         created_paths.push(dest.clone());
@@ -224,6 +232,12 @@ pub fn copy_items_with_options<F: FnMut(TransferProgress)>(
     speed.apply_to_progress(&mut progress);
     progress.created_paths = created_paths;
     progress.finished = true;
+    if let Some(err) = first_access_denied {
+        progress.failed_or_skipped = true;
+        progress.error = Some(err.to_string());
+        on_progress(progress);
+        return Err(err);
+    }
     on_progress(progress);
     Ok(UndoRecord::Copy {
         created: journal.created_top_level,
@@ -273,6 +287,7 @@ pub fn move_items_with_options<F: FnMut(TransferProgress)>(
     let mut pairs = Vec::with_capacity(sources.len());
     let mut created_paths = Vec::with_capacity(sources.len());
     let mut overwritten = Vec::new();
+    let mut first_access_denied: Option<io::Error> = None;
 
     for src in sources {
         if wait_if_paused_with_progress(&options.pause, cancel, &mut speed, &mut progress, &mut on_progress) {
@@ -310,6 +325,13 @@ pub fn move_items_with_options<F: FnMut(TransferProgress)>(
         ) {
             Ok(Some(backup)) => overwritten.push(backup),
             Ok(None) => {}
+            Err(err) if is_access_denied_error(&err) => {
+                record_item_failure(&mut progress, src, &err);
+                if first_access_denied.is_none() {
+                    first_access_denied = Some(err);
+                }
+                continue;
+            }
             Err(err) => {
                 return fail_or_cancel_transfer(src, err, &mut progress, created_paths, &mut on_progress);
             }
@@ -322,6 +344,12 @@ pub fn move_items_with_options<F: FnMut(TransferProgress)>(
     speed.apply_to_progress(&mut progress);
     progress.created_paths = created_paths;
     progress.finished = true;
+    if let Some(err) = first_access_denied {
+        progress.failed_or_skipped = true;
+        progress.error = Some(err.to_string());
+        on_progress(progress);
+        return Err(err);
+    }
     on_progress(progress);
     Ok(UndoRecord::Move { pairs, overwritten })
 }

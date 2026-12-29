@@ -30,9 +30,9 @@ pub fn build_toolbar(state: &NanoFilesState, theme: &MacTheme, colors: &FilesCol
         .role("toolbar")
         .w_full()
         .h(NANOFILES_TOOLBAR_HEIGHT_DIP)
-        .pl(12.0)
-        .pr(12.0)
-        .gap(10.0)
+        .pl(10.0)
+        .pr(10.0)
+        .gap(6.0)
         .center_y()
         .window_drag()
         .child(nav_group)
@@ -267,6 +267,42 @@ fn build_path_bar(
         );
     }
 
+    append_path_bar_badges(
+        pill,
+        tab.and_then(|t| t.vcs_branch.as_deref()),
+        is_archive,
+        s,
+        theme,
+        colors,
+    )
+}
+
+fn append_path_bar_badges(
+    mut pill: El,
+    vcs_branch: Option<&str>,
+    is_archive: bool,
+    s: &FilesStrings,
+    theme: &MacTheme,
+    colors: &FilesColors,
+) -> El {
+    if let Some(branch) = vcs_branch.filter(|b| !b.is_empty()) {
+        pill = pill.child(
+            row()
+                .key("nanofiles-tb-vcs-branch")
+                .h(18.0)
+                .px(6.0)
+                .radius(9.0)
+                .fill(colors.status_pill_bg)
+                .center()
+                .child(
+                    text(branch)
+                        .font(TextStyle::new(10.5, 600.0))
+                        .color(theme.accent_color())
+                        .truncate(),
+                ),
+        );
+    }
+
     if is_archive {
         pill = pill.child(
             row()
@@ -358,7 +394,10 @@ fn path_editor(
 }
 
 pub(super) fn capsule(group: MacToolbarGroup, theme: &MacTheme) -> El {
-    let (surface, stroke) = if theme.dark {
+    let (surface, stroke) = if theme.reduce_transparency {
+        let rt = shell_ui::colors::files_colors(theme.dark, true);
+        (rt.path_bar_bg, rt.path_bar_border)
+    } else if theme.dark {
         (
             rune::Color::WHITE.alpha(0.08),
             rune::Color::WHITE.alpha(0.17),
@@ -390,7 +429,7 @@ fn build_trailing_controls(
 ) -> El {
     let mut group = row()
         .key("nanofiles-tb-trailing")
-        .gap(6.0)
+        .gap(4.0)
         .center_y()
         .no_window_drag();
     let single = |button| capsule(MacToolbarGroup::new().item(button), theme);
@@ -430,6 +469,12 @@ fn build_trailing_controls(
             s.view_columns,
             FilesViewMode::Columns,
         ),
+        (
+            "nanofiles-tb-view-photos",
+            &MacIcon::PHOTO,
+            s.view_photos,
+            FilesViewMode::Photos,
+        ),
     ] {
         views = views.item(
             mac_toolbar_glass_button(
@@ -447,6 +492,18 @@ fn build_trailing_controls(
             .help(label),
         );
     }
+    let inspector_btn = mac_toolbar_glass_button(
+        "nanofiles-tb-inspector",
+        &MacIcon::SIDEBAR_RIGHT,
+        s.inspector_toggle,
+        state.inspector_visible,
+        |st: &mut NanoFilesState, _| {
+            st.dismiss_popups();
+            st.dispatch(FilesAction::View(FilesViewAction::ToggleInspectorPreview));
+        },
+        theme,
+    )
+    .help(s.inspector_toggle);
     let more = mac_toolbar_glass_button(
         "nanofiles-tb-more",
         &MORE_ICON,
@@ -462,9 +519,14 @@ fn build_trailing_controls(
         theme,
     )
     .help(s.bottom_more);
+    let util_group = MacToolbarGroup::new()
+        .key("nanofiles-tb-util-group")
+        .item(inspector_btn)
+        .separator()
+        .item(more);
     group
         .child(capsule(views, theme))
-        .child(single(more))
+        .child(capsule(util_group, theme))
 }
 
 fn toolbar_nav_btn(

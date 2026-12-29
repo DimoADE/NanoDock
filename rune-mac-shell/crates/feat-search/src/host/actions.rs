@@ -122,8 +122,12 @@ pub fn trash_result_path(path: PathBuf, on_done: impl FnOnce(bool) + Send + 'sta
 }
 
 /// Loads up to 16 KiB of UTF-8 text preview for Quick Look / right inspector without blocking UI.
+///
+/// Skips UNC / network paths and online-only cloud placeholders (`FILE_ATTRIBUTE_OFFLINE` /
+/// `RECALL_ON_OPEN` / `RECALL_ON_DATA_ACCESS`) before opening the file so Quick Look never blocks
+/// on dead SMB shares or hydrates OneDrive placeholders (`FS-P0-04`).
 pub fn load_quicklook_text(path: &Path, is_dir: bool) -> Option<String> {
-    if is_dir {
+    if is_dir || shell_files::fs_listing::is_network_path(path) {
         return None;
     }
     let ext = path
@@ -167,6 +171,9 @@ pub fn load_quicklook_text(path: &Path, is_dir: bool) -> Option<String> {
             | "iss"
     );
     if !is_text {
+        return None;
+    }
+    if shell_files::win_shell::cloud::is_online_only_path(path) {
         return None;
     }
     let mut file = File::open(path).ok()?;
@@ -232,6 +239,15 @@ mod tests {
         assert_eq!(
             resolve_reveal_target(Path::new(r"C:\"), true),
             (PathBuf::from(r"C:\"), None)
+        );
+    }
+
+    #[test]
+    fn load_quicklook_text_skips_unc_paths_without_io() {
+        assert!(load_quicklook_text(Path::new(r"\\dead-smb-host\share\notes.txt"), false).is_none());
+        assert!(
+            load_quicklook_text(Path::new(r"\\?\UNC\dead-smb-host\share\notes.md"), false)
+                .is_none()
         );
     }
 }

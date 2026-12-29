@@ -10,10 +10,8 @@ use nano_config::NanoFilesPreferences;
 use nano_i18n::UiLocale;
 use rune::Pixels;
 use shell_files::fs_listing::{build_expanded_tree, list_directory};
-use shell_files::{BrowseLocation, DirSnapshot, FileEntry, FilesEvent, PreviewContent};
-use shell_win32::{
-    FileIconLookup, FileIconRequest, decode_photo_file_rgba, is_thumbnail_image_extension,
-};
+use shell_files::{BrowseLocation, DirSnapshot, FileEntry, FilesEvent};
+use shell_win32::FileIconRequest;
 
 use crate::ui::{
     FilesEntryItem, FilesFilter, FilesNewTemplateItem, FilesPaneState, FilesShelfItem,
@@ -23,19 +21,15 @@ use crate::ui::{
 
 use super::controller::FilesWindowController;
 use super::fs_v2::map_tag_defs;
-use super::search_v2::map_smart_folder_defs;
 use super::mapping::{
-    build_breadcrumbs, format_file_size, format_status_text, map_file_entry, map_preview_content,
-    map_shelf_item, tab_title_for_location,
+    build_breadcrumbs, format_file_size, format_status_text, map_file_entry, map_shelf_item,
+    tab_title_for_location,
 };
+use super::preview_v4_map::ViewportThumbParams;
 use super::routing::{map_new_file_templates, to_engine_sort};
+use super::search_v2::map_smart_folder_defs;
 use super::transfer_sync::PendingSelectOutcome;
 use super::workspace::{TabMeta, normalize_win_path_key};
-
-const THUMB_TARGET_LIST_PX: u32 = 48;
-const THUMB_TARGET_GRID_PX: u32 = 128;
-const THUMB_PREFETCH_LIMIT: usize = 64;
-const MAX_UI_THUMB_PIXELS: usize = 256;
 
 pub(super) struct UiSyncSnapshot {
     locale: UiLocale,
@@ -120,7 +114,9 @@ impl FilesWindowController {
                 } => {
                     self.record_dir_load_error(generation, location, error, state);
                 }
-                FilesEvent::SearchError { .. } => self.handle_search_error_v2(state),
+                FilesEvent::SearchError { error, .. } => {
+                    self.handle_search_error_v2(&error, state);
+                }
                 FilesEvent::DirectoryChanged(dir) => changed_dirs.push(dir),
                 FilesEvent::FolderSizeComputed(res) => {
                     self.apply_folder_size(&res.path, res.total_bytes, state);
@@ -130,7 +126,7 @@ impl FilesWindowController {
                     path,
                     content,
                 } => {
-                    self.apply_preview_ready(request_id, path, content, state, self_weak);
+                    self.apply_preview_ready_v4(request_id, path, content, state, self_weak);
                 }
                 FilesEvent::PreviewError {
                     request_id, error, ..
@@ -139,8 +135,17 @@ impl FilesWindowController {
                         state.quick_look.preview_kind = QuickLookPreviewKind::Meta { detail: error };
                     }
                     if request_id == self.inline_preview_request_id {
+                        self.preview_v4.inline_preview_pending = false;
+                        state.inspector_loading = false;
                         state.inline_preview = None;
                     }
+                }
+                ev @ (FilesEvent::TextChunkReady { .. }
+                | FilesEvent::PdfPageReady { .. }
+                | FilesEvent::PhotoMetadataBatchReady { .. }
+                | FilesEvent::VideoFrameReady { .. }
+                | FilesEvent::ArchiveEntryPreviewReady { .. }) => {
+                    self.handle_preview_v4_event(ev, state, self_weak);
                 }
                 FilesEvent::TransferUpdated(progress) => {
                     let outcome = self.handle_transfer_updated_v3(progress, state);
@@ -271,11 +276,7 @@ impl FilesWindowController {
                 }
                 if tab.search.active && !changed_keys.is_empty() {
                     tab.search.needs_rerun = true;
-                } else if tab
-                    .location
-                    .local_path()
-                    .is_some_and(|p| changed_keys.contains(&normalize_win_path_key(p)))
-                {
+                } else if location_affected_by_changed_dirs(&tab.location, &changed_keys) {
                     tab.listing_stale = true;
                 }
             }
@@ -292,20 +293,27 @@ impl FilesWindowController {
                 .current()
                 .and_then(|t| t.location.local_path())
                 .map(normalize_win_path_key);
-            let active_matches = active_local_key.as_ref().is_some_and(|key| {
-                changed_keys.contains(key)
-                    || (state.search_active
-                        && changed_keys.iter().any(|changed| {
-                            changed == key
-                                || if key.ends_with('\\') {
-                                    changed.starts_with(key.as_str())
-                                } else {
-                                    changed
-                                        .strip_prefix(key.as_str())
-                                        .is_some_and(|rest| rest.starts_with('\\'))
-                                }
-                        }))
-            });
+            let active_archive_matches = self.panes[pane_idx]
+                .current()
+                .is_some_and(|t| {
+                    matches!(&t.location, BrowseLocation::Archive(_))
+                        && location_affected_by_changed_dirs(&t.location, &changed_keys)
+                });
+            let active_matches = active_archive_matches
+                || active_local_key.as_ref().is_some_and(|key| {
+                    changed_keys.contains(key)
+                        || (state.search_active
+                            && changed_keys.iter().any(|changed| {
+                                changed == key
+                                    || if key.ends_with('\\') {
+                                        changed.starts_with(key.as_str())
+                                    } else {
+                                        changed
+                                            .strip_prefix(key.as_str())
+                                            .is_some_and(|rest| rest.starts_with('\\'))
+                                    }
+                            }))
+                });
 
             if (force_active_reload && pane_idx == self.active_pane) || active_matches {
                 if state.search_active && !state.search_query.trim().is_empty() {
@@ -523,9 +531,22 @@ impl FilesWindowController {
             self.sync_pane_tab_into_ui(pane_idx, tab_idx, state);
             return;
         }
+        if !is_search
+            && self.view_mode == FilesViewMode::Columns
+            && let Some(tab) = self.panes[pane_idx].tabs.get(tab_idx)
+            && let BrowseLocation::Local(dir) = &tab.location
+            && !dir.as_os_str().is_empty()
+        {
+            let dir_buf = dir.clone();
+            let raw_copy = tab.raw_entries.clone();
+            self.record_miller_dir_cache(&dir_buf, &raw_copy);
+        }
         self.prune_stale_thumbnails();
+        self.preview_v4.last_thumb_window = None;
+        let weak_self = self.self_weak.clone();
         if !is_network && self.prefs.show_thumbnails {
-            self.enqueue_thumbnails_for_pane(pane_idx);
+            let params = ViewportThumbParams::from_ui(state, self.window_size_dip.0, self.window_scale);
+            self.enqueue_thumbnails_for_pane_v4(pane_idx, params, None, &weak_self);
         }
         if !is_network && !is_search {
             if let Some(eng) = self.engine.as_ref()
@@ -536,6 +557,11 @@ impl FilesWindowController {
                 eng.trigger_vcs_scan(dir.clone());
             }
             self.request_child_dir_sizes_for_tab(pane_idx);
+            if self.view_mode == FilesViewMode::Columns {
+                self.ensure_miller_ancestors_loaded(pane_idx, &weak_self);
+            } else if self.view_mode == FilesViewMode::Photos {
+                self.request_photo_metadata_for_active_tab(pane_idx, state);
+            }
         }
         if let Some(reply) = completion {
             // Commit the loaded directory and its mount callback in a single UI update.
@@ -568,6 +594,7 @@ impl FilesWindowController {
             state.quick_look.visible = false;
             self.quick_look_path = None;
             self.quick_look_stamp = None;
+            self.preview_v4.stop_video_playback();
             return;
         }
         let new_stamp = self.entry_stamp_for_path(&path);
@@ -614,97 +641,7 @@ impl FilesWindowController {
         }
     }
 
-    fn apply_preview_ready(
-        &mut self,
-        request_id: u64,
-        path: PathBuf,
-        content: PreviewContent,
-        state: &mut NanoFilesState,
-        self_weak: &Weak<Mutex<Self>>,
-    ) {
-        let matches_ql = request_id == self.quick_look_request_id && state.quick_look.visible;
-        let matches_inline = request_id == self.inline_preview_request_id
-            || (self.inline_preview_path.as_ref() == Some(&path)
-                && (self.view_mode == FilesViewMode::Columns || state.inspector_visible));
-        if !matches_ql && !matches_inline {
-            return;
-        }
-        let path_str = path.to_string_lossy().into_owned();
-        if let PreviewContent::Image { width, height, .. } = &content {
-            let cached = self.thumb_pixels.get(&path).map(|(_, _, px)| px.clone());
-            if matches_ql {
-                state.quick_look.preview_kind =
-                    QuickLookPreviewKind::Image(cached.clone(), *width, *height);
-            }
-            if matches_inline {
-                state.inline_preview = Some((
-                    path_str.clone(),
-                    QuickLookPreviewKind::Image(cached, *width, *height),
-                ));
-            }
-            let handle = self.handle.clone();
-            let weak = Weak::clone(self_weak);
-            let w = *width;
-            let h = *height;
-            let decoded_path = path.clone();
-            self.bridge.submit_background(Box::new(move || {
-                if let Ok(decoded) = decode_photo_file_rgba(&decoded_path, 960) {
-                    let px = Pixels::from_rgba(decoded.width, decoded.height, decoded.rgba);
-                    handle.update(move |st, _| {
-                        let (still_ql, still_inline) = weak
-                            .upgrade()
-                            .and_then(|arc| {
-                                arc.lock().ok().map(|c| {
-                                    let ql_ok = c.quick_look_request_id == request_id;
-                                    let inline_ok = c.inline_preview_request_id == request_id
-                                        || c.inline_preview_path.as_ref() == Some(&decoded_path);
-                                    (ql_ok, inline_ok)
-                                })
-                            })
-                            .unwrap_or((false, false));
-                        let (real_w, real_h) = if w > 0 && h > 0 {
-                            (w, h)
-                        } else {
-                            (decoded.width, decoded.height)
-                        };
-                        if still_ql && st.quick_look.visible {
-                            st.quick_look.preview_kind =
-                                QuickLookPreviewKind::Image(Some(px.clone()), real_w, real_h);
-                        }
-                        if still_inline
-                            && (st.view_mode == FilesViewMode::Columns || st.inspector_visible)
-                        {
-                            st.inline_preview = Some((
-                                path_str,
-                                QuickLookPreviewKind::Image(Some(px), real_w, real_h),
-                            ));
-                        }
-                    });
-                }
-            }));
-        } else {
-            let kind = map_preview_content(&content, self.locale, None);
-            if matches_ql {
-                state.quick_look.preview_kind = kind.clone();
-            }
-            if matches_inline {
-                state.inline_preview = Some((path_str, kind));
-            }
-        }
-    }
-
-    fn insert_ui_thumbnail(&mut self, path: PathBuf, stamp: (i64, Option<u64>), px: Pixels) {
-        if self.thumb_pixels.len() >= MAX_UI_THUMB_PIXELS && !self.thumb_pixels.contains_key(&path)
-        {
-            self.prune_stale_thumbnails();
-            if self.thumb_pixels.len() >= MAX_UI_THUMB_PIXELS {
-                self.thumb_pixels.clear();
-            }
-        }
-        self.thumb_pixels.insert(path, (stamp.0, stamp.1, px));
-    }
-
-    fn prune_stale_thumbnails(&mut self) {
+    pub(super) fn prune_stale_thumbnails(&mut self) {
         if self.thumb_pixels.is_empty() {
             return;
         }
@@ -738,47 +675,6 @@ impl FilesWindowController {
         });
     }
 
-    fn enqueue_thumbnails_for_pane(&mut self, pane_idx: usize) {
-        let Some(loader) = self.thumb_loader.as_ref() else {
-            return;
-        };
-        let target_px = match self.view_mode {
-            FilesViewMode::Grid => THUMB_TARGET_GRID_PX,
-            FilesViewMode::List | FilesViewMode::Columns => THUMB_TARGET_LIST_PX,
-        };
-        let mut hits = Vec::new();
-        if let Some(tab) = self.panes[pane_idx].current() {
-            for entry in tab
-                .raw_entries
-                .iter()
-                .filter(|e| !e.is_dir && !e.cloud_state.is_online_only())
-                .take(THUMB_PREFETCH_LIMIT)
-            {
-                if !is_thumbnail_image_extension(&entry.path) {
-                    continue;
-                }
-                let mtime_ns = u128::try_from(entry.modified_unix_secs.max(0))
-                    .unwrap_or(0)
-                    .saturating_mul(1_000_000_000);
-                if let FileIconLookup::Hit(rgba) =
-                    loader.resolve_or_enqueue_thumbnail(&entry.path, mtime_ns, target_px)
-                    && rgba.width > 0
-                    && rgba.height > 0
-                {
-                    let px = Pixels::from_rgba(rgba.width, rgba.height, rgba.pixels);
-                    hits.push((
-                        entry.path.clone(),
-                        (entry.modified_unix_secs, entry.size_bytes),
-                        px,
-                    ));
-                }
-            }
-        }
-        for (path, stamp, px) in hits {
-            self.insert_ui_thumbnail(path, stamp, px);
-        }
-    }
-
     pub(super) fn drain_ready_thumbnails(&mut self, state: &mut NanoFilesState) {
         let ready = match self.thumb_loader.as_ref() {
             Some(loader) => loader.drain_ready(),
@@ -787,7 +683,7 @@ impl FilesWindowController {
         if ready.is_empty() {
             return;
         }
-        let mut updated_paths = HashMap::<String, Pixels>::new();
+        let mut updated_paths = HashMap::<String, Pixels>::with_capacity(ready.len());
         for item in ready {
             if let (FileIconRequest::Thumbnail { path, .. }, Some(rgba)) = (item.request, item.icon)
                 && rgba.width > 0
@@ -796,16 +692,21 @@ impl FilesWindowController {
                 let px = Pixels::from_rgba(rgba.width, rgba.height, rgba.pixels);
                 let stamp = self.entry_stamp_for_path(&path).unwrap_or((0, None));
                 updated_paths.insert(path.to_string_lossy().into_owned(), px.clone());
-                self.insert_ui_thumbnail(path, stamp, px);
+                self.insert_ui_thumbnail_lru(path, stamp, px);
             }
         }
         if updated_paths.is_empty() {
             return;
         }
         if let Some(tab) = state.primary_pane.current_tab_mut() {
+            let mut remaining = updated_paths.len();
             for entry in &mut tab.entries {
-                if let Some(px) = updated_paths.get(&entry.path) {
-                    entry.thumbnail = Some(px.clone());
+                if let Some(px) = updated_paths.remove(&entry.path) {
+                    entry.thumbnail = Some(px);
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
                 }
             }
         }
@@ -844,6 +745,7 @@ impl FilesWindowController {
             .collect();
         let title = tab_title_for_location(&tab.location, self.locale);
         let path_str = tab.location.to_string();
+        let column_levels = self.build_miller_column_levels(tab, &entries);
         let mut ui_tab = FilesTabState {
             id: tab.id,
             title,
@@ -868,6 +770,7 @@ impl FilesWindowController {
             is_streaming_partial: tab.is_streaming_partial,
             load_error: tab.load_error.clone(),
             vcs_branch: tab.vcs_branch.clone(),
+            column_levels,
             ..Default::default()
         };
         self.apply_tab_search_ui_fields(tab, &mut ui_tab);
@@ -980,5 +883,22 @@ impl FilesWindowController {
             pinned_shell_labels: self.ops_v3.context_menu_pins.pinned_shell_items.clone(),
             primary_pane: p0,
         }
+    }
+}
+
+fn location_affected_by_changed_dirs(
+    location: &BrowseLocation,
+    changed_keys: &HashSet<String>,
+) -> bool {
+    match location {
+        BrowseLocation::Local(p) => changed_keys.contains(&normalize_win_path_key(p)),
+        BrowseLocation::Archive(uri) => {
+            changed_keys.contains(&normalize_win_path_key(&uri.archive_path))
+                || uri
+                    .archive_path
+                    .parent()
+                    .is_some_and(|parent| changed_keys.contains(&normalize_win_path_key(parent)))
+        }
+        _ => false,
     }
 }
