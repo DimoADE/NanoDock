@@ -21,7 +21,7 @@ use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify
 use windows_core::{Error, Result};
 use windows_registry::{CURRENT_USER, Key};
 
-const DEFAULT_VERB_CLASSES: [&str; 2] = [r"Directory\shell", r"Drive\shell"];
+const DEFAULT_VERB_CLASSES: [&str; 3] = [r"Folder\shell", r"Directory\shell", r"Drive\shell"];
 const FOLDER_COMMAND_OVERRIDES: [(&str, &str); 11] = [
     (r"Folder\shell", "open"),
     (r"Folder\shell", "explore"),
@@ -451,8 +451,8 @@ mod tests {
             std::process::id()
         );
         let root = CURRENT_USER.create(&path).unwrap();
-        let dir_shell = root.create(DEFAULT_VERB_CLASSES[0]).unwrap();
-        root.create(DEFAULT_VERB_CLASSES[1]).unwrap();
+        let dir_shell = root.create(r"Directory\shell").unwrap();
+        root.create(r"Drive\shell").unwrap();
         dir_shell.set_string("", "OtherManager").unwrap();
 
         // Pre-populate an existing Folder\shell\open\command with custom DelegateExecute to verify restore.
@@ -471,6 +471,10 @@ mod tests {
         apply(&root, folder_cmd, open_cmd).unwrap();
         apply(&root, folder_cmd_2, open_cmd).unwrap();
         assert_eq!(dir_shell.get_string("").unwrap(), VERB);
+        assert_eq!(
+            root.open(r"Folder\shell").unwrap().get_string("").unwrap(),
+            VERB
+        );
         assert_eq!(
             root.open(r"Folder\shell\open\command")
                 .unwrap()
@@ -516,7 +520,13 @@ mod tests {
         undo_all(&root).unwrap();
         assert_eq!(dir_shell.get_string("").unwrap(), "OtherManager");
         assert!(
-            optional(root.open(DEFAULT_VERB_CLASSES[1]))
+            optional(root.open(r"Folder\shell"))
+                .unwrap()
+                .and_then(|k| optional(k.get_value("")).unwrap())
+                .is_none()
+        );
+        assert!(
+            optional(root.open(r"Drive\shell"))
                 .unwrap()
                 .and_then(|k| optional(k.get_value("")).unwrap())
                 .is_none()
@@ -584,7 +594,7 @@ mod tests {
         );
 
         // Foreign verb with our private name fails cleanly and rolls back.
-        let drive_shell = root.create(DEFAULT_VERB_CLASSES[1]).unwrap();
+        let drive_shell = root.create(r"Drive\shell").unwrap();
         drive_shell
             .create(VERB)
             .unwrap()

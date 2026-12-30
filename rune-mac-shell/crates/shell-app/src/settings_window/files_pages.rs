@@ -239,7 +239,16 @@ pub(crate) fn set_files_value(
         FilesInterceptDockFinder => files.intercept_dock_finder = on,
         FilesInterceptRadialExplorer => files.intercept_radial_explorer = on,
         FilesInterceptWinE => files.intercept_win_e = on,
-        FilesDefaultHandler => files.default_file_manager = on,
+        FilesDefaultHandler => {
+            files.default_file_manager = on;
+            if on {
+                // AI tools, Electron IDEs, and browsers frequently launch `explorer.exe <dir>`
+                // or `SHOpenFolderAndSelectItems`, bypassing Shell verbs; enable external folder
+                // and reveal handoff together so default file manager takeover works out of the box.
+                files.intercept_external_folders = true;
+                files.intercept_reveal = true;
+            }
+        }
         FilesExternalFolders => files.intercept_external_folders = on,
         FilesReveal => files.intercept_reveal = on,
         FilesNewTab => files.open_in_new_tab = on,
@@ -399,19 +408,15 @@ mod tests {
 
         let defaults = runtime.files_preferences();
         assert!(defaults.open_in_new_tab && defaults.shift_bypass && defaults.intercept_win_e);
-        assert!(!defaults.default_file_manager && !defaults.intercept_external_folders);
-        assert!(!defaults.intercept_reveal);
-        for label in [
-            Label::FilesDefaultHandler,
-            Label::FilesInterceptWinE,
-            Label::FilesExternalFolders,
-            Label::FilesReveal,
-        ] {
-            runtime.change_preference(Change::Set(label, 1)).unwrap();
-        }
+        assert!(!defaults.default_file_manager && !defaults.intercept_external_folders && !defaults.intercept_reveal);
+        runtime.change_preference(Change::Set(Label::FilesDefaultHandler, 1)).unwrap();
+        let linked = runtime.files_preferences();
+        assert!(linked.default_file_manager && linked.intercept_external_folders && linked.intercept_reveal);
+        runtime.change_preference(Change::Set(Label::FilesReveal, 0)).unwrap();
+        assert!(!runtime.files_preferences().intercept_reveal);
+        runtime.change_preference(Change::Set(Label::FilesReveal, 1)).unwrap();
         let enabled = runtime.files_preferences();
-        assert!(enabled.default_file_manager && enabled.intercept_win_e);
-        assert!(enabled.intercept_external_folders && enabled.intercept_reveal);
+        assert!(enabled.default_file_manager && enabled.intercept_win_e && enabled.intercept_external_folders && enabled.intercept_reveal);
         runtime.change_preference(Change::Command(Label::FilesRestoreExplorer)).unwrap();
         let restored = ShellSettingsStore::load_or_default_at(cleanup[1].clone());
         let mut expected_restored = defaults;

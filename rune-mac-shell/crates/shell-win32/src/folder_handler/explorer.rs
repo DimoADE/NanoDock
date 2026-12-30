@@ -264,13 +264,15 @@ impl Location {
         } else {
             REVEAL
         };
+        let norm_dir: PathBuf = self.dir.components().collect();
         flags & kind != 0
             && service::valid_folder(&self.dir)
             && self.selection.iter().all(|p| {
                 p.parent().is_some_and(|parent| {
-                    parent
+                    let norm_parent: PathBuf = parent.components().collect();
+                    norm_parent
                         .as_os_str()
-                        .eq_ignore_ascii_case(self.dir.as_os_str())
+                        .eq_ignore_ascii_case(norm_dir.as_os_str())
                 })
             })
     }
@@ -531,6 +533,11 @@ mod tests {
         location.selection.push(r"C:\Work\资料.zip".into());
         assert!(location.accepted(REVEAL));
         assert!(!location.accepted(FOLDERS));
+        let trailing_slash_dir = Location {
+            dir: r"C:\Work\".into(),
+            selection: vec![r"C:\Work\资料.zip".into()],
+        };
+        assert!(trailing_slash_dir.accepted(REVEAL));
         location.selection.push(r"C:\Elsewhere\a".into());
         assert!(!location.accepted(FOLDERS | REVEAL));
         for invalid in [

@@ -548,6 +548,27 @@ fn recover_if_abandoned() {
     }
 }
 
+fn resolve_helper_target_arg(raw_args: Vec<OsString>) -> Option<OsString> {
+    let non_empty: Vec<OsString> = raw_args
+        .into_iter()
+        .filter(|a| !a.to_string_lossy().trim().is_empty())
+        .collect();
+    match non_empty.len() {
+        0 => None,
+        1 => non_empty.into_iter().next(),
+        _ => {
+            let mut joined = OsString::new();
+            for (idx, part) in non_empty.into_iter().enumerate() {
+                if idx > 0 {
+                    joined.push(" ");
+                }
+                joined.push(part);
+            }
+            Some(joined)
+        }
+    }
+}
+
 /// Run before the normal single-instance handoff so a shell verb never replaces the live Dock.
 pub fn dispatch_helper() -> Option<i32> {
     let mut args = std::env::args_os().skip(1);
@@ -558,13 +579,10 @@ pub fn dispatch_helper() -> Option<i32> {
         return None;
     }
     let shift = shift_down();
-    let raw_arg = args.next();
-    if args.next().is_some() {
-        return Some(2);
-    }
+    let raw_arg = resolve_helper_target_arg(args.collect());
     let raw_str = raw_arg
         .as_ref()
-        .map(|s| s.to_string_lossy().into_owned())
+        .map(|s| s.to_string_lossy().trim().trim_matches('"').to_owned())
         .unwrap_or_default();
 
     // Home / Quick Access / This PC / empty opennewwindow invocation -> open new NanoFiles window.
@@ -579,7 +597,8 @@ pub fn dispatch_helper() -> Option<i32> {
     let Some(arg) = raw_arg else {
         return Some(2);
     };
-    let path: PathBuf = Path::new(&arg).components().collect();
+    let clean_arg = arg.to_string_lossy().trim().trim_matches('"').to_owned();
+    let path: PathBuf = Path::new(&clean_arg).components().collect();
     if valid_folder(&path) && path.is_dir() {
         if forward(&path, shift) {
             return Some(0);
@@ -720,6 +739,15 @@ mod tests {
             assert_eq!(path, Path::new(raw));
             assert!(valid_folder(&path));
         }
+        assert_eq!(
+            resolve_helper_target_arg(vec![
+                OsString::from(r"C:\AI"),
+                OsString::from(r"Projects\Demo\."),
+                OsString::from("  "),
+            ]),
+            Some(OsString::from(r"C:\AI Projects\Demo\."))
+        );
+        assert_eq!(resolve_helper_target_arg(vec![OsString::from(" ")]), None);
     }
 
     #[test]
