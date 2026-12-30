@@ -322,7 +322,7 @@ where
     let (tx, rx) = mpsc::sync_channel::<()>(1);
     let waker = Waker::from(Arc::new(ChannelWaker(tx)));
     let mut cx = Context::from_waker(&waker);
-    let mut fut = Box::pin(op.into_future());
+    let mut fut = std::pin::pin!(op.into_future());
     let deadline = Instant::now() + timeout;
 
     loop {
