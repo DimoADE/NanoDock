@@ -4,6 +4,58 @@ All notable changes to **NanoDock (`rune-mac-shell`)** are documented in this fi
 
 ---
 
+## [v0.3.4] - 2026-12-30
+
+# NanoDock v0.3.4 发布公告
+
+## 重点特性与问题修复
+
+- **NanoIsland 灵动岛健康提醒、大写锁定 HUD 与居中稳定性修复**：
+  - **健康提醒开关与浮窗关闭修复**：同步设置页「健康提醒」总开关至饮水/久坐/护眼计时器，关闭开关时立即清除当前活跃与排队提醒并在重开时重置倒计时；点击浮窗操作按钮或健康页打卡时立即乐观关闭并消除回调回推竞态。
+  - **大写锁定提示即时跟手**：将输入 HUD（`CapsLock` / 输入法）状态采样独立为 50ms 零分配快周期（其余传感器保持原低功耗周期），自动覆盖过期未消费的同类提示，连续快速切换大写锁定时立即抢占并保持浮窗可见无闪烁。
+  - **灵动岛居中防漂移**：修复灵动岛形态切换时的中心偏移问题并优化 CI LTO 构建配置。
+- **高频连按 Win 键防穿透加固**：
+  - 为单按 Win 键关闭 Nano 开始菜单补齐关闭保护窗（`280ms`）并同步至跨进程 `--win-key-relay` 中继共享内存与本地守卫；拆分挂起状态清理避免焦点切换误清护盾；保持 `mask_in_flight` 覆盖 `SendInput` 排空期并对连按触发做去抖合并，杜绝疯狂连按 Win 键弹出原生开始菜单/任务栏。
+- **Dock 栏多窗口还原策略与壁纸折射修复**：
+  - **多窗口应用优先还原主窗口**：修复同一快照或跨帧分批最小化多窗口应用时 `minimized_seq` 顺序反转导致总是还原最后一个次级窗口的问题，再次点击 Dock 图标稳定还原主应用窗口。
+  - **超范围壁纸 Dock 折射精准裁切**：WIC 解码保留 EXIF 旋转后的原始像素尺寸用于 `Center`/`Tile` 定位，并将采样坐标严格限制在显示器可见画布内，避免超范围壁纸把屏幕底部被藏起的画面反射进 Dock。
+- **NanoFiles v2 升级与默认文件夹接管完善**：
+  - **NanoFiles 核心模块升级**：交付 FS v2 与虚拟文件系统后端、高速检索（SR）与异步快 I/O（OP）、QuickLook 预览（QL）与审计加固。
+  - **默认文件管理器接管闭环**：开启「设为默认文件管理器」时自动联动开启外部文件夹与「在文件夹中显示」拦截（支持后续单独关闭），使 AI 工具与 Electron 应用打开文件夹即时接入 NanoFiles；补齐 `Folder\shell` 可逆默认 verb 覆写，宽容处理含空格/多余参数的 shell 传参并规范化 `/select` 尾部斜杠路径比对。
+
+## 下载与校验
+
+- **Windows 安装版（推荐）**：`NanoDock-v0.3.4-x64-Setup.exe`
+- **绿色便携版**：`NanoDock-v0.3.4-x64-portable.zip`
+- **完整性校验**：`SHA256SUMS.txt` / `latest.json`
+
+---
+
+# NanoDock v0.3.4 Release Notes
+
+## Highlights & Bug Fixes
+
+- **NanoIsland Health Reminders, CapsLock HUD & Centering Fixes**:
+  - **Health Reminder Toggle & Dismissal Fix**: Wired `enable_health` directly into water, sedentary, and eye-care reminder timers; disabling immediately clears active and queued health alerts, re-enabling starts fresh countdowns, and clicking toast action or health page ack controls dismisses banners immediately without race re-pushes.
+  - **Instant CapsLock HUD Preemption**: Decoupled `InputHud` polling onto a zero-allocation 50ms fast cadence while keeping heavier sensors on their regular interval, superseded stale queued CapsLock/IME banners, and kept consecutive `InputHud` swaps visibly responsive without blanking back to zero opacity.
+  - **Centering & CI Build Tuning**: Fixed island center drift and tuned CI LTO build settings.
+- **Rapid Win-Key Mash Protection**:
+  - Added a symmetric `280ms` close-pending swallow window mirrored into `--win-key-relay` shared memory and child-local state, prevented focus-shift stale recovery from wiping active rapid-mash guards, held `mask_in_flight` across the `SendInput` settle pause, and coalesced/debounced burst toggle dispatches.
+- **Dock Multi-Window Restore & Oversized Wallpaper Reflection Fixes**:
+  - **Primary Window Restore Priority**: Fixed same-frame and split-frame batch minimization ordering in `DockWindowSeqTracker` so clicking a minimized multi-window app on the Dock reliably restores its primary main window instead of the last secondary window.
+  - **Visible-Canvas Wallpaper Sampling**: Preserved EXIF-oriented source dimensions for `Center`/`Tile` placement and clamped wallpaper sampling strictly within visible monitor bounds so off-screen hidden bottom artwork never leaks into Dock Liquid Glass reflections.
+- **NanoFiles v2 & Complete Default Folder Handler Takeover**:
+  - **NanoFiles v2 Delivery**: Shipped FS v2 & VFS backends, SR search & OP fast I/O, and QuickLook preview with audit hardening.
+  - **Seamless Folder & AI-Tool Takeover**: Enabling Default File Manager now automatically links external folder and reveal handoff (still individually configurable), added reversible `Folder\shell` default verb registration, made `--nanofiles-folder` argument parsing resilient to unquoted space-split paths, and normalized trailing slashes on `/select` reveal comparisons.
+
+## Artifacts
+
+- **Windows Installer (Recommended)**: `NanoDock-v0.3.4-x64-Setup.exe`
+- **Portable Archive**: `NanoDock-v0.3.4-x64-portable.zip`
+- **Checksums & Update Manifest**: `SHA256SUMS.txt`, `latest.json`
+
+---
+
 ## [v0.3.3] - 2026-12-28
 
 # NanoDock v0.3.3 发布公告
