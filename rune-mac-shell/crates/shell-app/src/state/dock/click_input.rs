@@ -25,6 +25,7 @@ pub struct DockWindowSeqTracker {
     active_seq: HashMap<isize, u64>,
     minimized_seq: HashMap<isize, u64>,
     last_minimized_state: HashMap<isize, bool>,
+    pending_dock_minimize_primary: HashMap<isize, isize>,
     last_fg_hwnd: isize,
     current_fg_app_id: Option<String>,
     prev_fg_app_id: Option<String>,
@@ -42,7 +43,8 @@ impl DockWindowSeqTracker {
             if app_owns_fg {
                 fg_app_id = Some(app.app_id.clone());
             }
-            for w in &app.windows {
+            let mut newly_minimized: Vec<(usize, isize, u64)> = Vec::new();
+            for (idx, w) in app.windows.iter().enumerate() {
                 live_hwnds.insert(w.hwnd);
                 let prev_min = self
                     .last_minimized_state
@@ -50,13 +52,40 @@ impl DockWindowSeqTracker {
                     .map(|(_, &v)| v)
                     .unwrap_or(false);
                 if w.is_minimized && !prev_min {
-                    self.seq = self.seq.saturating_add(1);
-                    self.minimized_seq.insert(w.hwnd, self.seq);
-                } else if !w.is_minimized && !self.active_seq.contains_key(&w.hwnd) {
-                    self.seq = self.seq.saturating_add(1);
-                    self.active_seq.insert(w.hwnd, self.seq);
+                    let active_seq = self.active_seq_for(w.hwnd);
+                    newly_minimized.push((idx, w.hwnd, active_seq));
+                } else if !w.is_minimized {
+                    if prev_min {
+                        self.pending_dock_minimize_primary
+                            .retain(|&k, &mut p| k != w.hwnd && p != w.hwnd);
+                    }
+                    if !self.active_seq.contains_key(&w.hwnd) {
+                        self.seq = self.seq.saturating_add(1);
+                        self.active_seq.insert(w.hwnd, self.seq);
+                    }
                 }
                 self.last_minimized_state.insert(w.hwnd, w.is_minimized);
+            }
+            if !newly_minimized.is_empty() {
+                // When multiple windows of an app minimize in the same snapshot (e.g. Dock click
+                // batch-minimize), assign higher `minimized_seq` to the most-recently-active /
+                // frontmost primary window instead of the last secondary window in Z-order.
+                newly_minimized.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| b.0.cmp(&a.0)));
+                let mut promoted_primary: Option<isize> = None;
+                for (_, hwnd, _) in newly_minimized {
+                    self.seq = self.seq.saturating_add(1);
+                    self.minimized_seq.insert(hwnd, self.seq);
+                    if let Some(primary) = self.pending_dock_minimize_primary.remove(&hwnd)
+                        && primary != 0
+                        && live_hwnds.contains(&primary)
+                    {
+                        promoted_primary = Some(primary);
+                    }
+                }
+                if let Some(primary) = promoted_primary {
+                    self.seq = self.seq.saturating_add(1);
+                    self.minimized_seq.insert(primary, self.seq);
+                }
             }
         }
 
@@ -76,6 +105,8 @@ impl DockWindowSeqTracker {
         self.minimized_seq.retain(|h, _| live_hwnds.contains(h));
         self.last_minimized_state
             .retain(|h, _| live_hwnds.contains(h));
+        self.pending_dock_minimize_primary
+            .retain(|h, p| live_hwnds.contains(h) && live_hwnds.contains(p));
     }
 
     pub fn active_seq_for(&self, hwnd: isize) -> u64 {
@@ -90,6 +121,29 @@ impl DockWindowSeqTracker {
             .get_key_value(&hwnd)
             .map(|(_, &v)| v)
             .unwrap_or(0)
+    }
+
+    /// Pre-records a Dock batch-minimize so `primary_hwnd` strictly holds the highest
+    /// `minimized_seq` over all sibling windows in `all_hwnds`, immune to snapshot ordering
+    /// or asynchronous Win32 minimize completion races.
+    pub fn record_dock_minimized_primary(&mut self, primary_hwnd: isize, all_hwnds: &[isize]) {
+        for &hwnd in all_hwnds {
+            if hwnd == 0 || hwnd == primary_hwnd {
+                continue;
+            }
+            self.seq = self.seq.saturating_add(1);
+            self.minimized_seq.insert(hwnd, self.seq);
+            if primary_hwnd != 0 {
+                self.pending_dock_minimize_primary
+                    .insert(hwnd, primary_hwnd);
+            }
+        }
+        if primary_hwnd != 0 {
+            self.seq = self.seq.saturating_add(1);
+            self.minimized_seq.insert(primary_hwnd, self.seq);
+            self.pending_dock_minimize_primary
+                .insert(primary_hwnd, primary_hwnd);
+        }
     }
 }
 
@@ -777,5 +831,14 @@ impl ShellRuntime {
                 entry.is_active = false;
             }
         }
+    }
+
+    /// Records the primary window minimized by a Dock batch-minimize so clicking the Dock icon
+    /// again restores the main application window rather than a secondary window.
+    pub fn record_dock_minimized_primary(&self, primary_hwnd: isize, all_hwnds: &[isize]) {
+        self.window_seq_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_dock_minimized_primary(primary_hwnd, all_hwnds);
     }
 }

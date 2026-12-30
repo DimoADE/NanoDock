@@ -65,6 +65,104 @@ fn motion_config_load_persist_and_seq_tracker_behave_cleanly() {
 }
 
 #[test]
+fn batch_minimizing_multi_window_app_restores_primary_main_window_instead_of_last_secondary() {
+    let mut tracker = DockWindowSeqTracker::default();
+    let make_multi = |fg_hwnd: isize, min_flags: [bool; 3]| DockSnapshot {
+        apps: vec![DockAppEntry {
+            app_id: "wechat".into(),
+            title: "WeChat".into(),
+            exe_path: None,
+            launch_path: None,
+            is_pinned: true,
+            is_running: true,
+            is_active: fg_hwnd != 0,
+            hwnds: vec![201, 202, 203],
+            windows: vec![
+                shell_win32::DockWindowItem {
+                    hwnd: 201,
+                    title: "Main Window".into(),
+                    is_active: fg_hwnd == 201,
+                    is_minimized: min_flags[0],
+                },
+                shell_win32::DockWindowItem {
+                    hwnd: 202,
+                    title: "Image Viewer".into(),
+                    is_active: fg_hwnd == 202,
+                    is_minimized: min_flags[1],
+                },
+                shell_win32::DockWindowItem {
+                    hwnd: 203,
+                    title: "Mini Program".into(),
+                    is_active: fg_hwnd == 203,
+                    is_minimized: min_flags[2],
+                },
+            ],
+            is_flashing: false,
+            unread_count: 0,
+            first_seen_seq: 0,
+        }],
+        foreground: shell_win32::ForegroundInfo {
+            hwnd: fg_hwnd,
+            process_name: "Weixin.exe".into(),
+            app_name: "WeChat".into(),
+            window_title: "Main Window".into(),
+        },
+        revision: 1,
+    };
+
+    // Main window (201) is foreground while secondary windows (202, 203) are open behind it.
+    tracker.observe_snapshot(&make_multi(201, [false, false, false]));
+    // All 3 windows minimize in the same snapshot -> main window (201) must win highest minimized_seq.
+    tracker.observe_snapshot(&make_multi(0, [true, true, true]));
+    assert!(
+        tracker.minimized_seq_for(201) > tracker.minimized_seq_for(202)
+            && tracker.minimized_seq_for(201) > tracker.minimized_seq_for(203),
+        "same-frame batch minimize must rank primary window highest: {:?}",
+        (
+            tracker.minimized_seq_for(201),
+            tracker.minimized_seq_for(202),
+            tracker.minimized_seq_for(203)
+        )
+    );
+
+    // Explicit Dock batch-minimize recording must also survive split/out-of-order snapshot arrivals.
+    tracker.observe_snapshot(&make_multi(201, [false, false, false]));
+    tracker.record_dock_minimized_primary(201, &[203, 202, 201]);
+    tracker.observe_snapshot(&make_multi(0, [true, false, false]));
+    tracker.observe_snapshot(&make_multi(0, [true, true, true]));
+    assert!(
+        tracker.minimized_seq_for(201) > tracker.minimized_seq_for(202)
+            && tracker.minimized_seq_for(201) > tracker.minimized_seq_for(203)
+    );
+
+    let click_input = shell_win32::DockClickInput {
+        app_id: "wechat".into(),
+        exe_path: None,
+        launch_path: None,
+        is_running: true,
+        is_foreground_app: false,
+        windows: [201, 202, 203]
+            .into_iter()
+            .map(|hwnd| shell_win32::DockWindowInfo {
+                hwnd,
+                is_minimized: true,
+                is_hidden: false,
+                last_active_seq: tracker.active_seq_for(hwnd),
+                last_minimized_seq: tracker.minimized_seq_for(hwnd),
+            })
+            .collect(),
+        previous_app_windows: Vec::new(),
+        other_apps_windows: Vec::new(),
+        modifiers: shell_win32::DockModifiers::default(),
+        launch_anim_enabled: false,
+    };
+    assert_eq!(
+        shell_win32::decide_dock_click(&click_input),
+        shell_win32::DockClickAction::RestoreMostRecentlyMinimized { hwnd: 201 }
+    );
+}
+
+#[test]
 fn p2_01_and_p2_04_settings_commit_keeps_runtime_and_disk_consistent_on_failure() {
     let (mut runtime, _, _, _, cleanup) = make_test_headless_runtime("p2_01_p2_04_commit");
 

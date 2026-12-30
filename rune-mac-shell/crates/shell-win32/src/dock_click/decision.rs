@@ -227,7 +227,12 @@ fn pick_most_recently_minimized_hwnd(windows: &[DockWindowInfo]) -> Option<isize
         }
         match best {
             None => best = Some(w),
-            Some(cur) if w.last_minimized_seq > cur.last_minimized_seq => best = Some(w),
+            Some(cur)
+                if (w.last_minimized_seq, w.last_active_seq)
+                    > (cur.last_minimized_seq, cur.last_active_seq) =>
+            {
+                best = Some(w)
+            }
             _ => {}
         }
     }

@@ -202,6 +202,7 @@ fn dispatch_dock_click_with_genie(
         } if *primary_hwnd != 0 => {
             rt_click.set_last_dock_activated_app(None);
             rt_click.mark_dock_app_inactive(app_id);
+            rt_click.record_dock_minimized_primary(*primary_hwnd, all_hwnds);
             let p_hwnd = *primary_hwnd;
             let hwnds = all_hwnds.clone();
             let icon_rect = rt_click.dock_slot_screen_rect_px(Some(app_id), p_hwnd);
@@ -310,6 +311,7 @@ fn dispatch_dock_click_bypass(
         } if *primary_hwnd != 0 => {
             rt_click.set_last_dock_activated_app(None);
             rt_click.mark_dock_app_inactive(app_id);
+            rt_click.record_dock_minimized_primary(*primary_hwnd, all_hwnds);
             let p_hwnd = *primary_hwnd;
             let hwnds = all_hwnds.clone();
             crate::os_services::thread_pool::submit_mta(move || {
