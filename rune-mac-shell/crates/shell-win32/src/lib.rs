@@ -283,6 +283,7 @@ pub use monitor_topology::{
 pub use photo_loader::{
     DecodeMemoryBudget, DecodeMemoryPermit, DecodedPhotoRgba, MAX_DECODE_ALLOC_BYTES,
     PhotoFileEntry, THUMBNAIL_TIERS_PX, decode_photo_bytes_rgba, decode_photo_file_rgba,
+    decode_photo_file_rgba_with_source_size,
     extract_jpeg_exif_thumbnail_bytes, known_user_dir, list_photos_in_folder, pick_folder_dialog,
     snap_thumbnail_tier_px,
 };

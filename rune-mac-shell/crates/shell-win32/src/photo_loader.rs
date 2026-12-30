@@ -799,7 +799,7 @@ fn decode_photo_bytes_rgba_inner(
     bytes: &[u8],
     max_edge_px: u32,
     override_orientation: Option<u16>,
-) -> Result<DecodedPhotoRgba> {
+) -> Result<(DecodedPhotoRgba, u32, u32)> {
     if bytes.is_empty() {
         return Err(ShellWin32Error::InvalidState("empty photo bytes".into()));
     }
@@ -825,6 +825,11 @@ fn decode_photo_bytes_rgba_inner(
     let is_jpeg = bytes.starts_with(&[0xFF, 0xD8]);
     let (src_w, src_h, dst_w, dst_h, final_source) =
         build_wic_pipeline(factory, frame, transform, max_edge_px.max(16), is_jpeg)?;
+    let (orig_w, orig_h) = if (transform.0 & 1) != 0 {
+        (src_h, src_w)
+    } else {
+        (src_w, src_h)
+    };
 
     let stride = dst_w
         .checked_mul(4)
@@ -838,18 +843,53 @@ fn decode_photo_bytes_rgba_inner(
     let mut pbgra = vec![0u8; total_bytes];
     unsafe { final_source.CopyPixels(std::ptr::null(), stride, &mut pbgra) }
         .map_err(|e| ShellWin32Error::win32("IWICBitmapSource::CopyPixels", e))?;
-    Ok(DecodedPhotoRgba {
-        width: dst_w,
-        height: dst_h,
-        rgba: unpremultiply_pbgra_to_straight_rgba(&pbgra),
-    })
+    Ok((
+        DecodedPhotoRgba {
+            width: dst_w,
+            height: dst_h,
+            rgba: unpremultiply_pbgra_to_straight_rgba(&pbgra),
+        },
+        orig_w,
+        orig_h,
+    ))
 }
 
 /// Decodes in-memory image bytes (JPEG, PNG, WebP, TIFF, BMP, GIF, ICO, or embedded RAW/PSD/archive
 /// JPEG previews) via Win32 WIC, honoring EXIF orientation, using native JPEG DCT downscaling and
 /// the process-wide [`DecodeMemoryBudget`], and returning straight-alpha RGBA8 pixels.
 pub fn decode_photo_bytes_rgba(bytes: &[u8], max_edge_px: u32) -> Result<DecodedPhotoRgba> {
-    decode_photo_bytes_rgba_inner(bytes, max_edge_px, None)
+    decode_photo_bytes_rgba_inner(bytes, max_edge_px, None).map(|(decoded, _, _)| decoded)
+}
+
+/// Decodes a local image file via Win32 WIC, applying EXIF orientation and scaling down
+/// proportionally so `max(w, h) <= max_edge_px`, returning `(decoded, orig_w, orig_h)` where
+/// `(orig_w, orig_h)` are the EXIF-oriented source dimensions prior to downscaling.
+pub fn decode_photo_file_rgba_with_source_size(
+    path: &Path,
+    max_edge_px: u32,
+) -> Result<(DecodedPhotoRgba, u32, u32)> {
+    if is_cloud_online_only(path) {
+        return Err(ShellWin32Error::InvalidState(
+            "photo is a cloud online-only placeholder".into(),
+        ));
+    }
+    let meta = std::fs::metadata(path)
+        .map_err(|e| ShellWin32Error::InvalidState(format!("photo metadata failed: {e}")))?;
+    if !meta.is_file() {
+        return Err(ShellWin32Error::InvalidState("photo path is not a file".into()));
+    }
+    if meta.len() == 0 {
+        return Err(ShellWin32Error::InvalidState("photo file is empty".into()));
+    }
+    if meta.len() > MAX_PHOTO_FILE_BYTES {
+        return Err(ShellWin32Error::InvalidState(format!(
+            "photo file size out of range ({} bytes)",
+            meta.len()
+        )));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| ShellWin32Error::InvalidState(format!("photo read failed: {e}")))?;
+    decode_photo_bytes_rgba_inner(&bytes, max_edge_px, None)
 }
 
 /// Decodes a local image file via Win32 WIC, applying EXIF orientation and scaling down
@@ -875,7 +915,7 @@ pub fn decode_photo_file_rgba(path: &Path, max_edge_px: u32) -> Result<DecodedPh
     if max_edge_px <= THUMBNAIL_TIERS_PX[1]
         && is_jpeg_extension(path)
         && let Some((thumb_bytes, orientation)) = extract_jpeg_exif_thumbnail_bytes(path)
-        && let Ok(decoded) =
+        && let Ok((decoded, _, _)) =
             decode_photo_bytes_rgba_inner(&thumb_bytes, max_edge_px, Some(orientation))
     {
         let trimmed = trim_uniform_black_letterbox(decoded, orientation);

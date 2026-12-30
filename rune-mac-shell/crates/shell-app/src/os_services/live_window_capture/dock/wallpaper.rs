@@ -230,13 +230,14 @@ fn query_via_spi_fallback(target: Target) -> MonitorWallpaperSpec {
         .map(|k| {
             let tile = k.get_string("TileWallpaper").unwrap_or_default();
             let style = k.get_string("WallpaperStyle").unwrap_or_default();
-            if tile == "1" {
+            if tile.trim() == "1" {
                 WallpaperFit::Tile
             } else {
-                match style.as_str() {
+                match style.trim() {
                     "0" => WallpaperFit::Center,
                     "2" => WallpaperFit::Stretch,
                     "6" => WallpaperFit::Fit,
+                    "10" => WallpaperFit::Fill,
                     "22" => WallpaperFit::Span,
                     _ => WallpaperFit::Fill,
                 }
@@ -256,14 +257,29 @@ fn query_via_spi_fallback(target: Target) -> MonitorWallpaperSpec {
     }
 }
 
+struct DecodedWallpaper {
+    width: u32,
+    height: u32,
+    orig_width: u32,
+    orig_height: u32,
+    rgba: Vec<u8>,
+}
+
 /// Decodes `path` once via WIC; the returned RGBA buffer is owned by the caller and dropped right
 /// after the GPU upload so multi-megabyte CPU pixel buffers are never pinned in a static cache.
-fn decode_wallpaper(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
-    let decoded = shell_win32::decode_photo_file_rgba(path, 3840).ok()?;
+fn decode_wallpaper(path: &std::path::Path) -> Option<DecodedWallpaper> {
+    let (decoded, orig_w, orig_h) =
+        shell_win32::decode_photo_file_rgba_with_source_size(path, 3840).ok()?;
     if decoded.width == 0 || decoded.height == 0 {
         return None;
     }
-    Some((decoded.width, decoded.height, decoded.rgba))
+    Some(DecodedWallpaper {
+        width: decoded.width,
+        height: decoded.height,
+        orig_width: orig_w.max(decoded.width),
+        orig_height: orig_h.max(decoded.height),
+        rgba: decoded.rgba,
+    })
 }
 
 /// Computes `(src_origin, dst_origin, copy_size)` for intersecting `target` with `desktop_rc`.
@@ -332,10 +348,19 @@ fn sample_bilinear_rgba_to_bgra(
     [blend(2), blend(1), blend(0), 255]
 }
 
+#[derive(Clone, Copy)]
+struct WallpaperImageRef<'a> {
+    width: u32,
+    height: u32,
+    orig_width: u32,
+    orig_height: u32,
+    rgba: &'a [u8],
+}
+
 fn render_wallpaper_crop_bgra(
     target: Target,
     canvas_rect: RECT,
-    img: Option<(u32, u32, &[u8])>,
+    img: Option<WallpaperImageRef<'_>>,
     fit: WallpaperFit,
     bg_bgr: [u8; 3],
 ) -> Option<Vec<u8>> {
@@ -351,9 +376,10 @@ fn render_wallpaper_crop_bgra(
     for px in pixels {
         *px = bg_px;
     }
-    let Some((img_w, img_h, rgba)) = img else {
+    let Some(img) = img else {
         return Some(out);
     };
+    let (img_w, img_h, rgba) = (img.width, img.height, img.rgba);
     if img_w == 0 || img_h == 0 || rgba.len() < (img_w as usize) * (img_h as usize) * 4 {
         return Some(out);
     }
@@ -362,39 +388,50 @@ fn render_wallpaper_crop_bgra(
     let ch = (canvas_rect.bottom - canvas_rect.top).max(1) as f32;
     let iw = img_w as f32;
     let ih = img_h as f32;
+    let orig_w = img.orig_width.max(1);
+    let orig_h = img.orig_height.max(1);
+    let ow = orig_w as f32;
+    let oh = orig_h as f32;
 
-    // Precompute placement rectangle in canvas coordinates for Fill/Fit/Stretch/Center/Span.
+    // Precompute placement rectangle in canvas coordinates using true EXIF-oriented source
+    // dimensions so `Center` and `Tile` never shrink >3840px wallpapers and pull off-screen
+    // bottom artwork into the Dock reflection band.
     let (draw_x, draw_y, draw_w, draw_h) = match fit {
         WallpaperFit::Fill | WallpaperFit::Span => {
-            let scale = (cw / iw).max(ch / ih);
-            let dw = iw * scale;
-            let dh = ih * scale;
+            let scale = (cw / ow).max(ch / oh);
+            let dw = ow * scale;
+            let dh = oh * scale;
             ((cw - dw) * 0.5, (ch - dh) * 0.5, dw, dh)
         }
         WallpaperFit::Fit => {
-            let scale = (cw / iw).min(ch / ih);
-            let dw = iw * scale;
-            let dh = ih * scale;
+            let scale = (cw / ow).min(ch / oh);
+            let dw = ow * scale;
+            let dh = oh * scale;
             ((cw - dw) * 0.5, (ch - dh) * 0.5, dw, dh)
         }
         WallpaperFit::Stretch => (0.0, 0.0, cw, ch),
-        WallpaperFit::Center => ((cw - iw) * 0.5, (ch - ih) * 0.5, iw, ih),
-        WallpaperFit::Tile => (0.0, 0.0, iw, ih),
+        WallpaperFit::Center => ((cw - ow) * 0.5, (ch - oh) * 0.5, ow, oh),
+        WallpaperFit::Tile => (0.0, 0.0, ow, oh),
     };
 
     let origin_dx = (target.pos.0 - canvas_rect.left) as f32;
     let origin_dy = (target.pos.1 - canvas_rect.top) as f32;
+    let max_vis_x = (cw - 0.5).max(0.5);
+    let max_vis_y = (ch - 0.5).max(0.5);
 
     for y in 0..dst_h {
-        let cy = origin_dy + y as f32 + 0.5;
+        // Clamp strictly within the visible monitor canvas [0, ch) so Dock shadow margins
+        // extending past the screen edge never reveal off-screen hidden bottom wallpaper rows.
+        let cy = (origin_dy + y as f32 + 0.5).clamp(0.5, max_vis_y);
         let row = &mut out[y * dst_w * 4..(y + 1) * dst_w * 4];
         for x in 0..dst_w {
-            let cx = origin_dx + x as f32 + 0.5;
+            let cx = (origin_dx + x as f32 + 0.5).clamp(0.5, max_vis_x);
             let sample = if fit == WallpaperFit::Tile {
-                let sx = (cx.floor() as i32).rem_euclid(img_w as i32) as u32;
-                let sy = (cy.floor() as i32).rem_euclid(img_h as i32) as u32;
-                let idx = ((sy as usize) * (img_w as usize) + (sx as usize)) * 4;
-                [rgba[idx + 2], rgba[idx + 1], rgba[idx], 255]
+                let tx = (cx.floor() as i32).rem_euclid(orig_w as i32) as f32;
+                let ty = (cy.floor() as i32).rem_euclid(orig_h as i32) as f32;
+                let fx = ((tx + 0.5) / ow) * iw - 0.5;
+                let fy = ((ty + 0.5) / oh) * ih - 0.5;
+                sample_bilinear_rgba_to_bgra(rgba, img_w, img_h, fx, fy)
             } else if cx < draw_x || cx >= draw_x + draw_w || cy < draw_y || cy >= draw_y + draw_h {
                 bg_px
             } else {
@@ -453,9 +490,13 @@ pub(super) fn capture_wallpaper_texture_if_changed(
         // HostBackdrop fallback when Windows Spotlight or a custom wallpaper cannot be decoded.
         return Err("desktop wallpaper image decode failed".to_string());
     }
-    let img_ref = decoded
-        .as_ref()
-        .map(|(w, h, buf)| (*w, *h, buf.as_slice()));
+    let img_ref = decoded.as_ref().map(|d| WallpaperImageRef {
+        width: d.width,
+        height: d.height,
+        orig_width: d.orig_width,
+        orig_height: d.orig_height,
+        rgba: d.rgba.as_slice(),
+    });
     let bgra = render_wallpaper_crop_bgra(target, spec.canvas_rect, img_ref, spec.fit, spec.bg_bgr)
         .ok_or_else(|| "desktop wallpaper crop unavailable".to_string())?;
     drop(decoded);
@@ -547,7 +588,13 @@ mod tests {
         let crop = render_wallpaper_crop_bgra(
             target,
             canvas,
-            Some((4, 4, &img)),
+            Some(WallpaperImageRef {
+                width: 4,
+                height: 4,
+                orig_width: 4,
+                orig_height: 4,
+                rgba: &img,
+            }),
             WallpaperFit::Fill,
             [10, 20, 30],
         )
@@ -564,5 +611,60 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&solid[0..4], &[11, 22, 33, 255]);
+    }
+
+    #[test]
+    fn oversized_wallpaper_never_reflects_hidden_offscreen_bottom_in_center_or_fill() {
+        // 4x8 logical wallpaper downscaled 2x to 2x4 decoded buffer:
+        // top 2 rows (y 0..2): red, middle 4 rows (y 2..6): green (visible on 4x4 monitor),
+        // bottom 2 rows (y 6..8): blue (hidden below monitor edge!).
+        let mut decoded = Vec::with_capacity(2 * 4 * 4);
+        for y in 0..4 {
+            let px = match y {
+                0 => [255, 0, 0, 255],
+                1 | 2 => [0, 255, 0, 255],
+                _ => [0, 0, 255, 255],
+            };
+            for _ in 0..2 {
+                decoded.extend_from_slice(&px);
+            }
+        }
+        let canvas = RECT { left: 0, top: 0, right: 4, bottom: 4 };
+        // Target sits at bottom edge AND extends 2px past monitor bottom (shadow margin).
+        let target = Target {
+            hwnd: 1,
+            pos: (0, 3),
+            size: (4, 3),
+            lens: [0, 3, 4, 4],
+            allow_screenshots: true,
+            wallpaper_only: false,
+            active: true,
+        };
+        let img = WallpaperImageRef {
+            width: 2,
+            height: 4,
+            orig_width: 4,
+            orig_height: 8,
+            rgba: &decoded,
+        };
+        for fit in [WallpaperFit::Center, WallpaperFit::Fill] {
+            let crop = render_wallpaper_crop_bgra(target, canvas, Some(img), fit, [0, 0, 0])
+                .expect("crop");
+            // Row 0 is the bottom-most visible monitor row (y=3.5 -> fy=2.25, predominantly green,
+            // never pure hidden blue [255, 0, 0]); shadow rows extending past canvas.bottom must
+            // clamp identically to Row 0 rather than drifting into the off-screen blue band.
+            let visible_bottom_px = &crop[0..4];
+            assert!(
+                visible_bottom_px[1] >= 180 && visible_bottom_px[0] <= 70,
+                "fit={fit:?} visible bottom row leaked hidden offscreen artwork: {visible_bottom_px:?}"
+            );
+            for row in 1..3 {
+                let px = &crop[row * 4 * 4..row * 4 * 4 + 4];
+                assert_eq!(
+                    px, visible_bottom_px,
+                    "fit={fit:?} offscreen shadow row={row} must clamp to visible bottom edge"
+                );
+            }
+        }
     }
 }
