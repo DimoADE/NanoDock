@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use nano_shell_api::IslandCardPlugin;
 use shell_island_core::{
-    IslandAction, IslandHubSnapshot, IslandServiceProvider, SysPerfSnapshot,
+    DailyAction, HealthKind, IslandAction, IslandHubSnapshot, IslandServiceProvider,
+    SysPerfSnapshot,
 };
 use shell_win32::open_path_safely;
 
@@ -108,7 +109,16 @@ impl IslandModuleHub {
                 self.drain_mail_side_effects();
                 ok
             }
-            IslandAction::Daily(_) => {
+            IslandAction::Daily(daily_act) => {
+                match daily_act {
+                    DailyAction::LogWater(_) => {
+                        self.dismiss_active_health_alert(Some(HealthKind::Water));
+                    }
+                    DailyAction::AckHealthReminder(kind) => {
+                        self.dismiss_active_health_alert(Some(*kind));
+                    }
+                    _ => {}
+                }
                 let ok = self.daily.handle_action(&action);
                 if ok {
                     let _ = self.builtin_plugins.daily.notify_changed();
@@ -142,9 +152,8 @@ impl IslandModuleHub {
                 true
             }
             IslandAction::TriggerAlertAction { alert_id, payload } => {
-                let ok = self.dispatch_alert_payload(payload, &action);
                 self.dismiss_alert(alert_id);
-                ok
+                self.dispatch_alert_payload(payload, &action)
             }
         }
     }
@@ -400,8 +409,9 @@ impl IslandModuleHub {
         {
             cb();
         }
-        handle.update(move |ui_state, _| {
+        handle.update(move |ui_state, tx| {
             ui_state.set_hub_snapshot(owned);
+            tx.wake_after(Duration::ZERO);
         });
     }
 

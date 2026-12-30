@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use shell_island_core::{
     CalendarAccountSummary, CalendarEvent, CalendarProviderKind, DailyAction, DailyHealthSnapshot,
-    HealthKind, HealthReminderConfig, IslandAction, IslandAlertBanner, IslandModuleId,
-    IslandServiceProvider, IslandServiceStatus,
+    HealthKind, HealthReminderConfig, IslandAction, IslandAlertBanner, IslandAlertKind,
+    IslandModuleId, IslandServiceProvider, IslandServiceStatus,
 };
 use time::{OffsetDateTime, UtcOffset};
 
@@ -270,6 +270,20 @@ impl DailyService {
     /// Replaces the health reminder configuration (goals, cup size, intervals, active window).
     pub fn set_health_config(&self, cfg: HealthReminderConfig) {
         if let Ok(mut guard) = self.shared.inner.lock() {
+            guard.pending_alerts.retain(|alert| {
+                if alert.kind != IslandAlertKind::HealthReminder {
+                    return true;
+                }
+                if alert.id.starts_with("health-water-") {
+                    cfg.water_enabled
+                } else if alert.id.starts_with("health-sedentary-") {
+                    cfg.sedentary_enabled
+                } else if alert.id.starts_with("health-eyecare-") {
+                    cfg.eye_care_enabled
+                } else {
+                    cfg.water_enabled || cfg.sedentary_enabled || cfg.eye_care_enabled
+                }
+            });
             guard.persisted.health.set_config(cfg);
         }
         let _ = self.save_to_disk();
@@ -732,6 +746,7 @@ impl DailyService {
                 }
                 DailyAction::LogWater(ml) => {
                     guard.persisted.health.log_water(*ml, now, tz);
+                    prune_pending_health_alerts(&mut guard.pending_alerts, HealthKind::Water);
                     should_save = true;
                     mutated = true;
                 }
@@ -743,6 +758,7 @@ impl DailyService {
                 }
                 DailyAction::AckHealthReminder(kind) => {
                     guard.persisted.health.ack_reminder(*kind, now);
+                    prune_pending_health_alerts(&mut guard.pending_alerts, *kind);
                     should_save = true;
                     mutated = true;
                 }
@@ -912,6 +928,15 @@ fn sanitize_https_url(raw: &str) -> Option<String> {
         return None;
     }
     Some(normalized)
+}
+
+fn prune_pending_health_alerts(pending: &mut Vec<IslandAlertBanner>, kind: HealthKind) {
+    let prefix = match kind {
+        HealthKind::Water => "health-water-",
+        HealthKind::Sedentary => "health-sedentary-",
+        HealthKind::EyeCare => "health-eyecare-",
+    };
+    pending.retain(|a| !(a.kind == IslandAlertKind::HealthReminder && a.id.starts_with(prefix)));
 }
 
 fn current_unix_secs() -> i64 {

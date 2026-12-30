@@ -1006,3 +1006,94 @@ fn dual_monitor_fullscreen_or_quns_on_one_display_never_hides_other_display() {
     );
     ctrl.module_hub().shutdown();
 }
+
+#[test]
+fn disabling_enable_health_clears_active_health_alert_and_stops_future_reminders() {
+    use shell_island_core::{HealthKind, IslandAlertBanner, IslandAlertKind};
+
+    let hub = Arc::new(IslandModuleHub::new(true));
+    let mut prefs = NanoIslandPreferences {
+        enabled: true,
+        enable_calendar: true,
+        enable_todos: true,
+        enable_health: true,
+        ..NanoIslandPreferences::default()
+    };
+    hub.sync_preferences(&prefs);
+
+    // Seed an active sedentary health reminder banner.
+    let alert = IslandAlertBanner {
+        id: "health-sedentary-99999".into(),
+        kind: IslandAlertKind::HealthReminder,
+        title: "久坐提醒".into(),
+        body: "已专注 45 分钟 · 起身活动一下".into(),
+        action_label: Some("已活动".into()),
+        action_payload: Some("health:ack:sedentary".into()),
+        ttl_secs: 25,
+    };
+    {
+        let mut st = hub.lock_state();
+        st.active_alert = Some(alert.clone());
+        st.active_alert_expires_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(25));
+    }
+    hub.bump_host_revision();
+    assert!(hub.snapshot().active_alert.is_some());
+
+    // 1. TriggerAlertAction dismisses the active health reminder immediately.
+    assert!(hub.dispatch_action(IslandAction::TriggerAlertAction {
+        alert_id: alert.id.clone(),
+        payload: "health:ack:sedentary".into(),
+    }));
+    assert!(
+        hub.snapshot().active_alert.is_none(),
+        "TriggerAlertAction on HealthReminder must clear active_alert"
+    );
+
+    // 2. DailyAction::AckHealthReminder also dismisses a matching active HealthReminder banner.
+    let alert2 = IslandAlertBanner {
+        id: "health-sedentary-100000".into(),
+        ..alert.clone()
+    };
+    {
+        let mut st = hub.lock_state();
+        st.active_alert = Some(alert2);
+        st.active_alert_expires_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(25));
+    }
+    hub.bump_host_revision();
+    assert!(hub.dispatch_action(IslandAction::Daily(DailyAction::AckHealthReminder(
+        HealthKind::Sedentary
+    ))));
+    assert!(
+        hub.snapshot().active_alert.is_none(),
+        "AckHealthReminder must dismiss matching active HealthReminder banner"
+    );
+
+    // 3. Disabling `enable_health` (even while calendar/todos keep DailyService running)
+    //    must immediately clear any active HealthReminder AND disable all health timers.
+    let alert3 = IslandAlertBanner {
+        id: "health-eyecare-100001".into(),
+        kind: IslandAlertKind::HealthReminder,
+        title: "护眼 20-20-20".into(),
+        body: "用眼已满 20 分钟".into(),
+        action_label: Some("已远眺".into()),
+        action_payload: Some("health:ack:eye_care".into()),
+        ttl_secs: 25,
+    };
+    {
+        let mut st = hub.lock_state();
+        st.active_alert = Some(alert3);
+        st.active_alert_expires_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(25));
+    }
+    hub.bump_host_revision();
+    prefs.enable_health = false;
+    hub.sync_preferences(&prefs);
+    let snap = hub.snapshot();
+    assert!(
+        snap.active_alert.is_none(),
+        "disabling enable_health must immediately clear active HealthReminder"
+    );
+    assert_eq!(snap.daily.health.next_water_mins, 0);
+    assert_eq!(snap.daily.health.next_sedentary_mins, 0);
+    assert_eq!(snap.daily.health.next_eye_care_mins, 0);
+    hub.shutdown();
+}

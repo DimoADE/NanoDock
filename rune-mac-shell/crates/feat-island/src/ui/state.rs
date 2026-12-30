@@ -606,6 +606,10 @@ impl NanoIslandState {
             }
             IslandAction::Daily(DailyAction::LogWater(_)) => {
                 self.fx.pet.trigger_satisfied(self.reduce_motion);
+                self.clear_matching_health_alert(Some(shell_island_core::HealthKind::Water));
+            }
+            IslandAction::Daily(DailyAction::AckHealthReminder(kind)) => {
+                self.clear_matching_health_alert(Some(*kind));
             }
             IslandAction::Ai(AiAction::SetSubTab(tab)) => self.hub.ai.active_subtab = *tab,
             IslandAction::Sense(SenseAction::SetPerfSubTab(tab)) => {
@@ -627,10 +631,52 @@ impl NanoIslandState {
                 self.alert_drag_offset_x = 0.0;
                 self.alert_hovered = false;
             }
+            IslandAction::TriggerAlertAction { alert_id, .. }
+                if self
+                    .hub
+                    .active_alert
+                    .as_ref()
+                    .is_some_and(|a| a.id == *alert_id) =>
+            {
+                self.hub.active_alert = None;
+                self.alert_drag_offset_x = 0.0;
+                self.alert_hovered = false;
+            }
             _ => {}
         }
         if let Some(cb) = &self.callbacks.on_hub_action {
             cb(action);
+        }
+    }
+
+    fn clear_matching_health_alert(&mut self, kind: Option<shell_island_core::HealthKind>) {
+        let matches = self.hub.active_alert.as_ref().is_some_and(|alert| {
+            if alert.kind != shell_island_core::IslandAlertKind::HealthReminder {
+                return false;
+            }
+            match kind {
+                None => true,
+                Some(shell_island_core::HealthKind::Water) => {
+                    alert.id.starts_with("health-water-")
+                        || alert
+                            .action_payload
+                            .as_deref()
+                            .is_some_and(|p| p.starts_with("health:water:"))
+                }
+                Some(shell_island_core::HealthKind::Sedentary) => {
+                    alert.id.starts_with("health-sedentary-")
+                        || alert.action_payload.as_deref() == Some("health:ack:sedentary")
+                }
+                Some(shell_island_core::HealthKind::EyeCare) => {
+                    alert.id.starts_with("health-eyecare-")
+                        || alert.action_payload.as_deref() == Some("health:ack:eye_care")
+                }
+            }
+        });
+        if matches {
+            self.hub.active_alert = None;
+            self.alert_drag_offset_x = 0.0;
+            self.alert_hovered = false;
         }
     }
 

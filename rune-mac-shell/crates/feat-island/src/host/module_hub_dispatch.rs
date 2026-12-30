@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use nano_config::NanoIslandPreferences;
 use shell_island_core::{
-    HealthReminderConfig, ImAppKind, IslandAction, IslandAlertBanner, IslandAlertKind,
+    HealthKind, HealthReminderConfig, ImAppKind, IslandAction, IslandAlertBanner, IslandAlertKind,
     IslandServiceProvider, SenseAction,
 };
 use shell_island_mail::OtpAutoHidePolicy;
@@ -107,14 +107,20 @@ impl IslandModuleHub {
         self.daily
             .set_remind_before_mins(prefs.daily_remind_before_mins);
         self.daily.set_health_config(HealthReminderConfig {
+            water_enabled: prefs.enable_health,
             water_daily_goal_ml: prefs.health_water_goal_ml.clamp(500, 6000),
             water_cup_ml: prefs.health_water_cup_ml.clamp(50, 1000),
             active_start_hour: 0,
             active_end_hour: 0,
+            sedentary_enabled: prefs.enable_health,
             sedentary_interval_mins: prefs.health_sedentary_mins.clamp(15, 180),
+            eye_care_enabled: prefs.enable_health,
             eye_care_interval_mins: prefs.health_eye_care_mins.clamp(10, 120),
             ..HealthReminderConfig::default()
         });
+        if !prefs.enable_health {
+            self.dismiss_active_health_alert(None);
+        }
 
         let want = ActiveFlags::from_prefs(prefs);
         self.sense.update_config(SenseServiceConfig {
@@ -382,6 +388,19 @@ impl IslandModuleHub {
         false
     }
 
+    pub(super) fn dismiss_active_health_alert(&self, kind: Option<HealthKind>) {
+        let matched_id = {
+            let st = self.lock_state();
+            st.active_alert
+                .as_ref()
+                .filter(|alert| matches_health_alert_kind(alert, kind))
+                .map(|alert| alert.id.clone())
+        };
+        if let Some(alert_id) = matched_id {
+            self.dismiss_alert(&alert_id);
+        }
+    }
+
     pub(super) fn dismiss_alert(&self, alert_id: &str) {
         let mut changed = false;
         {
@@ -579,5 +598,29 @@ impl IslandModuleHub {
                     }
                 }
             });
+    }
+}
+
+fn matches_health_alert_kind(alert: &IslandAlertBanner, kind: Option<HealthKind>) -> bool {
+    if alert.kind != IslandAlertKind::HealthReminder {
+        return false;
+    }
+    match kind {
+        None => true,
+        Some(HealthKind::Water) => {
+            alert.id.starts_with("health-water-")
+                || alert
+                    .action_payload
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with("health:water:"))
+        }
+        Some(HealthKind::Sedentary) => {
+            alert.id.starts_with("health-sedentary-")
+                || alert.action_payload.as_deref() == Some("health:ack:sedentary")
+        }
+        Some(HealthKind::EyeCare) => {
+            alert.id.starts_with("health-eyecare-")
+                || alert.action_payload.as_deref() == Some("health:ack:eye_care")
+        }
     }
 }

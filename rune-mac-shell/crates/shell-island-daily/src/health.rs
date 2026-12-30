@@ -81,6 +81,24 @@ impl HealthEngine {
 
     /// Updates reminder configuration (goal, cup size, intervals, active window).
     pub fn set_config(&mut self, config: HealthReminderConfig) {
+        if config.water_enabled && !self.config.water_enabled {
+            self.water_anchor_unix = None;
+            self.water_alert_pending = false;
+        } else if !config.water_enabled {
+            self.water_alert_pending = false;
+        }
+        if config.sedentary_enabled && !self.config.sedentary_enabled {
+            self.sedentary_anchor_unix = None;
+            self.sedentary_alert_pending = false;
+        } else if !config.sedentary_enabled {
+            self.sedentary_alert_pending = false;
+        }
+        if config.eye_care_enabled && !self.config.eye_care_enabled {
+            self.eye_care_anchor_unix = None;
+            self.eye_care_alert_pending = false;
+        } else if !config.eye_care_enabled {
+            self.eye_care_alert_pending = false;
+        }
         self.config = config;
     }
 
@@ -459,5 +477,43 @@ mod health_repeat_tests {
         engine.sedentary_alert_pending = true;
         let a3 = engine.tick(t0 + 45 * 60, tz, &[]);
         assert!(a3.iter().any(|a| a.id.starts_with("health-sedentary-")));
+    }
+
+    #[test]
+    fn disabling_health_reminders_suppresses_alerts_and_reenabling_starts_fresh_countdown() {
+        let mut engine = HealthEngine::new(HealthReminderConfig {
+            water_enabled: true,
+            water_daily_goal_ml: 2000,
+            water_cup_ml: 250,
+            water_interval_mins: 60,
+            active_start_hour: 0,
+            active_end_hour: 0,
+            sedentary_enabled: true,
+            sedentary_interval_mins: 45,
+            eye_care_enabled: true,
+            eye_care_interval_mins: 20,
+        });
+        let tz = 8 * 3600;
+        let t0 = 1_766_414_280;
+        assert!(engine.tick(t0, tz, &[]).is_empty());
+
+        // Turn all health reminders off -> long elapsed time must emit zero health alerts.
+        let mut disabled = engine.config.clone();
+        disabled.water_enabled = false;
+        disabled.sedentary_enabled = false;
+        disabled.eye_care_enabled = false;
+        engine.set_config(disabled.clone());
+        assert!(engine.tick(t0 + 180 * 60, tz, &[]).is_empty());
+
+        // Re-enable -> anchors reset, so immediate tick starts fresh without stale overdue blast.
+        let mut reenabled = disabled;
+        reenabled.water_enabled = true;
+        reenabled.sedentary_enabled = true;
+        reenabled.eye_care_enabled = true;
+        engine.set_config(reenabled);
+        let t1 = t0 + 180 * 60;
+        assert!(engine.tick(t1, tz, &[]).is_empty());
+        assert_eq!(engine.state(t1).next_sedentary_mins, 45);
+        assert_eq!(engine.state(t1).next_eye_care_mins, 20);
     }
 }
