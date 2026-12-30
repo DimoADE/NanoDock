@@ -485,10 +485,15 @@ impl NanoIslandState {
     /// Replaces the live aggregated v2 snapshot pushed from `shell-app`'s `ModuleHub`.
     pub fn set_hub_snapshot(&mut self, snapshot: shell_island_core::IslandHubSnapshot) {
         let prev_alert_id = self.hub.active_alert.as_ref().map(|a| a.id.clone());
+        let prev_alert_kind = self.hub.active_alert.as_ref().map(|a| a.kind);
         let next_alert_id = snapshot.active_alert.as_ref().map(|a| a.id.clone());
+        let next_alert_kind = snapshot.active_alert.as_ref().map(|a| a.kind);
         let next_alert_ttl = snapshot.active_alert.as_ref().map(|a| a.ttl_secs);
         if prev_alert_id != next_alert_id {
-            self.on_active_alert_changed(next_alert_id, next_alert_ttl);
+            let instant_input_hud_swap = prev_alert_kind
+                == Some(shell_island_core::IslandAlertKind::InputHud)
+                && next_alert_kind == Some(shell_island_core::IslandAlertKind::InputHud);
+            self.on_active_alert_changed(next_alert_id, next_alert_ttl, instant_input_hud_swap);
         }
         let im_total: u32 = snapshot
             .devices

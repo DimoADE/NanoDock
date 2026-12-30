@@ -39,6 +39,10 @@ impl InputHudMonitor {
         self.enabled
     }
 
+    pub fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
@@ -129,9 +133,9 @@ pub fn poll_caps_lock_state() -> bool {
     unsafe { (GetKeyState(i32::from(VK_CAPITAL.0)) & 0x0001) != 0 }
 }
 
-/// Queries the foreground window's active keyboard layout (`LANGID`) and maps it to a compact
-/// NanoIsland HUD label (e.g. `"中"`, `"EN"`, `"あ"`, `"한"`).
-pub fn poll_foreground_ime_label() -> (u16, String) {
+/// Queries the foreground window's active keyboard layout (`LANGID`) and maps it to a static
+/// compact NanoIsland HUD label without allocating on unchanged fast polls.
+pub fn poll_foreground_ime_static() -> (u16, &'static str) {
     let fg = unsafe { GetForegroundWindow() };
     let tid = if !fg.0.is_null() {
         unsafe { GetWindowThreadProcessId(fg, None) }
@@ -140,7 +144,14 @@ pub fn poll_foreground_ime_label() -> (u16, String) {
     };
     let hkl = unsafe { GetKeyboardLayout(tid) };
     let langid = (hkl.0 as usize & 0xFFFF) as u16;
-    (langid, langid_to_ime_label(langid).to_owned())
+    (langid, langid_to_ime_label(langid))
+}
+
+/// Queries the foreground window's active keyboard layout (`LANGID`) and maps it to a compact
+/// NanoIsland HUD label (e.g. `"中"`, `"EN"`, `"あ"`, `"한"`).
+pub fn poll_foreground_ime_label() -> (u16, String) {
+    let (langid, label) = poll_foreground_ime_static();
+    (langid, label.to_owned())
 }
 
 /// Maps a Win32 keyboard layout `LANGID` (low 16 bits of `HKL`) to a concise capsule badge.

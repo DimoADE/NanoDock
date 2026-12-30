@@ -291,6 +291,7 @@ impl NanoIslandState {
         &mut self,
         next_alert_id: Option<String>,
         next_alert_ttl_secs: Option<u32>,
+        instant_input_hud_swap: bool,
     ) {
         self.alert_drag_offset_x = 0.0;
         self.alert_drag_spring.snap(0.0);
@@ -299,6 +300,10 @@ impl NanoIslandState {
         if next_alert_id.is_some() {
             if self.reduce_motion {
                 self.alert_reveal.snap(1.0);
+            } else if instant_input_hud_swap {
+                // Immediately preempt an active CapsLock / IME HUD without blanking back to 0.
+                self.alert_reveal.snap(0.82);
+                self.alert_reveal.set_target(1.0);
             } else {
                 self.alert_reveal.snap(0.0);
                 self.alert_reveal.set_target(1.0);

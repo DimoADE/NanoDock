@@ -634,4 +634,46 @@ mod tests {
             "IM empty page is auto-configured and must not show manual setup button"
         );
     }
+
+    #[test]
+    fn consecutive_caps_lock_input_hud_preempts_immediately_without_blanking() {
+        let mut s = NanoIslandState::new(NanoIslandConfig::default());
+        let mut snap1 = s.hub.clone();
+        snap1.devices.caps_lock_on = true;
+        snap1.active_alert = Some(IslandAlertBanner {
+            id: "input:caps:1".into(),
+            kind: IslandAlertKind::InputHud,
+            title: "大写锁定已开启".into(),
+            body: "CapsLock ON".into(),
+            action_label: None,
+            action_payload: None,
+            ttl_secs: 2,
+        });
+        s.set_hub_snapshot(snap1);
+        assert_eq!(s.alert_reveal.value(), 0.0, "initial entrance animates from 0");
+        s.alert_reveal.snap(1.0);
+
+        // Rapid second toggle replaces active CapsLock HUD immediately while staying visible.
+        let mut snap2 = s.hub.clone();
+        snap2.devices.caps_lock_on = false;
+        snap2.active_alert = Some(IslandAlertBanner {
+            id: "input:caps:2".into(),
+            kind: IslandAlertKind::InputHud,
+            title: "大写锁定已关闭".into(),
+            body: "CapsLock OFF".into(),
+            action_label: None,
+            action_payload: None,
+            ttl_secs: 2,
+        });
+        s.set_hub_snapshot(snap2);
+        assert_eq!(
+            s.hub.active_alert.as_ref().map(|a| a.id.as_str()),
+            Some("input:caps:2")
+        );
+        assert!(
+            s.alert_reveal.value() >= 0.8,
+            "consecutive InputHud swap must stay immediately visible, got {}",
+            s.alert_reveal.value()
+        );
+    }
 }

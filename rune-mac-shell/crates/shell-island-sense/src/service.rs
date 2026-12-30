@@ -18,7 +18,7 @@ use shell_island_core::{
 
 use crate::im_monitor::{ImMonitor, ImMonitorConfig, focus_im_app, focus_im_window};
 use crate::im_win32::{enumerate_im_and_screen_share, is_window_alive};
-use crate::input_hud::{InputHudMonitor, poll_caps_lock_state, poll_foreground_ime_label};
+use crate::input_hud::{InputHudMonitor, poll_caps_lock_state, poll_foreground_ime_static};
 use crate::online_lyrics::{LyricDisplayWindow, OnlineLyricsEngine, ParsedLyrics, TrackQuery};
 use crate::privacy::{
     PrivacyMonitor, probe_live_privacy_state_with_screen_share, toggle_default_microphone_mute,
@@ -29,6 +29,7 @@ use crate::wireless::{
 };
 
 const DEFAULT_POLL_INTERVAL_MS: u64 = 1_000;
+const INPUT_HUD_POLL_INTERVAL_MS: u64 = 50;
 const WIRELESS_POLL_EVERY_MS: u64 = 30_000;
 const ENUM_WINDOWS_IDLE_FALLBACK_MS: u64 = 5_000;
 const MAX_PENDING_ALERTS: usize = 32;
@@ -108,6 +109,7 @@ struct SenseState {
     wireless: WirelessMonitor,
     input_hud: InputHudMonitor,
     pending_alerts: Vec<IslandAlertBanner>,
+    last_regular_poll: Option<Instant>,
     last_wireless_poll: Option<Instant>,
     force_wireless_refresh: bool,
     last_enum_windows_rev: u64,
@@ -141,6 +143,7 @@ impl SenseState {
             wireless,
             input_hud,
             pending_alerts: Vec::new(),
+            last_regular_poll: None,
             last_wireless_poll: None,
             force_wireless_refresh: true,
             last_enum_windows_rev: 0,
@@ -171,11 +174,28 @@ impl SenseState {
         self.config = config;
     }
 
-    fn push_alerts(&mut self, mut alerts: Vec<IslandAlertBanner>) {
+    fn push_alerts(&mut self, alerts: Vec<IslandAlertBanner>) {
         if alerts.is_empty() {
             return;
         }
-        self.pending_alerts.append(&mut alerts);
+        for alert in alerts {
+            // Supersede any stale unconsumed CapsLock / IME HUD alert of the same category so
+            // rapid consecutive toggles immediately show the latest state.
+            if alert.kind == IslandAlertKind::InputHud {
+                if alert.id.starts_with("input:caps:") {
+                    self.pending_alerts.retain(|existing| {
+                        !(existing.kind == IslandAlertKind::InputHud
+                            && existing.id.starts_with("input:caps:"))
+                    });
+                } else if alert.id.starts_with("input:ime:") {
+                    self.pending_alerts.retain(|existing| {
+                        !(existing.kind == IslandAlertKind::InputHud
+                            && existing.id.starts_with("input:ime:"))
+                    });
+                }
+            }
+            self.pending_alerts.push(alert);
+        }
         if self.pending_alerts.len() > MAX_PENDING_ALERTS {
             let drop_count = self.pending_alerts.len() - MAX_PENDING_ALERTS;
             self.pending_alerts.drain(..drop_count);
@@ -210,9 +230,30 @@ impl SenseState {
         }
     }
 
-    fn take_poll_plan(&mut self, force_wireless: bool, window_rev: u64) -> SensorPollPlan {
+    fn take_poll_plan(
+        &mut self,
+        force_wireless: bool,
+        window_rev: u64,
+        force_regular: bool,
+    ) -> SensorPollPlan {
         let any_enabled = self.config.any_polling_enabled();
-        let poll_wireless = if self.config.enable_wireless_monitor {
+        let regular_interval_ms = self.config.poll_interval_ms.clamp(150, 10_000);
+        let wireless_forced =
+            self.config.enable_wireless_monitor && (force_wireless || self.force_wireless_refresh);
+        let window_rev_changed = (self.config.enable_im_monitor
+            || self.config.enable_privacy_monitor)
+            && window_rev != self.last_enum_windows_rev;
+        let regular_due = force_regular
+            || wireless_forced
+            || window_rev_changed
+            || self
+                .last_regular_poll
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(regular_interval_ms));
+        if regular_due {
+            self.last_regular_poll = Some(Instant::now());
+        }
+
+        let poll_wireless = if regular_due && self.config.enable_wireless_monitor {
             let due = force_wireless
                 || self.force_wireless_refresh
                 || self.last_wireless_poll.is_none_or(|t| {
@@ -226,12 +267,13 @@ impl SenseState {
         } else {
             false
         };
-        let flash_pinned_hwnds = if self.config.enable_im_monitor {
+        let flash_pinned_hwnds = if regular_due && self.config.enable_im_monitor {
             self.im.flash_pinned_hwnds()
         } else {
             Vec::new()
         };
-        let need_window_enum = (self.config.enable_im_monitor || self.config.enable_privacy_monitor)
+        let need_window_enum = regular_due
+            && (self.config.enable_im_monitor || self.config.enable_privacy_monitor)
             && (self.last_enum_windows_at.is_none()
                 || window_rev != self.last_enum_windows_rev
                 || !flash_pinned_hwnds.is_empty()
@@ -242,15 +284,20 @@ impl SenseState {
             self.last_enum_windows_rev = window_rev;
             self.last_enum_windows_at = Some(Instant::now());
         }
+        let interval_ms = if self.config.enable_input_hud {
+            INPUT_HUD_POLL_INTERVAL_MS.min(regular_interval_ms)
+        } else {
+            regular_interval_ms
+        };
         SensorPollPlan {
             any_enabled,
             poll_im: self.config.enable_im_monitor && need_window_enum,
-            poll_privacy: self.config.enable_privacy_monitor,
+            poll_privacy: regular_due && self.config.enable_privacy_monitor,
             poll_screen_share: self.config.enable_privacy_monitor && need_window_enum,
             poll_input_hud: self.config.enable_input_hud,
             poll_wireless,
             flash_pinned_hwnds,
-            interval_ms: self.config.poll_interval_ms.clamp(150, 10_000),
+            interval_ms,
         }
     }
 }
@@ -344,7 +391,7 @@ impl SenseService {
     /// and never holds the internal state mutex during Win32/Registry/Bluetooth calls).
     pub fn poll_once(&self) {
         let rev = self.window_topology_rev.fetch_add(1, Ordering::AcqRel) + 1;
-        let (_, _, changed) = poll_enabled_sensors_unlocked(&self.state, true, rev);
+        let (_, _, changed) = poll_enabled_sensors_unlocked(&self.state, true, rev, true);
         if changed {
             fire_on_change(&self.on_change);
         }
@@ -751,11 +798,12 @@ fn poll_enabled_sensors_unlocked(
     state: &Arc<Mutex<SenseState>>,
     force_wireless: bool,
     window_rev: u64,
+    force_regular: bool,
 ) -> (bool, u64, bool) {
     // Step 1 (short lock): snapshot sensor enable flags & wireless schedule, then release lock.
     let plan = {
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        st.take_poll_plan(force_wireless, window_rev)
+        st.take_poll_plan(force_wireless, window_rev, force_regular)
     };
     if !plan.any_enabled {
         return (false, plan.interval_ms, false);
@@ -784,7 +832,7 @@ fn poll_enabled_sensors_unlocked(
         .then(|| probe_live_privacy_state_with_screen_share(screen_share));
     let input_sample = plan
         .poll_input_hud
-        .then(|| (poll_caps_lock_state(), poll_foreground_ime_label().1));
+        .then(|| (poll_caps_lock_state(), poll_foreground_ime_static().1));
     let wireless_sample = plan.poll_wireless.then(discover_win32_bluetooth_devices);
 
     // Step 3 (short lock): reconcile collected samples into state and detect changes per sensor
@@ -815,11 +863,13 @@ fn poll_enabled_sensors_unlocked(
     if let Some((caps_on, ime_label)) = input_sample
         && st.config.enable_input_hud
     {
-        let input_diff = st.input_hud.caps_lock_on() != caps_on
-            || st.input_hud.ime_label() != ime_label;
-        let alerts = st.input_hud.reconcile(caps_on, ime_label);
-        changed |= input_diff || !alerts.is_empty();
-        st.push_alerts(alerts);
+        let value_changed =
+            st.input_hud.caps_lock_on() != caps_on || st.input_hud.ime_label() != ime_label;
+        if !st.input_hud.is_initialized() || value_changed {
+            let alerts = st.input_hud.reconcile(caps_on, ime_label);
+            changed |= value_changed || !alerts.is_empty();
+            st.push_alerts(alerts);
+        }
     }
     if let Some(raw_bt) = wireless_sample
         && st.config.enable_wireless_monitor
@@ -832,11 +882,13 @@ fn poll_enabled_sensors_unlocked(
             changed = st.wireless.devices() != before_bt.as_slice();
         }
     }
-    (
-        st.config.any_polling_enabled(),
-        st.config.poll_interval_ms.clamp(150, 10_000),
-        changed,
-    )
+    let regular_ms = st.config.poll_interval_ms.clamp(150, 10_000);
+    let next_wait_ms = if st.config.enable_input_hud {
+        INPUT_HUD_POLL_INTERVAL_MS.min(regular_ms)
+    } else {
+        regular_ms
+    };
+    (st.config.any_polling_enabled(), next_wait_ms, changed)
 }
 
 fn sense_worker_loop(
@@ -852,7 +904,7 @@ fn sense_worker_loop(
         let rev_now = window_topology_rev.load(Ordering::Acquire);
 
         let (any_enabled, interval_ms, changed) =
-            poll_enabled_sensors_unlocked(state, false, rev_now);
+            poll_enabled_sensors_unlocked(state, false, rev_now, false);
         if changed {
             fire_on_change(on_change);
         }
@@ -872,5 +924,59 @@ fn sense_worker_loop(
             // Zero polling when all polling sensors are disabled: park until config changes or stop().
             drop(cv.wait(guard));
         }
+    }
+}
+
+#[cfg(test)]
+mod fast_input_hud_tests {
+    use super::*;
+
+    #[test]
+    fn fast_input_hud_cadence_throttles_regular_sensors_and_coalesces_caps_alerts() {
+        let mut st = SenseState::new(SenseServiceConfig {
+            enable_im_monitor: true,
+            enable_privacy_monitor: true,
+            enable_wireless_monitor: false,
+            enable_input_hud: true,
+            enable_online_lyrics: false,
+            poll_interval_ms: 1_000,
+            ..SenseServiceConfig::default()
+        });
+
+        // First plan runs both regular sensors and input HUD, and schedules 50ms fast cadence.
+        let p1 = st.take_poll_plan(false, 1, false);
+        assert!(p1.poll_input_hud);
+        assert!(p1.poll_privacy);
+        assert!(p1.poll_im);
+        assert_eq!(p1.interval_ms, INPUT_HUD_POLL_INTERVAL_MS);
+
+        // Immediate follow-up tick only polls input HUD; heavier sensors stay on 1s cadence.
+        let p2 = st.take_poll_plan(false, 1, false);
+        assert!(p2.poll_input_hud);
+        assert!(!p2.poll_privacy);
+        assert!(!p2.poll_im);
+        assert_eq!(p2.interval_ms, INPUT_HUD_POLL_INTERVAL_MS);
+
+        // Rapid consecutive CapsLock alerts supersede older unconsumed CapsLock alerts.
+        st.push_alerts(vec![IslandAlertBanner {
+            id: "input:caps:1".into(),
+            kind: IslandAlertKind::InputHud,
+            title: "大写锁定已开启".into(),
+            body: "CapsLock ON".into(),
+            action_label: None,
+            action_payload: None,
+            ttl_secs: 2,
+        }]);
+        st.push_alerts(vec![IslandAlertBanner {
+            id: "input:caps:2".into(),
+            kind: IslandAlertKind::InputHud,
+            title: "大写锁定已关闭".into(),
+            body: "CapsLock OFF".into(),
+            action_label: None,
+            action_payload: None,
+            ttl_secs: 2,
+        }]);
+        assert_eq!(st.pending_alerts.len(), 1);
+        assert_eq!(st.pending_alerts[0].id, "input:caps:2");
     }
 }
