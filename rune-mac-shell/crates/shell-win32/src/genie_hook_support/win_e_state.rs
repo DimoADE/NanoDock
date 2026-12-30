@@ -700,7 +700,15 @@ impl WinStartMenuHook {
         let toggle_thread = std::thread::Builder::new()
             .name("win-start-menu-toggle".to_owned())
             .spawn(move || {
+                const TOGGLE_DEBOUNCE: Duration = Duration::from_millis(220);
+                let mut last_toggle_at: Option<std::time::Instant> = None;
                 while toggle_rx.recv().is_ok() {
+                    // Coalesce burst toggles so mashing Win cannot queue delayed open/close flips.
+                    while toggle_rx.try_recv().is_ok() {}
+                    if last_toggle_at.is_some_and(|t| t.elapsed() < TOGGLE_DEBOUNCE) {
+                        continue;
+                    }
+                    last_toggle_at = Some(std::time::Instant::now());
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_trigger()));
                 }
             })
@@ -736,19 +744,36 @@ impl WinStartMenuHook {
                             trigger_toggle,
                         } => {
                             let released = send_masked_win_key_up(win_vk);
-                            set_mask_in_flight(false, 0);
                             if !released {
                                 record_mask_retry(win_vk);
                             }
                             if trigger_toggle {
-                                // Only wait when closing via fallback mask path (where hiding
-                                // immediately shifts focus). On open, Rune prepares & cloaks
-                                // Frame 0 asynchronously before taking focus, so dispatching
-                                // immediately saves a full timer tick (~15-31ms) on Win press.
+                                // Keep `mask_in_flight` armed across `MASK_TOGGLE_SETTLE_MS` so
+                                // `win32k` drains `[mask, win_vk UP]` before any follow-up mashed
+                                // `Win DOWN` can pass through. On open, dispatch toggle first so
+                                // single-tap open latency stays unchanged.
                                 if released && is_start_menu_open_state() {
-                                    std::thread::sleep(Duration::from_millis(MASK_TOGGLE_SETTLE_MS));
+                                    std::thread::sleep(Duration::from_millis(
+                                        MASK_TOGGLE_SETTLE_MS,
+                                    ));
+                                    set_mask_in_flight(false, 0);
+                                    let _ = send_win_start_toggle();
+                                } else {
+                                    let _ = send_win_start_toggle();
+                                    if released {
+                                        std::thread::sleep(Duration::from_millis(
+                                            MASK_TOGGLE_SETTLE_MS,
+                                        ));
+                                    }
+                                    set_mask_in_flight(false, 0);
                                 }
-                                let _ = send_win_start_toggle();
+                            } else {
+                                if released {
+                                    std::thread::sleep(Duration::from_millis(
+                                        MASK_TOGGLE_SETTLE_MS,
+                                    ));
+                                }
+                                set_mask_in_flight(false, 0);
                             }
                         }
                     }));

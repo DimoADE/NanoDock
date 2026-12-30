@@ -874,5 +874,132 @@ fn out_of_process_relay_passes_press1_and_swallows_press2_with_zero_sendinput() 
         RelayWinAction::SwallowSilent
     );
 
+    // 8. Rapid Win mash immediately after closing via SwallowAndTrigger is swallowed by the
+    //    child-local close guard even before parent SHM flips back, then resumes PassThrough.
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYDOWN, lwin, false, 7000, true),
+        RelayWinAction::SwallowSilent
+    );
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYUP, lwin, false, 7040, true),
+        RelayWinAction::SwallowAndTrigger
+    );
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYDOWN, lwin, false, 7090, false),
+        RelayWinAction::SwallowSilent
+    );
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYUP, lwin, false, 7130, false),
+        RelayWinAction::SwallowSilent
+    );
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYDOWN, lwin, false, 7500, false),
+        RelayWinAction::PassThrough
+    );
+    assert_eq!(
+        evaluate_relay_win_event(WM_KEYUP, lwin, false, 7550, false),
+        RelayWinAction::PassThrough
+    );
+
     reset_relay_state_for_test();
+}
+
+#[test]
+fn rapid_win_key_mashing_across_focus_shifts_and_close_never_leaks_passthrough() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_LWIN;
+    use windows::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_KEYUP};
+    use super::win_start_state::{
+        CLOSE_PENDING_SWALLOW_MS, SoloWinAction, evaluate_solo_win_event,
+        evaluate_solo_win_event_with_open, reset_solo_win_tracking, set_mask_in_flight,
+    };
+
+    let _serial = crate::raii::PROCESS_GUI_SINGLETON_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reset_solo_win_tracking();
+    WinStartMenuHook::set_start_menu_open(false);
+    let lwin = u32::from(VK_LWIN.0);
+
+    // Tap 1 opens Nano Start Menu, arming open_pending + mask_in_flight.
+    assert_eq!(
+        evaluate_solo_win_event(WM_KEYDOWN, lwin, false, 0x100, 1000),
+        SoloWinAction::PassThrough
+    );
+    assert_eq!(
+        evaluate_solo_win_event(WM_KEYUP, lwin, false, 0x100, 1040),
+        SoloWinAction::MaskAndTrigger(VK_LWIN.0)
+    );
+
+    // Rapid Tap 2 arrives 30ms later while focus is actively shifting (0x100 -> 0x200).
+    // Even with a repeat during focus shift, it must stay swallowed and NEVER wipe open_pending.
+    assert_eq!(
+        evaluate_solo_win_event(WM_KEYDOWN, lwin, false, 0x100, 1070),
+        SoloWinAction::SwallowSilent
+    );
+    assert_eq!(
+        evaluate_solo_win_event(WM_KEYDOWN, lwin, false, 0x200, 1100),
+        SoloWinAction::SwallowSilent
+    );
+    assert_eq!(
+        evaluate_solo_win_event(WM_KEYUP, lwin, false, 0x200, 1130),
+        SoloWinAction::SwallowSilent
+    );
+
+    // Nano Start Menu finishes opening; Tap 3 closes it and immediately arms close_pending.
+    set_mask_in_flight(false, 1150);
+    WinStartMenuHook::set_start_menu_open(true);
+    assert_eq!(
+        evaluate_solo_win_event(WM_KEYDOWN, lwin, false, 0x200, 1400),
+        SoloWinAction::SwallowSilent
+    );
+    assert_eq!(
+        evaluate_solo_win_event(WM_KEYUP, lwin, false, 0x200, 1450),
+        SoloWinAction::SwallowAndTrigger
+    );
+
+    // Rapid Tap 4 & Tap 5 mashed within CLOSE_PENDING_SWALLOW_MS after close must be
+    // swallowed silently instead of leaking raw Win presses to Windows Start Menu.
+    assert_eq!(
+        evaluate_solo_win_event_with_open(WM_KEYDOWN, lwin, false, 0x100, 1500, false),
+        SoloWinAction::SwallowSilent
+    );
+    assert_eq!(
+        evaluate_solo_win_event_with_open(WM_KEYUP, lwin, false, 0x100, 1540, false),
+        SoloWinAction::SwallowSilent
+    );
+    assert_eq!(
+        evaluate_solo_win_event_with_open(WM_KEYDOWN, lwin, false, 0x100, 1620, false),
+        SoloWinAction::SwallowSilent
+    );
+    assert_eq!(
+        evaluate_solo_win_event_with_open(WM_KEYUP, lwin, false, 0x100, 1660, false),
+        SoloWinAction::SwallowSilent
+    );
+
+    // After CLOSE_PENDING_SWALLOW_MS elapses, normal closed-state behavior resumes cleanly.
+    assert_eq!(
+        evaluate_solo_win_event_with_open(
+            WM_KEYDOWN,
+            lwin,
+            false,
+            0x100,
+            1450 + CLOSE_PENDING_SWALLOW_MS + 50,
+            false
+        ),
+        SoloWinAction::PassThrough
+    );
+    assert_eq!(
+        evaluate_solo_win_event_with_open(
+            WM_KEYUP,
+            lwin,
+            false,
+            0x100,
+            1450 + CLOSE_PENDING_SWALLOW_MS + 100,
+            false
+        ),
+        SoloWinAction::MaskAndTrigger(VK_LWIN.0)
+    );
+
+    WinStartMenuHook::set_start_menu_open(false);
+    reset_solo_win_tracking();
 }

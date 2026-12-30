@@ -50,6 +50,10 @@ const MASKED_WIN_UP_SETTLE_MS: u32 = 80;
 /// over), eliminating the race where a rapid second `Win DOWN` passes through before the UI
 /// thread publishes `start_menu_open = true` and then loses its `Win UP` across focus transition.
 pub(super) const OPEN_PENDING_SWALLOW_MS: u32 = 350;
+/// Bounded window after a solo `Win UP` triggers closing Nano Start Menu during which rapid
+/// follow-up `Win` mashes are swallowed directly, preventing rapid close→open oscillation or
+/// focus-teardown leaks to Windows' native Start Menu / Taskbar.
+pub(super) const CLOSE_PENDING_SWALLOW_MS: u32 = 280;
 /// Bounded safety cap for `mask_in_flight` so a stalled worker can never wedge `Win` swallowing.
 pub(super) const MASK_IN_FLIGHT_MAX_MS: u32 = 250;
 /// Deterministic post-`SendInput` settle pause before toggling (opening/closing) Nano Start Menu
@@ -65,6 +69,8 @@ static WIN_SWALLOWED_DOWN: AtomicBool = AtomicBool::new(false);
 static START_MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static OPEN_PENDING_ACTIVE: AtomicBool = AtomicBool::new(false);
 static OPEN_PENDING_AT: AtomicU32 = AtomicU32::new(0);
+static CLOSE_PENDING_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CLOSE_PENDING_AT: AtomicU32 = AtomicU32::new(0);
 static MASK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static MASK_IN_FLIGHT_AT: AtomicU32 = AtomicU32::new(0);
 static WIN_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -107,11 +113,20 @@ pub(super) enum SoloWinAction {
 }
 
 pub(super) fn set_start_menu_open_state(open: bool) {
-    START_MENU_OPEN.store(open, Ordering::Release);
+    let prev = START_MENU_OPEN.swap(open, Ordering::AcqRel);
     // Once the UI thread publishes the real open/closed state, clear any transient open-pending
     // guard so normal closed-state `Win+<key>` chords stay 100% hardware-native.
     OPEN_PENDING_ACTIVE.store(false, Ordering::Release);
     super::win_start_relay::publish_relay_open_pending(false, 0);
+    if open {
+        CLOSE_PENDING_ACTIVE.store(false, Ordering::Release);
+        super::win_start_relay::publish_relay_close_pending(false, 0);
+    } else if prev {
+        // Real open -> closed transition: keep a short close-pending swallow window so rapid
+        // Win-key mashing during focus teardown cannot leak a raw Win press to Windows.
+        let now_ms = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
+        arm_close_pending_swallow(now_ms);
+    }
     super::win_start_relay::publish_relay_start_menu_open(open);
 }
 
@@ -128,6 +143,13 @@ pub(super) fn arm_open_pending_swallow(timestamp: u32) {
 }
 
 #[inline]
+pub(super) fn arm_close_pending_swallow(timestamp: u32) {
+    CLOSE_PENDING_AT.store(timestamp, Ordering::Release);
+    CLOSE_PENDING_ACTIVE.store(true, Ordering::Release);
+    super::win_start_relay::publish_relay_close_pending(true, timestamp);
+}
+
+#[inline]
 pub(super) fn set_mask_in_flight(in_flight: bool, timestamp: u32) {
     if in_flight {
         MASK_IN_FLIGHT_AT.store(timestamp, Ordering::Release);
@@ -140,25 +162,37 @@ pub(super) fn set_mask_in_flight(in_flight: bool, timestamp: u32) {
 pub(super) fn is_rapid_swallow_guard_active(now_ms: u32) -> bool {
     let open_pending = OPEN_PENDING_ACTIVE.load(Ordering::Acquire)
         && now_ms.wrapping_sub(OPEN_PENDING_AT.load(Ordering::Acquire)) <= OPEN_PENDING_SWALLOW_MS;
+    let close_pending = CLOSE_PENDING_ACTIVE.load(Ordering::Acquire)
+        && now_ms.wrapping_sub(CLOSE_PENDING_AT.load(Ordering::Acquire))
+            <= CLOSE_PENDING_SWALLOW_MS;
     let mask_busy = MASK_IN_FLIGHT.load(Ordering::Acquire)
         && now_ms.wrapping_sub(MASK_IN_FLIGHT_AT.load(Ordering::Acquire)) <= MASK_IN_FLIGHT_MAX_MS;
-    open_pending || mask_busy
+    open_pending || close_pending || mask_busy
 }
 
-pub(super) fn reset_solo_win_tracking() {
+/// Clears only the in-progress single `Win` hold tracking without wiping active rapid-mash
+/// guards (`OPEN_PENDING`, `CLOSE_PENDING`, `MASK_IN_FLIGHT`).
+fn reset_pending_win_hold() {
     PENDING_WIN_VK.store(0, Ordering::Release);
     WIN_SWALLOWED_DOWN.store(false, Ordering::Release);
-    OPEN_PENDING_ACTIVE.store(false, Ordering::Release);
-    OPEN_PENDING_AT.store(0, Ordering::Release);
-    MASK_IN_FLIGHT.store(false, Ordering::Release);
-    MASK_IN_FLIGHT_AT.store(0, Ordering::Release);
     WIN_DIRTY.store(false, Ordering::Release);
     WIN_CHORD_CONSUMED.store(false, Ordering::Release);
     WIN_DOWN_AT.store(0, Ordering::Release);
     WIN_LAST_EVENT_AT.store(0, Ordering::Release);
     WIN_DOWN_FG_HWND.store(0, Ordering::Release);
+}
+
+pub(super) fn reset_solo_win_tracking() {
+    reset_pending_win_hold();
+    OPEN_PENDING_ACTIVE.store(false, Ordering::Release);
+    OPEN_PENDING_AT.store(0, Ordering::Release);
+    CLOSE_PENDING_ACTIVE.store(false, Ordering::Release);
+    CLOSE_PENDING_AT.store(0, Ordering::Release);
+    MASK_IN_FLIGHT.store(false, Ordering::Release);
+    MASK_IN_FLIGHT_AT.store(0, Ordering::Release);
     HAS_MASKED_WIN_UP.store(false, Ordering::Release);
     super::win_start_relay::publish_relay_open_pending(false, 0);
+    super::win_start_relay::publish_relay_close_pending(false, 0);
     super::win_start_relay::publish_relay_mask_in_flight(false, 0);
 }
 
@@ -368,17 +402,22 @@ pub(super) fn evaluate_solo_win_event_with_open(
 
     if is_down {
         let current = PENDING_WIN_VK.load(Ordering::Acquire);
+        let was_swallowed = WIN_SWALLOWED_DOWN.load(Ordering::Acquire);
         let last_at = WIN_LAST_EVENT_AT.load(Ordering::Acquire);
         let down_fg = WIN_DOWN_FG_HWND.load(Ordering::Acquire);
         let focus_shifted = down_fg != 0 && fg_hwnd != 0 && down_fg != fg_hwnd;
         let idle_gap = timestamp.wrapping_sub(last_at);
+        // Never treat an active swallowed hold as stale merely because NanoCenter's focus
+        // transitioned mid-hold; only recover non-swallowed holds on focus shift or timeout.
         let stale = current != 0
             && (idle_gap > SOLO_WIN_REPEAT_MAX_GAP_MS
-                || (focus_shifted && (!WIN_DIRTY.load(Ordering::Acquire) || idle_gap > 250)));
+                || (!(was_swallowed && current == vk_code)
+                    && focus_shifted
+                    && (!WIN_DIRTY.load(Ordering::Acquire) || idle_gap > 250)));
 
         if current == 0 || stale {
             if stale {
-                reset_solo_win_tracking();
+                reset_pending_win_hold();
             }
             if other_mods_down {
                 return SoloWinAction::PassThrough;
@@ -442,6 +481,7 @@ pub(super) fn evaluate_solo_win_event_with_open(
         {
             return SoloWinAction::SwallowSilent;
         }
+        arm_close_pending_swallow(timestamp);
         return SoloWinAction::SwallowAndTrigger;
     }
 

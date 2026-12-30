@@ -40,8 +40,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PWSTR};
 
 use super::win_start_state::{
-    MASK_IN_FLIGHT_MAX_MS, OPEN_PENDING_SWALLOW_MS, is_ignored_non_chord_vk,
-    is_start_menu_open_state, is_win_vk, send_masked_win_key_up,
+    CLOSE_PENDING_SWALLOW_MS, MASK_IN_FLIGHT_MAX_MS, OPEN_PENDING_SWALLOW_MS,
+    is_ignored_non_chord_vk, is_start_menu_open_state, is_win_vk, send_masked_win_key_up,
 };
 use crate::raii::OwnedHandle;
 
@@ -67,6 +67,8 @@ struct WinStartRelayShm {
     start_menu_open: AtomicU32,
     open_pending_active: AtomicU32,
     open_pending_at_ms: AtomicU32,
+    close_pending_active: AtomicU32,
+    close_pending_at_ms: AtomicU32,
     mask_in_flight: AtomicU32,
     mask_in_flight_at_ms: AtomicU32,
 }
@@ -103,6 +105,8 @@ static CHILD_SWALLOWED_LAST_AT: AtomicU32 = AtomicU32::new(0);
 static CHILD_PASSTHROUGH_WIN_VK: AtomicU32 = AtomicU32::new(0);
 static CHILD_PASSTHROUGH_DIRTY: AtomicBool = AtomicBool::new(false);
 static CHILD_PASSTHROUGH_LAST_AT: AtomicU32 = AtomicU32::new(0);
+static CHILD_CLOSE_GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CHILD_CLOSE_GUARD_AT: AtomicU32 = AtomicU32::new(0);
 static CHILD_OTHER_MODS: AtomicU8 = AtomicU8::new(0);
 static CHILD_OTHER_MODS_AT: AtomicU32 = AtomicU32::new(0);
 static CHILD_RENEWAL_OVERLAP: AtomicBool = AtomicBool::new(false);
@@ -162,6 +166,21 @@ pub(super) fn publish_relay_open_pending(active: bool, timestamp: u32) {
             shm.open_pending_at_ms.store(timestamp, Ordering::Release);
         }
         shm.open_pending_active
+            .store(u32::from(active), Ordering::Release);
+    }
+}
+
+/// Mirrors the transient close-pending swallow window into the shared-memory relay page.
+#[inline]
+pub(super) fn publish_relay_close_pending(active: bool, timestamp: u32) {
+    let raw = PARENT_RELAY_SHM_PTR.load(Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: `PARENT_RELAY_SHM_PTR` points to a live `WinStartRelayShm` cleared before unmap.
+        let shm = unsafe { &*(raw as *const WinStartRelayShm) };
+        if active {
+            shm.close_pending_at_ms.store(timestamp, Ordering::Release);
+        }
+        shm.close_pending_active
             .store(u32::from(active), Ordering::Release);
     }
 }
@@ -249,6 +268,8 @@ impl WinStartRelayGuard {
                 .store(u32::from(is_start_menu_open_state()), Ordering::Release);
             shm.open_pending_active.store(0, Ordering::Release);
             shm.open_pending_at_ms.store(0, Ordering::Release);
+            shm.close_pending_active.store(0, Ordering::Release);
+            shm.close_pending_at_ms.store(0, Ordering::Release);
             shm.mask_in_flight.store(0, Ordering::Release);
             shm.mask_in_flight_at_ms.store(0, Ordering::Release);
         }
@@ -427,6 +448,8 @@ pub(super) fn reset_relay_state_for_test() {
     CHILD_PASSTHROUGH_WIN_VK.store(0, Ordering::SeqCst);
     CHILD_PASSTHROUGH_DIRTY.store(false, Ordering::SeqCst);
     CHILD_PASSTHROUGH_LAST_AT.store(0, Ordering::SeqCst);
+    CHILD_CLOSE_GUARD_ACTIVE.store(false, Ordering::SeqCst);
+    CHILD_CLOSE_GUARD_AT.store(0, Ordering::SeqCst);
     CHILD_OTHER_MODS.store(0, Ordering::SeqCst);
     CHILD_OTHER_MODS_AT.store(0, Ordering::SeqCst);
 }
@@ -461,6 +484,13 @@ pub(super) fn evaluate_relay_win_event(
     )
 }
 
+#[inline]
+fn is_child_close_guard_active(now_ms: u32) -> bool {
+    CHILD_CLOSE_GUARD_ACTIVE.load(Ordering::Acquire)
+        && now_ms.wrapping_sub(CHILD_CLOSE_GUARD_AT.load(Ordering::Acquire))
+            <= CLOSE_PENDING_SWALLOW_MS
+}
+
 pub(super) fn evaluate_relay_win_event_with_guard(
     msg: u32,
     vk_code: u32,
@@ -472,6 +502,7 @@ pub(super) fn evaluate_relay_win_event_with_guard(
     if is_ignored_non_chord_vk(vk_code) {
         return RelayWinAction::PassThrough;
     }
+    let effective_guard = rapid_guard_active || is_child_close_guard_active(timestamp);
     let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
@@ -499,7 +530,7 @@ pub(super) fn evaluate_relay_win_event_with_guard(
                 CHILD_SWALLOWED_WIN_VK.store(0, Ordering::Release);
                 CHILD_SWALLOWED_DIRTY.store(false, Ordering::Release);
             }
-            let should_swallow = start_menu_open || rapid_guard_active;
+            let should_swallow = start_menu_open || effective_guard;
             if !should_swallow || other_mods_down {
                 if !other_mods_down {
                     let pt = CHILD_PASSTHROUGH_WIN_VK.load(Ordering::Acquire);
@@ -551,10 +582,13 @@ pub(super) fn evaluate_relay_win_event_with_guard(
         if dirty
             || other_mods_down
             || !start_menu_open
+            || is_child_close_guard_active(timestamp)
             || timestamp.wrapping_sub(down_at) > RELAY_SOLO_MAX_HOLD_MS
         {
             return RelayWinAction::SwallowSilent;
         }
+        CHILD_CLOSE_GUARD_AT.store(timestamp, Ordering::Release);
+        CHILD_CLOSE_GUARD_ACTIVE.store(true, Ordering::Release);
         return RelayWinAction::SwallowAndTrigger;
     }
 
@@ -563,7 +597,7 @@ pub(super) fn evaluate_relay_win_event_with_guard(
         let pt_dirty = CHILD_PASSTHROUGH_DIRTY.swap(false, Ordering::AcqRel);
         CHILD_PASSTHROUGH_WIN_VK.store(0, Ordering::Release);
         CHILD_PASSTHROUGH_LAST_AT.store(0, Ordering::Release);
-        if !pt_dirty && (start_menu_open || rapid_guard_active) {
+        if !pt_dirty && (start_menu_open || effective_guard) {
             return RelayWinAction::MaskAndRelease(vk_code as u16);
         }
     }
@@ -584,10 +618,13 @@ fn child_relay_flags(now_ms: u32) -> (bool, bool) {
     let open_pending = shm.open_pending_active.load(Ordering::Acquire) != 0
         && now_ms.wrapping_sub(shm.open_pending_at_ms.load(Ordering::Acquire))
             <= OPEN_PENDING_SWALLOW_MS;
+    let close_pending = shm.close_pending_active.load(Ordering::Acquire) != 0
+        && now_ms.wrapping_sub(shm.close_pending_at_ms.load(Ordering::Acquire))
+            <= CLOSE_PENDING_SWALLOW_MS;
     let mask_busy = shm.mask_in_flight.load(Ordering::Acquire) != 0
         && now_ms.wrapping_sub(shm.mask_in_flight_at_ms.load(Ordering::Acquire))
             <= MASK_IN_FLIGHT_MAX_MS;
-    (open, open_pending || mask_busy)
+    (open, open_pending || close_pending || mask_busy)
 }
 
 #[inline]
