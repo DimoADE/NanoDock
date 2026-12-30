@@ -81,8 +81,11 @@ jobs:
           cargo test -p shell-app --test architecture_lints
 
           # Batched single invocation preserves workspace feature unification (zero recompiles).
-          # Skip 8 tests that assume non-admin (Tier C search) or enabled 8.3 short names /
+          # Skip 10 tests that assume non-admin (Tier C search) or enabled 8.3 short names /
           # non-RUNNER~1 temp paths absent on GitHub-hosted windows-latest VMs.
+          # `feat-capture` and `feat-stage-manager` run via `--lib` below because their
+          # `tests/*_snapshots.rs` targets render offscreen DX12/wgpu snapshots that crash
+          # under headless WARP software rendering on GitHub-hosted VMs.
           cargo test --no-fail-fast `
             -p nano-core -p nano-config -p nano-i18n -p nano-shell-api -p nano-shell-core `
             -p tray-tap-dll -p nanosearch-svc -p nanodock-bridge `
@@ -90,20 +93,22 @@ jobs:
             -p shell-sysmon -p shell-capture -p shell-appmgr -p shell-files `
             -p shell-island-core -p shell-island-shelf -p shell-island-mail `
             -p shell-island-daily -p shell-island-ai -p shell-island-sense `
-            -p feat-archive -p feat-appmgr -p feat-capture -p feat-sysmon `
-            -p feat-search -p feat-files -p feat-widgets -p feat-stage-manager -p feat-island `
+            -p feat-archive -p feat-appmgr -p feat-sysmon `
+            -p feat-search -p feat-files -p feat-widgets -p feat-island `
             -p nanodock-tools -p nanodock-app `
             -- `
             --skip p2_02_and_p2_03_timeout_distinguished_from_zero_hits_and_background_indexing_stoppable `
             --skip search_engine_end_to_end_fallback_spotlight_subdir_frecency_and_snapshot `
+            --skip sr_p2_01_search_engine_query_child_dir_sizes_and_query_with_request_e2e `
             --skip p0_clean_leftovers_rejects_traversal_short_names_reparse_points_and_sensitive_reg_keys `
             --skip junction_primitives_and_validation_reject_invalid_targets `
             --skip p0_path_guard_rejects_traversal_short_names_and_junction_to_system32 `
             --skip p0_quarantine_restore_rejects_manifest_traversal_and_protected_targets `
             --skip directory_search_service_end_to_end_real_engine_scoping_and_unready_errors `
+            --skip directory_search_service_and_adapter_real_engine_global_level_and_dir_sizes `
             --skip shelf_commands_target_staged_file_even_when_pane_has_another_selection
 
-          cargo test --lib --bins -p nanodock-app -p shell-ui
+          cargo test --lib --bins -p nanodock-app -p shell-ui -p feat-capture -p feat-stage-manager
 
           cargo test --lib -p shell-app -p shell-win32 -p macos-optical -- `
             updater:: state::tests::runtime:: dock_store replace_listener_tests `
